@@ -397,11 +397,9 @@ fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
 
                 ui.add_space(12.0);
                 ui.label(
-                    egui::RichText::new(
-                        "Fast native playback with frame-exact clipping. Drop any media file anywhere to start.",
-                    )
-                    .size(T_BODY)
-                    .color(INK_MUTED),
+                    egui::RichText::new("Drop any media file anywhere to start.")
+                        .size(T_BODY)
+                        .color(INK_MUTED),
                 );
 
                 if let Some(err) = &state.backend_error {

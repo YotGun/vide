@@ -17,7 +17,7 @@
 
 ## Overview
 
-`vide` is built for instant everyday media viewing and quick, video clipping. Combining the functionality of Windows Movies & TV with fast native Rust + OpenGL performance and a sharp, high-contrast dark interface inspired by [IINA](https://iina.io/) and [ArtCraft](https://getartcraft.com/).
+`vide` is built for instant everyday media viewing and quick, video clipping. Combining the functionality of Windows Movies & TV with fast native Rust + OpenGL performance and a sharp, high-contrast dark interface inspired by [IINA](https://iina.io/), [ArtCraft](https://getartcraft.com/), [WALLHACK](https://wallhack.com/), and [Nothing](https://nothing.tech/).
 
 Unlike basic trimmers that cut loosely at the nearest keyframe, `vide` indexes packet presentation timestamps using exact rational math (`i128`) and executes a lossless **Copy → Smart Render → Native Encode** ladder so exported clips start and end on the exact frame shown on screen.
 
@@ -170,6 +170,7 @@ crates/
 
 - **[IINA](https://iina.io/)** ([GitHub](https://github.com/iina/iina)) — Primary inspiration for the borderless, content-first playback experience, floating on-screen controller, and minimal desktop media ergonomics.
 - **[ArtCraft](https://getartcraft.com/)** — Visual design language inspiration for the sharp 0 px Swiss-editorial dark surfaces, monochrome ink hierarchy, crisp hairline dividers, and tactile hover inversions.
+- **[WALLHACK](https://wallhack.com/)** & **[Nothing](https://nothing.tech/)** — Additional visual and industrial design inspiration for the minimalist monochrome aesthetic, bold typography, and functional restraint.
 - **[mpv](https://mpv.io/)** ([GitHub](https://github.com/mpv-player/mpv)) — Powers hardware-accelerated video decoding and OpenGL frame rendering via `libmpv`.
 - **[FFmpeg](https://ffmpeg.org/)** ([GitHub](https://github.com/FFmpeg/FFmpeg)) — Powers packet indexing (`ffprobe`), lossless stream copy, smart-render re-encoding, and two-pass GIF generation.
 
