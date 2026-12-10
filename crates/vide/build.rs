@@ -7,7 +7,7 @@ fn main() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon(ico_path);
             res.set("ProductName", "vide");
-            res.set("FileDescription", "vide — Fast Native Media Viewer & Frame-Exact Trimmer");
+            res.set("FileDescription", "vide");
             res.set("OriginalFilename", "vide.exe");
             res.compile().expect("failed to compile Windows icon resource");
         }
