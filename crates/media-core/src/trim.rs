@@ -58,7 +58,7 @@ pub enum RequestedExportMode {
 /// Quality presets inside Custom mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum QualityPreset {
-    NearNative,
+    Native,
     #[default]
     High,
     Medium,
@@ -68,7 +68,7 @@ pub enum QualityPreset {
 impl QualityPreset {
     pub fn label(self) -> &'static str {
         match self {
-            Self::NearNative => "Near Native",
+            Self::Native => "Native",
             Self::High => "High",
             Self::Medium => "Medium",
             Self::Low => "Low",
@@ -78,7 +78,7 @@ impl QualityPreset {
     /// CRF value for libx264 (lower = higher quality).
     pub fn x264_crf(self) -> u8 {
         match self {
-            Self::NearNative => 15,
+            Self::Native => 15,
             Self::High => 19,
             Self::Medium => 23,
             Self::Low => 28,
@@ -88,7 +88,7 @@ impl QualityPreset {
     /// Constant quality value for hardware encoders (NVENC/QSV/AMF).
     pub fn hw_cq(self) -> u8 {
         match self {
-            Self::NearNative => 16,
+            Self::Native => 16,
             Self::High => 20,
             Self::Medium => 25,
             Self::Low => 30,
@@ -97,10 +97,43 @@ impl QualityPreset {
 
     pub fn audio_bitrate(self) -> &'static str {
         match self {
-            Self::NearNative => "256k",
+            Self::Native => "256k",
             Self::High => "192k",
             Self::Medium => "160k",
             Self::Low => "128k",
+        }
+    }
+}
+
+/// Target video codec selector for Custom exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VideoCodecChoice {
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+    Av1,
+    Vp9,
+}
+
+impl VideoCodecChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::H264 => "H.264",
+            Self::Hevc => "H.265",
+            Self::Av1 => "AV1",
+            Self::Vp9 => "VP9",
+        }
+    }
+
+    pub fn codec_name(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::H264 => Some("h264"),
+            Self::Hevc => Some("hevc"),
+            Self::Av1 => Some("av1"),
+            Self::Vp9 => Some("vp9"),
         }
     }
 }
@@ -189,6 +222,8 @@ impl Default for GifSettings {
 pub struct ExportOptions {
     pub requested_mode: RequestedExportMode,
     pub quality: QualityPreset,
+    #[serde(default)]
+    pub codec_override: VideoCodecChoice,
     pub resolution: ResolutionCap,
     pub container_override: Option<String>,
     pub copy_audio: bool,

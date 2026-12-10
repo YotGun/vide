@@ -1,4 +1,4 @@
-use crate::planner::plan_export;
+use crate::planner::{plan_export, plan_export_force_full};
 use crate::verify::verify_export_basic;
 use crossbeam_channel::Sender;
 use media_core::{
@@ -134,10 +134,10 @@ pub fn execute_export(
                 );
                 let mut fallback_opts = options.clone();
                 fallback_opts.requested_mode = RequestedExportMode::Custom;
-                fallback_opts.quality = QualityPreset::NearNative;
+                fallback_opts.quality = QualityPreset::Native;
                 fallback_opts.resolution = ResolutionCap::Original;
                 fallback_opts.container_override = Some(initial_plan.container.clone());
-                let full_plan = plan_export(
+                let full_plan = plan_export_force_full(
                     selection,
                     index,
                     probe,
@@ -407,6 +407,12 @@ fn run_full_export(
     args.push(enc.into());
     for a in &plan.encoder_args {
         args.push(a.into());
+    }
+    if enc.contains("hevc") || enc.contains("265") {
+        if plan.container == "mp4" || plan.container == "m4v" || plan.container == "mov" {
+            args.push("-tag:v".into());
+            args.push("hvc1".into());
+        }
     }
     if let Some(v) = plan.probe.as_ref().and_then(|p| p.video.as_ref()) {
         push_color_and_pixfmt_args(&mut args, v, false);

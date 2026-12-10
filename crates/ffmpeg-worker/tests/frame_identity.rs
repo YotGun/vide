@@ -2,7 +2,7 @@ use ffmpeg_worker::{discover_tools, execute_export, plan_export, verify_frame_id
 use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportMode, ExportOptions, FileFingerprint,
     FrameRef, GifDither, GifSettings, QualityPreset, RequestedExportMode, ResolutionCap,
-    TrimSelection,
+    TrimSelection, VideoCodecChoice,
 };
 use media_index::{build_frame_index, probe_media};
 use std::path::{Path, PathBuf};
@@ -77,6 +77,7 @@ fn base_options(mode: RequestedExportMode, out: PathBuf) -> ExportOptions {
     ExportOptions {
         requested_mode: mode,
         quality: QualityPreset::High,
+        codec_override: VideoCodecChoice::Auto,
         resolution: ResolutionCap::Original,
         container_override: None,
         copy_audio: false,

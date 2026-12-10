@@ -111,7 +111,7 @@ fn args_for_encoder(encoder: &str, quality: QualityPreset, for_smart_render: boo
     match encoder {
         "libx264" => {
             let preset = match quality {
-                QualityPreset::NearNative => "slow",
+                QualityPreset::Native => "slow",
                 QualityPreset::High => "medium",
                 QualityPreset::Medium => "fast",
                 QualityPreset::Low => "veryfast",
@@ -120,7 +120,7 @@ fn args_for_encoder(encoder: &str, quality: QualityPreset, for_smart_render: boo
         }
         "libx265" => {
             let preset = match quality {
-                QualityPreset::NearNative => "medium",
+                QualityPreset::Native => "medium",
                 QualityPreset::High => "fast",
                 QualityPreset::Medium => "veryfast",
                 QualityPreset::Low => "ultrafast",
@@ -130,7 +130,7 @@ fn args_for_encoder(encoder: &str, quality: QualityPreset, for_smart_render: boo
         }
         "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => {
             let preset = match quality {
-                QualityPreset::NearNative => "p6",
+                QualityPreset::Native => "p6",
                 QualityPreset::High => "p5",
                 QualityPreset::Medium => "p4",
                 QualityPreset::Low => "p3",
@@ -168,7 +168,7 @@ fn args_for_encoder(encoder: &str, quality: QualityPreset, for_smart_render: boo
         }
         "h264_mf" | "hevc_mf" => {
             let q = match quality {
-                QualityPreset::NearNative => "92",
+                QualityPreset::Native => "92",
                 QualityPreset::High => "82",
                 QualityPreset::Medium => "68",
                 QualityPreset::Low => "52",
@@ -194,8 +194,13 @@ fn args_for_encoder(encoder: &str, quality: QualityPreset, for_smart_render: boo
             ]
         }
         "libsvtav1" => {
-            let av1_crf = (quality.x264_crf() + 8).to_string();
-            vec!["-preset".into(), "7".into(), "-crf".into(), av1_crf]
+            let av1_crf = match quality {
+                QualityPreset::Native => "18",
+                QualityPreset::High => "24",
+                QualityPreset::Medium => "30",
+                QualityPreset::Low => "36",
+            };
+            vec!["-preset".into(), "6".into(), "-crf".into(), av1_crf.into()]
         }
         _ => vec!["-crf".into(), crf],
     }

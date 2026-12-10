@@ -19,5 +19,5 @@ pub use time::{MediaTimestamp, Rational};
 pub use trim::{
     ExportMode, ExportOptions, ExportPlan, ExportSegment, FrameRef, GifDither, GifSettings,
     PlanWarning, QualityPreset, RequestedExportMode, ResolutionCap, SegmentKind, StreamAction,
-    StreamPlan, TrimSelection,
+    StreamPlan, TrimSelection, VideoCodecChoice,
 };

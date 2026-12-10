@@ -7,7 +7,7 @@ use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportOptions, ExportPlan, FileFingerprint,
     FrameIndex, FrameRef, GifSettings, MediaProbeInfo, PlaybackBackend, PlaybackCommand,
     PlaybackEvent, PlaybackSnapshot, PlaybackState, QualityPreset, RequestedExportMode,
-    ResolutionCap, SeekMode, StepDirection, TrimSelection, VideoFitMode,
+    ResolutionCap, SeekMode, StepDirection, TrimSelection, VideoCodecChoice, VideoFitMode,
 };
 use media_index::{build_frame_index, probe_media};
 use media_library::{AppSettings, MediaLibrary, RecentItem, SavedPlaybackPosition};
@@ -35,6 +35,22 @@ pub struct ToastNotice {
     pub created_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub struct OsdFlash {
+    pub text: String,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepaintHint {
+    /// Smooth 120 Hz animation / active scrub / fade transition.
+    HighRefresh,
+    /// Steady video playback or active export/indexing (woken instantly by MpvFrameReady / BgWake).
+    Timed(Duration),
+    /// Completely idle: sleep until next OS input or wakeup event (0% CPU/GPU).
+    Idle,
+}
+
 #[derive(Debug)]
 enum BgMessage {
     HwEncodersReady(Vec<String>),
@@ -54,6 +70,7 @@ enum BgMessage {
 pub struct AppState {
     pub tools: ToolPaths,
     pub backend: Option<Arc<MpvBackend>>,
+    backend_event_rx: Option<Receiver<PlaybackEvent>>,
     pub backend_error: Option<String>,
     pub snapshot: PlaybackSnapshot,
     last_snapshot_version: u64,
@@ -61,6 +78,14 @@ pub struct AppState {
     pub settings: AppSettings,
     pub recent_files: Vec<RecentItem>,
     pub folder: FolderContext,
+
+    // Zero-alloc cached HUD strings (updated only when title/folder changes)
+    pub title_upper: String,
+    folder_cache_gen: u64,
+    folder_cache_wrap: bool,
+    pub folder_pos_cached: Option<String>,
+    pub prev_tooltip_upper: Option<String>,
+    pub next_tooltip_upper: Option<String>,
 
     // Capabilities & encoders
     pub capabilities: CodecCapabilityTable,
@@ -92,6 +117,7 @@ pub struct AppState {
     pub save_sheet_open: bool,
     pub export_requested_mode: RequestedExportMode,
     pub export_quality: QualityPreset,
+    pub export_codec: VideoCodecChoice,
     pub export_resolution: ResolutionCap,
     pub export_container_override: String,
     pub export_copy_audio: bool,
@@ -101,8 +127,17 @@ pub struct AppState {
     pub export_progress: Option<ExportProgress>,
     export_cancel: Arc<AtomicBool>,
     export_progress_rx: Option<Receiver<ExportProgress>>,
+    export_tab_t: f32,
+    pub export_tab_alpha: f32,
+    last_export_mode: RequestedExportMode,
 
-    // UI overlay & consistent snappy fade state
+    // Inline video title editing (renames file on disk cleanly)
+    pub editing_title: bool,
+    pub title_edit_buf: String,
+    pub title_edit_just_opened: bool,
+
+    // UI overlay & smoothstep-eased transition state
+    hud_t: f32,
     pub hud_alpha: f32,
     pub ui_manually_hidden: bool,
     hide_click_pos: Option<egui::Pos2>,
@@ -110,20 +145,43 @@ pub struct AppState {
     pub last_pointer_activity: Instant,
     /// Side arrows pop in ONLY when opening/switching videos OR approaching sides.
     pub arrow_reveal_until: Instant,
+    left_arrow_t: f32,
+    right_arrow_t: f32,
     pub left_arrow_alpha: f32,
     pub right_arrow_alpha: f32,
+    popover_t: f32,
+    pub popover_alpha: f32,
+    /// Last non-`None` popover kept mounted while closing animation plays out.
+    pub rendered_popover: ActivePopover,
+    sheet_t: f32,
+    pub sheet_alpha: f32,
+    /// Smooth Playback <-> Trim bar morph progress (0.0 = Playback, 1.0 = Trim).
+    trim_t: f32,
+    pub trim_anim: f32,
+    /// Main menu -> video load transition (stays on landing until first frame loads,
+    /// then fits window cleanly behind a flat `#121316` veil and fades directly into the video!).
+    pub loading_from_landing: bool,
+    pub loading_path: Option<PathBuf>,
+    loading_started_at: Option<Instant>,
+    load_fade_hold_until: Option<Instant>,
+    load_fade_t: f32,
+    pub load_fade_alpha: f32,
+    /// Fullscreen darken veil alpha (0.0 = clear, ~0.88 = peak transition darkness).
+    pub fs_veil_alpha: f32,
     pub show_remaining_time: bool,
     pub active_popover: ActivePopover,
     pub is_fullscreen: bool,
     pub is_maximized: bool,
     pub toast: Option<ToastNotice>,
+    pub osd_flash: Option<OsdFlash>,
 
     // Adaptive dual-speed live scrubbing state
     pub scrubbing_seek: bool,
     pub dragging_trim_handle: bool,
     pub scrub_preview_secs: f64,
     last_scrub_target: f64,
-    scrub_refine_at: Option<Instant>,
+    last_scrub_instant: Instant,
+    pub scrub_refine_at: Option<Instant>,
     scrub_was_playing: bool,
     last_position_save: Instant,
 
@@ -135,14 +193,15 @@ pub struct AppState {
     pub req_drag_window: bool,
     pub req_copy_diagnostics: Option<String>,
 
-    // Background channel & non-blocking file dialog guard
+    // Background channel, wakeup hook & non-blocking file dialog guard
     dialog_open: bool,
     bg_tx: Sender<BgMessage>,
     bg_rx: Receiver<BgMessage>,
+    wakeup: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    pub fn new(wakeup: Arc<dyn Fn() + Send + Sync>) -> Self {
         let tools = discover_tools();
         let capabilities = CodecCapabilityTable::default();
         let encoders = EncoderProfileTable::default();
@@ -172,6 +231,7 @@ impl AppState {
                 Some("libmpv-2.dll not found in app directory, runtime/, or PATH.".into()),
             ),
         };
+        let backend_event_rx = backend.as_ref().map(|b| b.subscribe());
 
         let (bg_tx, bg_rx) = bounded(32);
 
@@ -180,13 +240,16 @@ impl AppState {
         {
             let tx = bg_tx.clone();
             let enc_table = encoders.clone();
+            let wake = wakeup.clone();
             std::thread::spawn(move || {
                 let found = detect_hardware_encoders(&ffmpeg, &enc_table);
                 let _ = tx.send(BgMessage::HwEncodersReady(found));
+                wake();
             });
         }
 
         let snapshot = backend.as_ref().map(|b| b.snapshot()).unwrap_or_default();
+        let title_upper = snapshot.title.to_uppercase();
         let last_snapshot_version = backend
             .as_ref()
             .map(|b| b.snapshot_version())
@@ -196,6 +259,7 @@ impl AppState {
         Self {
             tools,
             backend,
+            backend_event_rx,
             backend_error,
             snapshot,
             last_snapshot_version,
@@ -203,6 +267,12 @@ impl AppState {
             settings,
             recent_files,
             folder: FolderContext::new(),
+            title_upper,
+            folder_cache_gen: u64::MAX,
+            folder_cache_wrap: false,
+            folder_pos_cached: None,
+            prev_tooltip_upper: None,
+            next_tooltip_upper: None,
             capabilities,
             encoders,
             available_hw_encoders: cached_hw.unwrap_or_default(),
@@ -224,6 +294,7 @@ impl AppState {
             save_sheet_open: false,
             export_requested_mode: RequestedExportMode::Native,
             export_quality: QualityPreset::High,
+            export_codec: VideoCodecChoice::Auto,
             export_resolution: ResolutionCap::Original,
             export_container_override: String::new(),
             export_copy_audio: false,
@@ -233,23 +304,48 @@ impl AppState {
             export_progress: None,
             export_cancel: Arc::new(AtomicBool::new(false)),
             export_progress_rx: None,
+            export_tab_t: 1.0,
+            export_tab_alpha: 1.0,
+            last_export_mode: RequestedExportMode::Native,
+            editing_title: false,
+            title_edit_buf: String::new(),
+            title_edit_just_opened: false,
+            hud_t: 1.0,
             hud_alpha: 1.0,
             ui_manually_hidden: false,
             hide_click_pos: None,
             last_pointer_pos: None,
             last_pointer_activity: now,
             arrow_reveal_until: now,
+            left_arrow_t: 0.0,
+            right_arrow_t: 0.0,
             left_arrow_alpha: 0.0,
             right_arrow_alpha: 0.0,
+            popover_t: 0.0,
+            popover_alpha: 0.0,
+            rendered_popover: ActivePopover::None,
+            sheet_t: 0.0,
+            sheet_alpha: 0.0,
+            trim_t: 0.0,
+            trim_anim: 0.0,
+            loading_from_landing: false,
+            loading_path: None,
+            loading_started_at: None,
+            load_fade_hold_until: None,
+            load_fade_t: 0.0,
+            load_fade_alpha: 0.0,
+            fs_veil_alpha: 0.0,
             show_remaining_time: false,
             active_popover: ActivePopover::None,
             is_fullscreen: false,
             is_maximized: false,
             toast: None,
+            osd_flash: None,
             scrubbing_seek: false,
             dragging_trim_handle: false,
             scrub_preview_secs: 0.0,
             last_scrub_target: -1.0,
+            last_scrub_instant: now,
             scrub_refine_at: None,
             scrub_was_playing: false,
             last_position_save: now,
@@ -262,7 +358,21 @@ impl AppState {
             dialog_open: false,
             bg_tx,
             bg_rx,
+            wakeup,
         }
+    }
+
+    fn sync_folder_cache(&mut self) {
+        let folder_gen = self.folder.generation();
+        let wrap = self.settings.wrap_folder_navigation;
+        if folder_gen == self.folder_cache_gen && wrap == self.folder_cache_wrap {
+            return;
+        }
+        self.folder_cache_gen = folder_gen;
+        self.folder_cache_wrap = wrap;
+        self.folder_pos_cached = self.folder.position_display();
+        self.prev_tooltip_upper = self.folder.prev_tooltip(wrap).map(|s| s.to_uppercase());
+        self.next_tooltip_upper = self.folder.next_tooltip(wrap).map(|s| s.to_uppercase());
     }
 
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
@@ -320,6 +430,8 @@ impl AppState {
             }
         }
 
+        let from_landing = self.snapshot.path.is_none() || self.loading_from_landing;
+
         self.index_cancel.store(true, Ordering::Relaxed);
         self.current_probe = None;
         self.current_index = None;
@@ -330,9 +442,19 @@ impl AppState {
         self.cached_plan = None;
         self.save_sheet_open = false;
         self.active_popover = ActivePopover::None;
+        self.editing_title = false;
         self.ui_manually_hidden = false;
         self.hide_click_pos = None;
         self.last_fitted_dims = (0, 0);
+        self.pending_aspect_fit = None;
+        if from_landing {
+            self.loading_from_landing = true;
+            self.loading_path = Some(path.clone());
+            self.loading_started_at = Some(Instant::now());
+            self.load_fade_hold_until = None;
+            self.load_fade_t = 0.0;
+            self.load_fade_alpha = 0.0;
+        }
         self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
         self.poke_hud();
 
@@ -343,11 +465,170 @@ impl AppState {
                 start_secs,
             })
         {
-            self.show_toast(format!("Could not open file: {e}"), true, None);
+            self.loading_from_landing = false;
+            self.loading_path = None;
+            self.loading_started_at = None;
+            self.show_toast(format!("COULD NOT OPEN FILE: {e}"), true, None);
             return;
         }
 
         self.start_background_indexing(path);
+    }
+
+    /// True once a file is loaded and ready to display (i.e. not waiting on the main menu for first frame).
+    pub fn is_video_view_active(&self) -> bool {
+        self.snapshot.path.is_some() && !self.loading_from_landing
+    }
+
+    /// Called by `main.rs` once libmpv has rendered an actual video frame into `VideoFbo`.
+    /// Fits the window cleanly behind a brief flat `#121316` canvas, then performs a clean simple fade!
+    pub fn notify_video_frame_rendered(&mut self) {
+        if !self.loading_from_landing {
+            return;
+        }
+        let dims = (self.snapshot.video_width, self.snapshot.video_height);
+        if dims.0 > 0 && dims.1 > 0 {
+            self.loading_from_landing = false;
+            self.loading_path = None;
+            self.loading_started_at = None;
+            self.last_fitted_dims = dims;
+            self.pending_aspect_fit = Some(dims);
+            // Hold solid #121316 veil for 45 ms while Win32 finishes aspect resize, then fade cleanly!
+            self.load_fade_hold_until = Some(Instant::now() + Duration::from_millis(45));
+            self.load_fade_t = 1.0;
+            self.load_fade_alpha = 1.0;
+            self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
+            self.poke_hud();
+        }
+    }
+
+    /// Enter inline title editing mode for the currently playing video (edits file stem cleanly).
+    pub fn begin_title_edit(&mut self) {
+        let Some(path) = &self.snapshot.path else {
+            return;
+        };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if stem.is_empty() {
+            return;
+        }
+        self.title_edit_buf = stem;
+        self.editing_title = true;
+        self.title_edit_just_opened = true;
+        self.active_popover = ActivePopover::None;
+        self.poke_hud();
+    }
+
+    pub fn cancel_title_edit(&mut self) {
+        self.editing_title = false;
+        self.title_edit_just_opened = false;
+    }
+
+    /// Commit inline video title edit — renames the file on disk safely (handling Windows mpv file locks!).
+    pub fn commit_title_edit(&mut self) {
+        if !self.editing_title {
+            return;
+        }
+        self.editing_title = false;
+        self.title_edit_just_opened = false;
+
+        let Some(old_path) = self.snapshot.path.clone() else {
+            return;
+        };
+        let new_stem = self.title_edit_buf.trim().to_string();
+        if new_stem.is_empty() {
+            return;
+        }
+        let illegal = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+        if new_stem.chars().any(|c| illegal.contains(&c) || c.is_control())
+            || new_stem.ends_with('.')
+        {
+            self.show_toast("INVALID FILENAME CHARACTERS".into(), true, None);
+            return;
+        }
+
+        let old_stem = old_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if new_stem == old_stem {
+            return;
+        }
+
+        let parent = old_path.parent().unwrap_or_else(|| Path::new("."));
+        let new_filename = match old_path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if !ext.is_empty() => format!("{new_stem}.{ext}"),
+            _ => new_stem.clone(),
+        };
+        let new_path = ffmpeg_worker::clean_display_path(&parent.join(&new_filename));
+
+        if new_path.exists()
+            && new_path.to_string_lossy().to_lowercase()
+                != old_path.to_string_lossy().to_lowercase()
+        {
+            self.show_toast(format!("FILE ALREADY EXISTS: {}", new_filename.to_uppercase()), true, None);
+            return;
+        }
+
+        // Fast path: try direct OS rename first
+        let mut reopened_after_unlock = false;
+        if let Err(first_err) = std::fs::rename(&old_path, &new_path) {
+            // On Windows, libmpv may hold a read handle without delete sharing -> stop briefly, rename, reopen!
+            let saved_pos = self.snapshot.position_secs;
+            let was_paused = self.snapshot.state != PlaybackState::Playing;
+            if let Some(b) = &self.backend {
+                let _ = b.send(PlaybackCommand::Stop);
+                let mut renamed = false;
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    if std::fs::rename(&old_path, &new_path).is_ok() {
+                        renamed = true;
+                        break;
+                    }
+                }
+                if !renamed {
+                    let _ = b.send(PlaybackCommand::Open {
+                        path: old_path,
+                        start_paused: was_paused,
+                        start_secs: Some(saved_pos),
+                    });
+                    self.show_toast(format!("RENAME FAILED: {first_err}"), true, None);
+                    return;
+                }
+                let _ = b.send(PlaybackCommand::Open {
+                    path: new_path.clone(),
+                    start_paused: was_paused,
+                    start_secs: Some(saved_pos),
+                });
+                reopened_after_unlock = true;
+            } else {
+                self.show_toast(format!("RENAME FAILED: {first_err}"), true, None);
+                return;
+            }
+        }
+
+        // Update all in-memory & persisted references cleanly
+        self.snapshot.path = Some(new_path.clone());
+        self.snapshot.title = new_filename.clone();
+        self.title_upper = new_filename.to_uppercase();
+        if let Some(trim) = self.saved_trims.remove(&old_path) {
+            self.saved_trims.insert(new_path.clone(), trim);
+        }
+        self.folder.open_file(new_path.clone());
+        let _ = self.folder.refresh_now();
+        self.sync_folder_cache();
+        if let Some(lib) = &self.library {
+            let _ = lib.record_recent(&new_path);
+            if let Ok(rec) = lib.recent_files(10) {
+                self.recent_files = rec;
+            }
+        }
+        if !reopened_after_unlock {
+            self.refresh_default_output_path();
+        }
+        self.flash_osd(format!("RENAMED  {}", new_filename.to_uppercase()));
     }
 
     fn start_background_indexing(&mut self, path: PathBuf) {
@@ -368,6 +649,7 @@ impl AppState {
         self.indexing_in_progress = true;
 
         let tx = self.bg_tx.clone();
+        let wake = self.wakeup.clone();
         std::thread::spawn(move || {
             let probe = probe_media(&ffprobe, &path).ok();
             let (index, error) = if let Some(idx) = cached_idx {
@@ -388,6 +670,7 @@ impl AppState {
                 index,
                 error,
             });
+            wake();
         });
     }
 
@@ -418,6 +701,7 @@ impl AppState {
         }
         self.dialog_open = true;
         let tx = self.bg_tx.clone();
+        let wake = self.wakeup.clone();
         std::thread::spawn(move || {
             let files = rfd::FileDialog::new()
                 .add_filter(
@@ -429,6 +713,7 @@ impl AppState {
                 )
                 .pick_files();
             let _ = tx.send(BgMessage::OpenFilesPicked(files));
+            wake();
         });
     }
 
@@ -438,11 +723,13 @@ impl AppState {
         }
         self.dialog_open = true;
         let tx = self.bg_tx.clone();
+        let wake = self.wakeup.clone();
         std::thread::spawn(move || {
             let file = rfd::FileDialog::new()
                 .add_filter("Subtitles", &["srt", "ass", "ssa", "vtt", "sub"])
                 .pick_file();
             let _ = tx.send(BgMessage::SubtitlePicked(file));
+            wake();
         });
     }
 
@@ -503,28 +790,35 @@ impl AppState {
                 b.set_scrubbing_fast_mode(true);
             }
             self.last_scrub_target = self.snapshot.position_secs;
+            self.last_scrub_instant = Instant::now();
             self.scrub_refine_at = None;
         }
     }
 
-    /// Adaptive dual-speed scrub:
-    /// - Rapid drag -> `SeekMode::Keyframe` (~10 ms = ~100 FPS!) + schedules 55 ms exact refine
-    /// - Fine/slow drag -> `SeekMode::Accurate` for exact frame preview
+    /// Velocity-aware adaptive dual-speed scrub:
+    /// - Fast/continuous drag (short or long media) -> `SeekMode::Keyframe` (~10 ms) + 48 ms exact refine
+    /// - Slow precision drag -> `SeekMode::Accurate` for exact frame-by-frame inspection
     pub fn scrub_to_adaptive(&mut self, target_secs: f64) {
-        let clamped = target_secs.clamp(0.0, self.snapshot.duration_secs.max(0.0));
+        let dur = self.snapshot.duration_secs.max(0.0);
+        let clamped = target_secs.clamp(0.0, dur);
+        let now = Instant::now();
+        let dt = (now - self.last_scrub_instant)
+            .as_secs_f64()
+            .clamp(0.004, 0.25);
         let delta = (clamped - self.last_scrub_target).abs();
+        let vel_secs = delta / dt;
+        let vel_frac = (delta / dur.max(1.0)) / dt;
         self.scrub_preview_secs = clamped;
 
-        // If moving rapidly across timeline, use 10ms keyframe seek for fluid 100fps scrubbing,
-        // and schedule an exact-frame refine 55ms after pointer slows/stops!
-        let mode = if delta > 0.25 {
-            self.scrub_refine_at = Some(Instant::now() + Duration::from_millis(55));
+        let mode = if vel_frac > 0.08 || vel_secs > 1.4 || delta > 0.20 {
+            self.scrub_refine_at = Some(now + Duration::from_millis(48));
             SeekMode::Keyframe
         } else {
             self.scrub_refine_at = None;
             SeekMode::Accurate
         };
         self.last_scrub_target = clamped;
+        self.last_scrub_instant = now;
         self.seek_to(clamped, mode);
     }
 
@@ -547,6 +841,20 @@ impl AppState {
             self.scrub_was_playing = false;
             self.send_cmd(PlaybackCommand::Play);
         }
+    }
+
+    /// Instant click-to-seek: jumps immediately via fast ~10 ms keyframe seek so preview updates
+    /// just as fast as scrubbing, then automatically refines to exact frame 35 ms later!
+    pub fn instant_seek_with_refine(&mut self, target_secs: f64) {
+        let clamped = target_secs.clamp(0.0, self.snapshot.duration_secs.max(0.0));
+        self.scrub_preview_secs = clamped;
+        self.last_scrub_target = clamped;
+        self.last_scrub_instant = Instant::now();
+        self.seek_to(clamped, SeekMode::Keyframe);
+        if let Some(b) = &self.backend {
+            b.flush_pending_seek();
+        }
+        self.scrub_refine_at = Some(Instant::now() + Duration::from_millis(35));
     }
 
     pub fn seek_to(&mut self, target_secs: f64, mode: SeekMode) {
@@ -742,12 +1050,14 @@ impl AppState {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "clip.mp4".into());
         let tx = self.bg_tx.clone();
+        let wake = self.wakeup.clone();
         std::thread::spawn(move || {
             let chosen = rfd::FileDialog::new()
                 .set_directory(&parent)
                 .set_file_name(&file_name)
                 .save_file();
             let _ = tx.send(BgMessage::ExportPathPicked(chosen));
+            wake();
         });
     }
 
@@ -786,6 +1096,7 @@ impl AppState {
         self.export_running = true;
 
         let bg_tx = self.bg_tx.clone();
+        let wake = self.wakeup.clone();
         std::thread::spawn(move || {
             let res = execute_export(
                 &ffmpeg,
@@ -802,6 +1113,7 @@ impl AppState {
             )
             .map_err(|e| e.to_string());
             let _ = bg_tx.send(BgMessage::ExportDone(res));
+            wake();
         });
     }
 
@@ -843,6 +1155,7 @@ impl AppState {
         ExportOptions {
             requested_mode: self.export_requested_mode,
             quality: self.export_quality,
+            codec_override: self.export_codec,
             resolution: self.export_resolution,
             container_override: if self.export_container_override.is_empty() {
                 None
@@ -902,7 +1215,7 @@ impl AppState {
     }
 
     pub fn poll(&mut self) {
-        // Fire deferred exact-frame scrub refine if user paused pointer for 55ms while dragging
+        // Fire deferred exact-frame scrub refine if user paused pointer for ~48ms while dragging
         if let Some(at) = self.scrub_refine_at
             && Instant::now() >= at
         {
@@ -911,54 +1224,102 @@ impl AppState {
             self.seek_to(target, SeekMode::Accurate);
         }
 
-        if let Some(b) = self.backend.clone() {
-            let rx = b.subscribe();
-            let mut eos = false;
+        // Immediately flush any coalesced scrub seek as soon as previous frame finished decoding
+        if (self.scrubbing_seek || self.dragging_trim_handle)
+            && let Some(b) = &self.backend
+        {
+            b.flush_pending_seek();
+        }
+
+        let mut eos = false;
+        let mut latest_pts = None;
+        let mut backend_err = None;
+        if let Some(rx) = &self.backend_event_rx {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     PlaybackEvent::EndOfStream => eos = true,
-                    PlaybackEvent::Error(msg) => {
-                        self.show_toast(format!("Playback error: {msg}"), true, None);
-                    }
+                    PlaybackEvent::Error(msg) => backend_err = Some(msg),
                     PlaybackEvent::FrameDisplayed { pts_secs } => {
-                        if let Some(idx) = &self.current_index
-                            && let Some(f) =
-                                idx.nearest_index_for_micros((pts_secs * 1_000_000.0).round() as i64)
-                        {
-                            self.current_frame_idx = f;
-                        }
+                        latest_pts = Some(pts_secs);
                     }
                     _ => {}
                 }
             }
+        }
+        if let Some(msg) = backend_err {
+            self.show_toast(format!("PLAYBACK ERROR: {msg}"), true, None);
+        }
+        // Coalesce frame index binary search to AT MOST ONCE per frame, and only when trim mode needs it!
+        if self.trim_mode
+            && let Some(pts_secs) = latest_pts
+            && let Some(idx) = &self.current_index
+            && let Some(f) = idx.nearest_index_for_micros((pts_secs * 1_000_000.0).round() as i64)
+        {
+            self.current_frame_idx = f;
+        }
 
+        if let Some(b) = &self.backend {
             // ZERO-ALLOCATION hot path: only clone PlaybackSnapshot when metadata/state actually changed!
             let ver = b.snapshot_version();
             if ver != self.last_snapshot_version {
                 self.last_snapshot_version = ver;
                 self.snapshot = b.snapshot();
+                self.title_upper = self.snapshot.title.to_uppercase();
             } else {
                 self.snapshot.position_secs = b.position_secs_fast();
             }
 
             let dims = (self.snapshot.video_width, self.snapshot.video_height);
-            if dims.0 > 0 && dims.1 > 0 && dims != self.last_fitted_dims {
+            if !self.loading_from_landing
+                && dims.0 > 0
+                && dims.1 > 0
+                && dims != self.last_fitted_dims
+            {
                 self.last_fitted_dims = dims;
                 self.pending_aspect_fit = Some(dims);
             }
+        }
 
-            if eos && self.settings.auto_advance_folder && !self.trim_mode {
-                self.navigate_next();
+        // Safety fallback for audio-only files, errors, or slow loads while waiting on landing menu
+        if self.loading_from_landing {
+            if matches!(self.snapshot.state, PlaybackState::Failed(_)) {
+                self.loading_from_landing = false;
+                self.loading_path = None;
+                self.loading_started_at = None;
+                self.snapshot.path = None;
+            } else if let Some(started) = self.loading_started_at {
+                let elapsed = started.elapsed();
+                let audio_only_ready = matches!(
+                    self.snapshot.state,
+                    PlaybackState::Playing | PlaybackState::ReadyPaused
+                ) && self.snapshot.video_width == 0
+                    && elapsed >= Duration::from_millis(280);
+                if audio_only_ready || elapsed >= Duration::from_millis(2500) {
+                    self.loading_from_landing = false;
+                    self.loading_path = None;
+                    self.loading_started_at = None;
+                    let dims = (self.snapshot.video_width, self.snapshot.video_height);
+                    if dims.0 > 0 && dims.1 > 0 {
+                        self.last_fitted_dims = dims;
+                        self.pending_aspect_fit = Some(dims);
+                    }
+                    self.poke_hud();
+                }
             }
+        }
+
+        if eos && self.settings.auto_advance_folder && !self.trim_mode {
+            self.navigate_next();
         }
 
         let removed = self.folder.poll_events();
         if removed {
-            self.show_toast("Current file was removed from folder.".into(), false, None);
+            self.show_toast("CURRENT FILE WAS REMOVED FROM FOLDER".into(), false, None);
             if let Some(nearest) = self.folder.current().cloned() {
                 self.open_single_file(nearest, true, false);
             }
         }
+        self.sync_folder_cache();
 
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
@@ -1028,7 +1389,7 @@ impl AppState {
                                     Some(&err),
                                 );
                             }
-                            self.show_toast(format!("Export failed: {err}"), true, None);
+                            self.show_toast(format!("EXPORT FAILED: {err}"), true, None);
                         }
                     }
                 }
@@ -1078,9 +1439,15 @@ impl AppState {
                 self.toast = None;
             }
         }
+
+        if let Some(osd) = &self.osd_flash
+            && osd.created_at.elapsed() >= Duration::from_millis(760)
+        {
+            self.osd_flash = None;
+        }
     }
 
-    /// Snappy, consistent linear-paced transitions (~140ms in, ~170ms out — zero sluggish tail!).
+    /// Snappy smoothstep-eased transitions (130 ms in, 160 ms out — silky deceleration, zero sluggish tail!).
     pub fn update_fades(
         &mut self,
         dt_secs: f32,
@@ -1095,6 +1462,7 @@ impl AppState {
                 self.snapshot.path.is_none()
                     || self.snapshot.state != PlaybackState::Playing
                     || self.trim_mode
+                    || self.editing_title
                     || self.save_sheet_open
                     || self.active_popover != ActivePopover::None
                     || self.export_running
@@ -1105,12 +1473,13 @@ impl AppState {
             };
 
         let hud_target = if keep_hud_visible { 1.0 } else { 0.0 };
-        let hud_rate = if hud_target > self.hud_alpha {
-            1.0 / 0.13 // 130ms crisp fade-in
+        let hud_rate = if hud_target > self.hud_t {
+            1.0 / 0.13 // 130 ms crisp ease-in
         } else {
-            1.0 / 0.16 // 160ms crisp fade-out
+            1.0 / 0.16 // 160 ms crisp ease-out
         };
-        self.hud_alpha = move_linear(self.hud_alpha, hud_target, dt_secs * hud_rate);
+        self.hud_t = move_linear(self.hud_t, hud_target, dt_secs * hud_rate);
+        self.hud_alpha = smoothstep(self.hud_t);
 
         let intro_reveal = Instant::now() < self.arrow_reveal_until && !self.ui_manually_hidden;
         let left_target = if self.snapshot.path.is_some()
@@ -1132,16 +1501,140 @@ impl AppState {
 
         let arrow_in = 1.0 / 0.13;
         let arrow_out = 1.0 / 0.16;
-        self.left_arrow_alpha = move_linear(
-            self.left_arrow_alpha,
+        self.left_arrow_t = move_linear(
+            self.left_arrow_t,
             left_target,
-            dt_secs * if left_target > self.left_arrow_alpha { arrow_in } else { arrow_out },
+            dt_secs * if left_target > self.left_arrow_t { arrow_in } else { arrow_out },
         );
-        self.right_arrow_alpha = move_linear(
-            self.right_arrow_alpha,
+        self.right_arrow_t = move_linear(
+            self.right_arrow_t,
             right_target,
-            dt_secs * if right_target > self.right_arrow_alpha { arrow_in } else { arrow_out },
+            dt_secs * if right_target > self.right_arrow_t { arrow_in } else { arrow_out },
         );
+        self.left_arrow_alpha = smoothstep(self.left_arrow_t);
+        self.right_arrow_alpha = smoothstep(self.right_arrow_t);
+
+        // Popover smooth 115 ms open AND close animation
+        if self.active_popover != ActivePopover::None {
+            if self.active_popover != self.rendered_popover {
+                self.rendered_popover = self.active_popover;
+                self.popover_t = 0.0;
+            }
+            self.popover_t = move_linear(self.popover_t, 1.0, dt_secs / 0.115);
+        } else {
+            self.popover_t = move_linear(self.popover_t, 0.0, dt_secs / 0.115);
+            if self.popover_t <= 0.001 {
+                self.popover_t = 0.0;
+                self.rendered_popover = ActivePopover::None;
+            }
+        }
+        self.popover_alpha = smoothstep(self.popover_t);
+
+        // Export sheet smooth 130 ms open / 120 ms close animation
+        let sheet_target = if self.save_sheet_open { 1.0 } else { 0.0 };
+        let sheet_dur = if self.save_sheet_open { 0.13 } else { 0.12 };
+        self.sheet_t = move_linear(self.sheet_t, sheet_target, dt_secs / sheet_dur);
+        self.sheet_alpha = smoothstep(self.sheet_t);
+
+        // Export mode tab switch (NATIVE | CUSTOM | GIF) smooth 140 ms content fade/settle
+        if self.export_requested_mode != self.last_export_mode {
+            self.last_export_mode = self.export_requested_mode;
+            self.export_tab_t = 0.0;
+        }
+        self.export_tab_t = move_linear(self.export_tab_t, 1.0, dt_secs / 0.14);
+        self.export_tab_alpha = smoothstep(self.export_tab_t);
+
+        // Playback <-> Trim timeline smooth 170 ms morph
+        let trim_target = if self.trim_mode { 1.0 } else { 0.0 };
+        self.trim_t = move_linear(self.trim_t, trim_target, dt_secs / 0.17);
+        self.trim_anim = smoothstep(self.trim_t);
+
+        // Clean simple fade-in from #121316 after video aspect fit settles (ZERO vertical jump!)
+        if let Some(until) = self.load_fade_hold_until {
+            if Instant::now() >= until {
+                self.load_fade_hold_until = None;
+            }
+        }
+        if self.load_fade_hold_until.is_none() && self.load_fade_t > 0.0 {
+            self.load_fade_t = move_linear(self.load_fade_t, 0.0, dt_secs / 0.18);
+        }
+        self.load_fade_alpha = smoothstep(self.load_fade_t);
+    }
+
+    /// Tells the winit event loop the minimum cadence required — eliminating idle & hidden-HUD CPU/GPU waste!
+    pub fn repaint_hint(&self) -> RepaintHint {
+        let animating = (self.hud_t > 0.0 && self.hud_t < 1.0)
+            || (self.left_arrow_t > 0.0 && self.left_arrow_t < 1.0)
+            || (self.right_arrow_t > 0.0 && self.right_arrow_t < 1.0)
+            || (self.popover_t > 0.0 && self.popover_t < 1.0)
+            || (self.sheet_t > 0.0 && self.sheet_t < 1.0)
+            || (self.export_tab_t > 0.0 && self.export_tab_t < 1.0)
+            || (self.trim_t > 0.0 && self.trim_t < 1.0)
+            || self.load_fade_hold_until.is_some()
+            || self.load_fade_t > 0.0
+            || self.fs_veil_alpha > 0.001
+            || self.loading_from_landing
+            || self.scrubbing_seek
+            || self.dragging_trim_handle
+            || self.scrub_refine_at.is_some()
+            || self.osd_flash.is_some();
+
+        if animating {
+            return RepaintHint::HighRefresh;
+        }
+
+        if let Some(t) = &self.toast {
+            let ttl_ms = if t.reveal_path.is_some() { 9000 } else { 5000 };
+            let elapsed_ms = t.created_at.elapsed().as_millis() as u64;
+            if elapsed_ms < 140 || elapsed_ms + 220 >= ttl_ms {
+                return RepaintHint::HighRefresh;
+            }
+        }
+
+        if self.export_running {
+            return RepaintHint::Timed(Duration::from_millis(50));
+        }
+
+        if self.snapshot.state == PlaybackState::Playing {
+            // Video frames are paced directly by `UserEvent::MpvFrameReady`!
+            // Keep a gentle 120ms timer purely for HUD auto-hide timeout, folder watch, and position saves.
+            return RepaintHint::Timed(Duration::from_millis(120));
+        }
+
+        // Check nearest pending one-shot timer (arrow intro hide, toast expiration)
+        let now = Instant::now();
+        let mut soonest: Option<Duration> = None;
+        if self.arrow_reveal_until > now && !self.ui_manually_hidden {
+            soonest = Some(self.arrow_reveal_until.saturating_duration_since(now));
+        }
+        if let Some(t) = &self.toast {
+            let ttl = Duration::from_secs(if t.reveal_path.is_some() { 9 } else { 5 });
+            let rem = ttl.saturating_sub(t.created_at.elapsed());
+            let wake_in = rem.saturating_sub(Duration::from_millis(210)).max(Duration::from_millis(16));
+            soonest = Some(match soonest {
+                Some(s) => s.min(wake_in),
+                None => wake_in,
+            });
+        }
+        if self.indexing_in_progress {
+            let d = Duration::from_millis(250);
+            soonest = Some(match soonest {
+                Some(s) => s.min(d),
+                None => d,
+            });
+        }
+
+        match soonest {
+            Some(d) => RepaintHint::Timed(d.max(Duration::from_millis(16))),
+            None => RepaintHint::Idle,
+        }
+    }
+
+    pub fn flash_osd(&mut self, text: impl Into<String>) {
+        self.osd_flash = Some(OsdFlash {
+            text: text.into(),
+            created_at: Instant::now(),
+        });
     }
 
     pub fn poke_hud(&mut self) {
@@ -1250,12 +1743,13 @@ impl AppState {
     }
 
     pub fn cycle_fit_mode(&mut self) {
-        let next = match self.snapshot.fit_mode {
-            VideoFitMode::Fit => VideoFitMode::Fill,
-            VideoFitMode::Fill => VideoFitMode::Original,
-            VideoFitMode::Original => VideoFitMode::Fit,
+        let (next, label) = match self.snapshot.fit_mode {
+            VideoFitMode::Fit => (VideoFitMode::Fill, "FIT  FILL"),
+            VideoFitMode::Fill => (VideoFitMode::Original, "FIT  1:1"),
+            VideoFitMode::Original => (VideoFitMode::Fit, "FIT  WINDOW"),
         };
         self.send_cmd(PlaybackCommand::SetVideoFitMode(next));
+        self.flash_osd(label);
     }
 
     pub fn toggle_subtitles(&mut self) {
@@ -1266,22 +1760,23 @@ impl AppState {
             .filter(|t| t.kind == media_core::TrackKind::Subtitle)
             .collect();
         if sub_tracks.is_empty() {
-            self.show_toast("No subtitle tracks in this file.".into(), false, None);
+            self.flash_osd("NO SUBTITLES");
             return;
         }
         let any_selected = sub_tracks.iter().any(|t| t.selected);
         if any_selected {
             self.send_cmd(PlaybackCommand::SelectSubtitleTrack(None));
-            self.show_toast("SUBTITLES  OFF".into(), false, None);
+            self.flash_osd("SUBTITLES  OFF");
         } else {
             let first = sub_tracks[0].id;
-            let label = sub_tracks[0].display_label();
+            let label = sub_tracks[0].display_label().to_uppercase();
             self.send_cmd(PlaybackCommand::SelectSubtitleTrack(Some(first)));
-            self.show_toast(format!("SUBTITLES  {label}"), false, None);
+            self.flash_osd(format!("SUBTITLES  {label}"));
         }
     }
 }
 
+#[inline]
 fn move_linear(cur: f32, target: f32, max_delta: f32) -> f32 {
     if (target - cur).abs() <= max_delta {
         target
@@ -1290,4 +1785,10 @@ fn move_linear(cur: f32, target: f32, max_delta: f32) -> f32 {
     } else {
         cur - max_delta
     }
+}
+
+#[inline]
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }

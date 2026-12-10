@@ -14,7 +14,7 @@ use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
 use glutin_winit::{DisplayBuilder, GlWindow};
 use media_core::{PlaybackCommand, PlaybackState, SeekMode, StepDirection};
 use raw_window_handle::HasWindowHandle;
-use state::{ActivePopover, AppState};
+use state::{ActivePopover, AppState, RepaintHint};
 use std::ffi::CString;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -30,6 +30,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttri
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     MpvFrameReady,
+    BgWake,
 }
 
 /// Offscreen OpenGL FBO cache for libmpv video frames.
@@ -157,6 +158,15 @@ struct GlRuntime {
     egui_painter: egui_glow::Painter,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FsPhase {
+    Idle,
+    FadeIn { entering: bool },
+    WaitUnmaximize(Instant),
+    HoldAfterSwitch(Instant),
+    FadeOut,
+}
+
 struct VideApp {
     proxy: EventLoopProxy<UserEvent>,
     initial_paths: Vec<PathBuf>,
@@ -164,25 +174,42 @@ struct VideApp {
     gl_rt: Option<GlRuntime>,
     modifiers: ModifiersState,
     last_frame_time: Instant,
+    egui_repaint_after: Duration,
     pending_resize_dir: Option<ResizeDirection>,
     cursor_hidden: bool,
     dropped_batch: Vec<PathBuf>,
     last_drop_time: Option<Instant>,
+    // Fullscreen transition & maximized-window restore tracking
+    fs_phase: FsPhase,
+    fs_veil_t: f32,
+    was_maximized_before_fs: bool,
+    surface_size: (u32, u32),
+    last_min_inner_size: (u32, u32),
 }
 
 impl VideApp {
     fn new(proxy: EventLoopProxy<UserEvent>, initial_paths: Vec<PathBuf>) -> Self {
+        let wake_proxy = proxy.clone();
+        let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = wake_proxy.send_event(UserEvent::BgWake);
+        });
         Self {
             proxy,
             initial_paths,
-            state: AppState::new(),
+            state: AppState::new(wakeup),
             gl_rt: None,
             modifiers: ModifiersState::empty(),
             last_frame_time: Instant::now(),
+            egui_repaint_after: Duration::MAX,
             pending_resize_dir: None,
             cursor_hidden: false,
             dropped_batch: Vec::new(),
             last_drop_time: None,
+            fs_phase: FsPhase::Idle,
+            fs_veil_t: 0.0,
+            was_maximized_before_fs: false,
+            surface_size: (0, 0),
+            last_min_inner_size: (540, 480),
         }
     }
 
@@ -190,8 +217,9 @@ impl VideApp {
         let win_attrs = WindowAttributes::default()
             .with_title("vide")
             .with_decorations(false)
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(1240.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(500.0, 300.0));
+            .with_min_inner_size(LogicalSize::new(540.0, 480.0));
 
         let template = ConfigTemplateBuilder::new()
             .with_alpha_size(8)
@@ -297,6 +325,15 @@ impl VideApp {
             let paths = std::mem::take(&mut self.initial_paths);
             self.state.open_paths(paths);
         }
+
+        // Pre-render & swap 2 dark #121316 frames BEFORE revealing the window so Win32 never flashes white!
+        self.render_frame();
+        self.render_frame();
+        if let Some(rt) = &self.gl_rt {
+            rt.window.set_visible(true);
+            rt.window.focus_window();
+            rt.window.request_redraw();
+        }
     }
 
     fn render_frame(&mut self) {
@@ -320,6 +357,100 @@ impl VideApp {
             return;
         };
 
+        // Keep window minimum size synchronized so the main menu NEVER crops content when resized
+        let desired_min = if !self.state.is_video_view_active() {
+            let recents = self.state.recent_files.len().min(5) as u32;
+            let min_h = if recents == 0 {
+                340
+            } else {
+                (316 + recents * 34).min(500)
+            };
+            (540u32, min_h)
+        } else {
+            (480u32, 270u32)
+        };
+        if desired_min != self.last_min_inner_size {
+            self.last_min_inner_size = desired_min;
+            rt.window.set_min_inner_size(Some(LogicalSize::new(
+                desired_min.0 as f64,
+                desired_min.1 as f64,
+            )));
+        }
+
+        // Advance cinema-grade fullscreen darken/reveal transition (fixes maximized -> fullscreen glitch!)
+        if self.state.req_toggle_fullscreen {
+            self.state.req_toggle_fullscreen = false;
+            if self.fs_phase == FsPhase::Idle {
+                let entering = rt.window.fullscreen().is_none();
+                self.fs_phase = FsPhase::FadeIn { entering };
+            }
+        }
+        match self.fs_phase {
+            FsPhase::Idle => {
+                self.fs_veil_t = 0.0;
+            }
+            FsPhase::FadeIn { entering } => {
+                self.fs_veil_t = (self.fs_veil_t + dt / 0.070).min(1.0);
+                if self.fs_veil_t >= 1.0 {
+                    if entering {
+                        if rt.window.is_maximized() {
+                            // CRITICAL: strip WS_MAXIMIZE BEFORE entering borderless fullscreen
+                            // so Windows never leaves a DWM accent border or taskbar-offset black bars!
+                            self.was_maximized_before_fs = true;
+                            rt.window.set_maximized(false);
+                            self.fs_phase = FsPhase::WaitUnmaximize(Instant::now());
+                        } else {
+                            self.was_maximized_before_fs = false;
+                            rt.window.set_fullscreen(Some(Fullscreen::Borderless(
+                                rt.window.current_monitor(),
+                            )));
+                            rt.video_fbo.valid = false;
+                            self.fs_phase = FsPhase::HoldAfterSwitch(Instant::now());
+                        }
+                    } else {
+                        rt.window.set_fullscreen(None);
+                        rt.video_fbo.valid = false;
+                        if self.was_maximized_before_fs {
+                            self.was_maximized_before_fs = false;
+                            rt.window.set_maximized(true);
+                        } else if self.state.snapshot.video_width > 0
+                            && self.state.snapshot.video_height > 0
+                        {
+                            window_win::fit_window_to_video_aspect(
+                                &rt.window,
+                                self.state.snapshot.video_width,
+                                self.state.snapshot.video_height,
+                            );
+                        }
+                        self.fs_phase = FsPhase::HoldAfterSwitch(Instant::now());
+                    }
+                }
+            }
+            FsPhase::WaitUnmaximize(started) => {
+                if !rt.window.is_maximized() || started.elapsed() >= Duration::from_millis(45) {
+                    rt.window.set_fullscreen(Some(Fullscreen::Borderless(
+                        rt.window.current_monitor(),
+                    )));
+                    rt.video_fbo.valid = false;
+                    self.fs_phase = FsPhase::HoldAfterSwitch(Instant::now());
+                }
+            }
+            FsPhase::HoldAfterSwitch(started) => {
+                if started.elapsed() >= Duration::from_millis(35) {
+                    self.fs_phase = FsPhase::FadeOut;
+                }
+            }
+            FsPhase::FadeOut => {
+                self.fs_veil_t = (self.fs_veil_t - dt / 0.165).max(0.0);
+                if self.fs_veil_t <= 0.001 {
+                    self.fs_veil_t = 0.0;
+                    self.fs_phase = FsPhase::Idle;
+                }
+            }
+        }
+        let vt = self.fs_veil_t;
+        self.state.fs_veil_alpha = (vt * vt * (3.0 - 2.0 * vt)) * 0.88;
+
         if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
             window_win::fit_window_to_video_aspect(&rt.window, vw, vh);
         }
@@ -328,6 +459,17 @@ impl VideApp {
         if phys.width == 0 || phys.height == 0 {
             return;
         }
+        // Keep OpenGL swapchain surface strictly synced to actual physical pixels (guards maximize/FS transitions!)
+        if self.surface_size != (phys.width, phys.height)
+            && let (Some(nw), Some(nh)) = (
+                NonZeroU32::new(phys.width),
+                NonZeroU32::new(phys.height),
+            )
+        {
+            rt.gl_surface.resize(&rt.gl_context, nw, nh);
+            self.surface_size = (phys.width, phys.height);
+            rt.video_fbo.valid = false;
+        }
         let w = phys.width as i32;
         let h = phys.height as i32;
 
@@ -335,7 +477,8 @@ impl VideApp {
         self.state.is_fullscreen = rt.window.fullscreen().is_some();
 
         // 1. Render libmpv into our cached offscreen VideoFbo ONLY when mpv has a fresh frame
-        //    (or after resize). On UI-only repaints, blit cached FBO in ~0.03ms with ZERO mpv lock!
+        //    (or after resize). While `loading_from_landing` is true, mpv still decodes into FBO
+        //    so the landing menu stays crisp until the VERY FIRST real video frame is ready!
         let mut rendered_new_video = false;
         if self.state.snapshot.path.is_some()
             && let Some(backend) = &self.state.backend
@@ -351,6 +494,15 @@ impl VideApp {
                 rt.video_fbo.valid = true;
                 rendered_new_video = mpv_updated;
             }
+            if rendered_new_video && self.state.loading_from_landing {
+                self.state.notify_video_frame_rendered();
+                if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
+                    window_win::fit_window_to_video_aspect(&rt.window, vw, vh);
+                }
+            }
+        }
+
+        if self.state.is_video_view_active() && rt.video_fbo.valid {
             unsafe {
                 rt.gl.disable(glow::SCISSOR_TEST);
                 rt.gl.disable(glow::BLEND);
@@ -358,7 +510,9 @@ impl VideApp {
             }
             rt.video_fbo.blit_to_default(&rt.gl, w, h);
         } else {
-            rt.video_fbo.valid = false;
+            if self.state.snapshot.path.is_none() {
+                rt.video_fbo.valid = false;
+            }
             unsafe {
                 rt.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 rt.gl.disable(glow::SCISSOR_TEST);
@@ -402,6 +556,12 @@ impl VideApp {
         if let Some(diag_text) = self.state.req_copy_diagnostics.take() {
             rt.egui_ctx.copy_text(diag_text);
         }
+
+        self.egui_repaint_after = full_output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
 
         rt.egui_state
             .handle_platform_output(&rt.window, full_output.platform_output);
@@ -455,21 +615,9 @@ impl VideApp {
                 );
             }
         }
+        // If fullscreen toggle was requested during this frame's UI pass, kick off redraw immediately
         if self.state.req_toggle_fullscreen {
-            self.state.req_toggle_fullscreen = false;
-            if rt.window.fullscreen().is_some() {
-                rt.window.set_fullscreen(None);
-                if self.state.snapshot.video_width > 0 && self.state.snapshot.video_height > 0 {
-                    window_win::fit_window_to_video_aspect(
-                        &rt.window,
-                        self.state.snapshot.video_width,
-                        self.state.snapshot.video_height,
-                    );
-                }
-            } else {
-                rt.window
-                    .set_fullscreen(Some(Fullscreen::Borderless(None)));
-            }
+            rt.window.request_redraw();
         }
     }
 
@@ -478,7 +626,11 @@ impl VideApp {
             && rt.egui_ctx.wants_keyboard_input()
         {
             if key == Key::Named(NamedKey::Escape) {
-                self.state.save_sheet_open = false;
+                if self.state.editing_title {
+                    self.state.cancel_title_edit();
+                } else if !self.state.export_running {
+                    self.state.save_sheet_open = false;
+                }
             }
             return;
         }
@@ -502,7 +654,9 @@ impl VideApp {
 
         match physical {
             PhysicalKey::Code(KeyCode::Space) | PhysicalKey::Code(KeyCode::MediaPlayPause) => {
+                let will_pause = self.state.snapshot.state == PlaybackState::Playing;
                 self.state.toggle_play_pause();
+                self.state.flash_osd(if will_pause { "PAUSE" } else { "PLAY" });
             }
             PhysicalKey::Code(KeyCode::ArrowLeft) => {
                 if self.state.trim_mode && self.state.snapshot.state != PlaybackState::Playing {
@@ -514,6 +668,7 @@ impl VideApp {
                         mode: SeekMode::Keyframe,
                     });
                     self.state.poke_hud();
+                    self.state.flash_osd(if shift { "-30S" } else { "-5S" });
                 }
             }
             PhysicalKey::Code(KeyCode::ArrowRight) => {
@@ -526,6 +681,7 @@ impl VideApp {
                         mode: SeekMode::Keyframe,
                     });
                     self.state.poke_hud();
+                    self.state.flash_osd(if shift { "+30S" } else { "+5S" });
                 }
             }
             PhysicalKey::Code(KeyCode::Comma) => {
@@ -538,18 +694,24 @@ impl VideApp {
             }
             PhysicalKey::Code(KeyCode::ArrowUp) => {
                 let v = (self.state.snapshot.volume + 5.0).min(150.0);
+                if self.state.snapshot.muted {
+                    self.state.send_cmd(PlaybackCommand::SetMute(false));
+                }
                 self.state.send_cmd(PlaybackCommand::SetVolume(v));
                 self.state.poke_hud();
+                self.state.flash_osd(format!("VOL  {:.0}%", v.round()));
             }
             PhysicalKey::Code(KeyCode::ArrowDown) => {
                 let v = (self.state.snapshot.volume - 5.0).max(0.0);
                 self.state.send_cmd(PlaybackCommand::SetVolume(v));
                 self.state.poke_hud();
+                self.state.flash_osd(format!("VOL  {:.0}%", v.round()));
             }
             PhysicalKey::Code(KeyCode::KeyM) => {
                 let next = !self.state.snapshot.muted;
                 self.state.send_cmd(PlaybackCommand::SetMute(next));
                 self.state.poke_hud();
+                self.state.flash_osd(if next { "MUTED" } else { "UNMUTED" });
             }
             PhysicalKey::Code(KeyCode::KeyF) => {
                 self.state.req_toggle_fullscreen = true;
@@ -568,12 +730,14 @@ impl VideApp {
                     self.state.toggle_trim_mode();
                 }
                 self.state.set_trim_in_to_current();
+                self.state.flash_osd("IN POINT SET");
             }
             PhysicalKey::Code(KeyCode::KeyO) => {
                 if !self.state.trim_mode {
                     self.state.toggle_trim_mode();
                 }
                 self.state.set_trim_out_to_current();
+                self.state.flash_osd("OUT POINT SET");
             }
             PhysicalKey::Code(KeyCode::PageDown) | PhysicalKey::Code(KeyCode::MediaTrackNext) => {
                 self.state.navigate_next();
@@ -582,7 +746,7 @@ impl VideApp {
                 self.state.navigate_prev();
             }
             PhysicalKey::Code(KeyCode::Escape) => {
-                if self.state.save_sheet_open {
+                if self.state.save_sheet_open && !self.state.export_running {
                     self.state.save_sheet_open = false;
                 } else if self.state.active_popover != ActivePopover::None {
                     self.state.active_popover = ActivePopover::None;
@@ -632,15 +796,19 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 let scale = rt.window.scale_factor() as f32;
                 let logical = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
                 self.state.on_pointer_moved(logical);
+                if self.state.snapshot.path.is_some() {
+                    rt.window.request_redraw();
+                }
 
                 if !self.state.is_fullscreen && !self.state.is_maximized {
                     let sz = rt.window.inner_size();
                     let logical_sz = egui::vec2(sz.width as f32 / scale, sz.height as f32 / scale);
+                    let prev_dir = self.pending_resize_dir;
                     self.pending_resize_dir =
                         window_win::hit_test_resize_border(logical, logical_sz, 6.0);
                     if let Some(dir) = self.pending_resize_dir {
                         rt.window.set_cursor(window_win::resize_cursor(dir));
-                    } else {
+                    } else if prev_dir.is_some() {
                         rt.window.set_cursor(CursorIcon::Default);
                     }
                 } else {
@@ -676,13 +844,15 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
-                if let Some(rt) = &self.gl_rt
+                if let Some(rt) = self.gl_rt.as_mut()
                     && let (Some(w), Some(h)) = (
                         NonZeroU32::new(new_size.width),
                         NonZeroU32::new(new_size.height),
                     )
                 {
                     rt.gl_surface.resize(&rt.gl_context, w, h);
+                    self.surface_size = (new_size.width, new_size.height);
+                    rt.video_fbo.valid = false;
                     rt.window.request_redraw();
                 }
             }
@@ -707,13 +877,29 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 };
                 if dy.abs() > 0.01 {
                     let next = (self.state.snapshot.volume + dy * 5.0).clamp(0.0, 150.0);
+                    if self.state.snapshot.muted && dy > 0.0 {
+                        self.state.send_cmd(PlaybackCommand::SetMute(false));
+                    }
                     self.state.send_cmd(PlaybackCommand::SetVolume(next));
                     self.state.poke_hud();
+                    self.state.flash_osd(format!("VOL  {:.0}%", next.round()));
+                    if let Some(rt) = &self.gl_rt {
+                        rt.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.pending_resize_dir = None;
+                if let Some(rt) = &self.gl_rt {
+                    rt.window.request_redraw();
                 }
             }
             WindowEvent::DroppedFile(path) => {
                 self.dropped_batch.push(path);
                 self.last_drop_time = Some(Instant::now());
+                if let Some(rt) = &self.gl_rt {
+                    rt.window.request_redraw();
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame();
@@ -732,23 +918,48 @@ impl ApplicationHandler<UserEvent> for VideApp {
             event_loop.exit();
             return;
         }
-        if let Some(rt) = &self.gl_rt {
-            let active_anim = self.state.snapshot.state == PlaybackState::Playing
-                || self.state.scrubbing_seek
-                || self.state.dragging_trim_handle
-                || (self.state.hud_alpha > 0.0 && self.state.hud_alpha < 1.0)
-                || (self.state.left_arrow_alpha > 0.0 && self.state.left_arrow_alpha < 1.0)
-                || (self.state.right_arrow_alpha > 0.0 && self.state.right_arrow_alpha < 1.0)
-                || self.state.export_running
-                || self.state.indexing_in_progress
-                || !self.dropped_batch.is_empty();
-            let interval = if active_anim {
-                Duration::from_millis(8) // High-refresh smooth 120Hz responsiveness when active!
-            } else {
-                Duration::from_millis(60)
-            };
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + interval));
-            rt.window.request_redraw();
+        let Some(rt) = &self.gl_rt else {
+            return;
+        };
+
+        // Determine the shortest requested wait interval from app animations, egui transitions,
+        // drag-drop batching, or active playback — sleeping completely (`Wait`) when idle!
+        let mut wait_dur: Option<Duration> = if self.fs_phase != FsPhase::Idle
+            || self.state.req_toggle_fullscreen
+        {
+            Some(Duration::from_millis(8))
+        } else {
+            match self.state.repaint_hint() {
+                RepaintHint::HighRefresh => Some(Duration::from_millis(8)),
+                RepaintHint::Timed(d) => Some(d),
+                RepaintHint::Idle => None,
+            }
+        };
+
+        if !self.dropped_batch.is_empty() {
+            let d = Duration::from_millis(20);
+            wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
+        }
+
+        if self.egui_repaint_after < Duration::from_secs(3600) {
+            let d = self.egui_repaint_after.max(Duration::from_millis(8));
+            wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
+        }
+
+        match wait_dur {
+            Some(dur) => {
+                let elapsed = self.last_frame_time.elapsed();
+                if elapsed >= dur {
+                    rt.window.request_redraw();
+                } else {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        self.last_frame_time + dur,
+                    ));
+                }
+            }
+            None => {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
         }
     }
 

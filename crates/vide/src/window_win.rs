@@ -32,16 +32,19 @@ pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32) {
     }
 
     let cur = window.inner_size();
+    let scale = window.scale_factor().max(1.0);
     let monitor_sz = window
         .current_monitor()
         .map(|m| m.size())
         .unwrap_or(PhysicalSize::new(1920, 1080));
 
-    let max_w = (monitor_sz.width as f64 * 0.86).max(640.0);
-    let max_h = (monitor_sz.height as f64 * 0.84).max(400.0);
+    let max_w = (monitor_sz.width as f64 * 0.86).max(640.0 * scale);
+    let max_h = (monitor_sz.height as f64 * 0.84).max(400.0 * scale);
+    let min_w_bound = 480.0 * scale;
+    let min_h_bound = 270.0 * scale;
 
     // Keep roughly the current window's visual footprint while locking exact aspect ratio
-    let cur_w = (cur.width as f64).max(520.0);
+    let cur_w = (cur.width as f64).max(520.0 * scale);
     let mut target_w = cur_w;
     let mut target_h = target_w / ratio;
 
@@ -53,12 +56,12 @@ pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32) {
         target_w = max_w;
         target_h = target_w / ratio;
     }
-    if target_w < 480.0 {
-        target_w = 480.0;
+    if target_w < min_w_bound {
+        target_w = min_w_bound;
         target_h = target_w / ratio;
     }
-    if target_h < 270.0 {
-        target_h = 270.0;
+    if target_h < min_h_bound {
+        target_h = min_h_bound;
         target_w = target_h * ratio;
     }
 
@@ -127,6 +130,7 @@ unsafe extern "system" fn aspect_ratio_wndproc(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT,
         WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
@@ -136,7 +140,9 @@ unsafe extern "system" fn aspect_ratio_wndproc(
         let ratio = f64::from_bits(LOCKED_ASPECT_BITS.load(Ordering::Acquire));
         if ratio > 0.1 {
             let rect = unsafe { &mut *(lparam as *mut RECT) };
-            let min_h = (270.0_f64).max(480.0 / ratio);
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let scale = if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 };
+            let min_h = (270.0 * scale).max((480.0 * scale) / ratio);
             let min_w = min_h * ratio;
 
             let cur_w = (rect.right - rect.left).max(1) as f64;

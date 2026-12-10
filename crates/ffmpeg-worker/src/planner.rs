@@ -100,6 +100,16 @@ fn estimate_source_total_bps(
     4_000_000.0
 }
 
+fn codec_compatible_with_container(codec: &str, container: &str) -> bool {
+    match container {
+        "webm" => matches!(codec, "vp9" | "vp8" | "av1"),
+        "mov" => matches!(codec, "h264" | "hevc" | "prores"),
+        "mp4" | "m4v" => matches!(codec, "h264" | "hevc" | "av1" | "mpeg4"),
+        "mkv" => true,
+        _ => true,
+    }
+}
+
 fn estimate_video_output_bytes(
     selection: &TrimSelection,
     index: &FrameIndex,
@@ -108,6 +118,7 @@ fn estimate_video_output_bytes(
     mode: ExportMode,
     quality: QualityPreset,
     resolution: ResolutionCap,
+    target_codec: &str,
     copy_audio: bool,
 ) -> u64 {
     let src_total_bps = estimate_source_total_bps(selection, index, probe);
@@ -131,19 +142,25 @@ fn estimate_video_output_bytes(
                 _ => 1.0,
             };
             let qual_mult = match quality {
-                QualityPreset::NearNative => 0.96,
+                QualityPreset::Native => 0.96,
                 QualityPreset::High => 0.62,
                 QualityPreset::Medium => 0.36,
                 QualityPreset::Low => 0.18,
             };
-            let video_bps = (src_video_bps * res_scale * qual_mult).max(120_000.0);
+            let codec_mult = match target_codec {
+                "av1" => 0.58,
+                "hevc" => 0.72,
+                "vp9" => 0.74,
+                _ => 1.0,
+            };
+            let video_bps = (src_video_bps * res_scale * qual_mult * codec_mult).max(100_000.0);
             let audio_bps = if !has_audio {
                 0.0
             } else if copy_audio {
                 src_audio_bps
             } else {
                 match quality {
-                    QualityPreset::NearNative => 256_000.0,
+                    QualityPreset::Native => 256_000.0,
                     QualityPreset::High => 192_000.0,
                     QualityPreset::Medium => 160_000.0,
                     QualityPreset::Low => 128_000.0,
@@ -199,6 +216,51 @@ pub fn plan_export(
     capabilities: &CodecCapabilityTable,
     encoders: &EncoderProfileTable,
     available_hw: &[String],
+) -> ExportPlan {
+    plan_export_inner(
+        selection,
+        index,
+        probe,
+        options,
+        capabilities,
+        encoders,
+        available_hw,
+        false,
+    )
+}
+
+/// Plan a guaranteed Full re-encode (used by executor's fallback when Copy/Smart verification fails).
+pub fn plan_export_force_full(
+    selection: &TrimSelection,
+    index: &FrameIndex,
+    probe: Option<&MediaProbeInfo>,
+    options: &ExportOptions,
+    capabilities: &CodecCapabilityTable,
+    encoders: &EncoderProfileTable,
+    available_hw: &[String],
+) -> ExportPlan {
+    plan_export_inner(
+        selection,
+        index,
+        probe,
+        options,
+        capabilities,
+        encoders,
+        available_hw,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_export_inner(
+    selection: &TrimSelection,
+    index: &FrameIndex,
+    probe: Option<&MediaProbeInfo>,
+    options: &ExportOptions,
+    capabilities: &CodecCapabilityTable,
+    encoders: &EncoderProfileTable,
+    available_hw: &[String],
+    force_full: bool,
 ) -> ExportPlan {
     let in_idx = selection.in_frame.index.min(index.len().saturating_sub(1));
     let out_idx = selection
@@ -283,7 +345,7 @@ pub fn plan_export(
         };
     }
 
-    let container = match options.requested_mode {
+    let mut container = match options.requested_mode {
         RequestedExportMode::Native => pick_output_container(&selection.source_path, probe, None),
         RequestedExportMode::Custom => pick_output_container(
             &selection.source_path,
@@ -293,12 +355,35 @@ pub fn plan_export(
         RequestedExportMode::Gif => unreachable!(),
     };
 
-    let build_full = |quality: QualityPreset, resolution: ResolutionCap, is_native_fallback: bool| -> ExportPlan {
-        let target_codec = if container == "webm" {
-            "vp9"
+    // Resolve target codec for Custom mode & guarantee container/codec compatibility
+    let chosen_codec_name: String = if options.requested_mode == RequestedExportMode::Custom {
+        if let Some(explicit) = options.codec_override.codec_name() {
+            if !codec_compatible_with_container(explicit, &container) {
+                container = match explicit {
+                    "vp9" => "webm".to_string(),
+                    "av1" => "mkv".to_string(),
+                    _ => "mp4".to_string(),
+                };
+            }
+            explicit.to_string()
+        } else if container == "webm" {
+            if video_codec == "av1" || video_codec == "vp9" {
+                video_codec.clone()
+            } else {
+                "vp9".to_string()
+            }
         } else {
-            &video_codec
-        };
+            video_codec.clone()
+        }
+    } else {
+        video_codec.clone()
+    };
+
+    let build_full = |quality: QualityPreset,
+                      resolution: ResolutionCap,
+                      target_codec: &str,
+                      is_native_fallback: bool|
+     -> ExportPlan {
         let (enc, enc_args) =
             pick_encoder(encoders, target_codec, available_hw, quality, false);
         let seek_us = (pts_i - eps).max(0);
@@ -345,6 +430,7 @@ pub fn plan_export(
             ExportMode::Full,
             quality,
             resolution,
+            target_codec,
             options.copy_audio,
         );
         ExportPlan {
@@ -375,12 +461,19 @@ pub fn plan_export(
         }
     };
 
-    // Mode 2: Custom (always re-encodes with selected QualityPreset & ResolutionCap)
-    if options.requested_mode == RequestedExportMode::Custom {
-        return build_full(options.quality, options.resolution, false);
+    // Custom mode with non-Native quality, scaling, or codec transcode (or forced fallback) -> direct Full encode
+    let custom_can_lossless_remux = !force_full
+        && options.requested_mode == RequestedExportMode::Custom
+        && options.quality == QualityPreset::Native
+        && options.resolution == ResolutionCap::Original
+        && chosen_codec_name == video_codec
+        && codec_compatible_with_container(&video_codec, &container);
+
+    if force_full || (options.requested_mode == RequestedExportMode::Custom && !custom_can_lossless_remux) {
+        return build_full(options.quality, options.resolution, &chosen_codec_name, force_full);
     }
 
-    // Mode 1: Native (Auto exact ladder: Copy -> Smart Render -> Near-Native Full)
+    // Native (or Custom Native lossless remux into compatible container): Copy -> Smart -> Native Full
     let copy_eligible = index.reliable
         && can_copy_codec
         && index.is_copy_eligible_start(in_idx, trust_kf)
@@ -411,8 +504,9 @@ pub fn plan_export(
             probe,
             clip_secs,
             ExportMode::Copy,
-            QualityPreset::NearNative,
+            QualityPreset::Native,
             ResolutionCap::Original,
+            &video_codec,
             true,
         );
         return ExportPlan {
@@ -430,7 +524,7 @@ pub fn plan_export(
             container,
             video_encoder: None,
             encoder_args: Vec::new(),
-            quality: QualityPreset::NearNative,
+            quality: QualityPreset::Native,
             resolution: ResolutionCap::Original,
             gif: options.gif.clone(),
             expected_frame_count: (out_idx + 1).saturating_sub(in_idx),
@@ -526,7 +620,7 @@ pub fn plan_export(
                 encoders,
                 &video_codec,
                 available_hw,
-                QualityPreset::NearNative,
+                QualityPreset::Native,
                 true,
             );
             let reenc_secs = reencoded_us as f64 / 1_000_000.0;
@@ -554,8 +648,9 @@ pub fn plan_export(
                 probe,
                 clip_secs,
                 ExportMode::Smart,
-                QualityPreset::NearNative,
+                QualityPreset::Native,
                 ResolutionCap::Original,
+                &video_codec,
                 false,
             );
             return ExportPlan {
@@ -565,7 +660,7 @@ pub fn plan_export(
                 container,
                 video_encoder: Some(enc),
                 encoder_args: enc_args,
-                quality: QualityPreset::NearNative,
+                quality: QualityPreset::Native,
                 resolution: ResolutionCap::Original,
                 gif: options.gif.clone(),
                 expected_frame_count: out_excl - in_idx,
@@ -580,5 +675,10 @@ pub fn plan_export(
     }
 
     // Native fallback when cut is inside a single GOP or codec isn't smart-render enabled
-    build_full(QualityPreset::NearNative, ResolutionCap::Original, true)
+    build_full(
+        QualityPreset::Native,
+        ResolutionCap::Original,
+        &chosen_codec_name,
+        options.requested_mode == RequestedExportMode::Native,
+    )
 }

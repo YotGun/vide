@@ -230,12 +230,27 @@ impl MpvBackend {
     }
 
     /// Enable fast-decode optimizations while actively scrubbing (skips non-ref deblocking
-    /// and disables PCIe hwdec readback if needed for snappier GOP decode).
+    /// for snappier GOP decode).
     pub fn set_scrubbing_fast_mode(&self, active: bool) {
         let _ = self.set_prop_str(
             "vd-lavc-skiploopfilter",
             if active { "nonref" } else { "default" },
         );
+    }
+
+    /// Immediately dispatch any coalesced scrub seek once the previous frame finishes decoding,
+    /// eliminating up to 5–40 ms wait latency on the mpv event thread.
+    pub fn flush_pending_seek(&self) {
+        if self.seek_in_flight.load(Ordering::Acquire)
+            && self.last_seek_sent.lock().elapsed() < Duration::from_millis(36)
+        {
+            return;
+        }
+        if let Some((target, mode)) = self.pending_seek.lock().take() {
+            self.seek_in_flight.store(true, Ordering::Release);
+            *self.last_seek_sent.lock() = Instant::now();
+            let _ = dispatch_seek(&self.api, self.handle.0, target, mode);
+        }
     }
 
     pub fn init_gl_render<F, W>(

@@ -156,6 +156,10 @@ pub struct FolderContext {
     dir: Option<PathBuf>,
     entries: Vec<PathBuf>,
     current: Option<PathBuf>,
+    /// Cached index of `current` inside `entries` so per-frame UI queries do ZERO syscalls.
+    cached_index: Option<usize>,
+    /// Monotonic generation bumped whenever `entries` or `current` changes.
+    generation: u64,
     /// True if built from an explicit multi-file list instead of a folder.
     explicit_list: bool,
     watcher: Option<RecommendedWatcher>,
@@ -179,6 +183,8 @@ impl FolderContext {
             dir: None,
             entries: Vec::new(),
             current: None,
+            cached_index: None,
+            generation: 0,
             explicit_list: false,
             watcher: None,
             watcher_stop: Arc::new(AtomicBool::new(false)),
@@ -189,6 +195,25 @@ impl FolderContext {
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn recompute_cached_index(&mut self) {
+        self.cached_index = self.current.as_ref().and_then(|cur| {
+            // Fast path: direct PathBuf equality avoids any filesystem syscall
+            if let Some(pos) = self.entries.iter().position(|p| p == cur) {
+                return Some(pos);
+            }
+            // Fallback: canonicalized comparison only when direct match misses (e.g. casing/symlinks)
+            let cur_key = canonical_key(cur);
+            self.entries
+                .iter()
+                .position(|p| canonical_key(p) == cur_key)
+        });
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     /// Open a single file and asynchronously build its folder context (never blocks playback).
     pub fn open_file(&mut self, path: PathBuf) {
         let same_dir = self
@@ -196,16 +221,19 @@ impl FolderContext {
             .as_ref()
             .zip(path.parent())
             .is_some_and(|(cur_dir, new_dir)| {
-                !self.explicit_list && canonical_key(cur_dir) == canonical_key(new_dir)
+                !self.explicit_list
+                    && (cur_dir == new_dir || canonical_key(cur_dir) == canonical_key(new_dir))
             });
 
         self.current = Some(path.clone());
         if same_dir {
+            self.recompute_cached_index();
             // Ensure path is present even if freshly created
-            if self.current_index().is_none() {
+            if self.cached_index.is_none() {
                 self.entries.push(path);
                 self.entries
                     .sort_by(|a, b| natural_cmp(&file_name_str(a), &file_name_str(b)));
+                self.recompute_cached_index();
             }
             return;
         }
@@ -216,11 +244,13 @@ impl FolderContext {
         let Some(parent) = path.parent().map(Path::to_path_buf) else {
             self.dir = None;
             self.entries = vec![path];
+            self.recompute_cached_index();
             return;
         };
 
         self.dir = Some(parent.clone());
         self.entries = vec![path];
+        self.recompute_cached_index();
 
         // Async enumeration so opening the file never waits for a 10,000-file folder (Section 4.1).
         let tx = self.event_tx.clone();
@@ -244,6 +274,7 @@ impl FolderContext {
         paths.retain(|p| p.is_file());
         self.current = paths.first().cloned();
         self.entries = paths;
+        self.recompute_cached_index();
     }
 
     /// Poll background enumeration and debounced folder-watch events.
@@ -292,13 +323,14 @@ impl FolderContext {
 
     fn apply_new_entries(&mut self, entries: Vec<PathBuf>) -> bool {
         let had_current = self.current.is_some();
-        let prev_idx = self.current_index();
+        let prev_idx = self.cached_index;
         self.entries = entries;
+        self.recompute_cached_index();
 
         if !had_current {
             return false;
         }
-        if self.current_index().is_some() {
+        if self.cached_index.is_some() {
             return false;
         }
         // Current file disappeared: keep nearest neighbour available (Section 4.1).
@@ -307,6 +339,8 @@ impl FolderContext {
         {
             let nearest = old_i.min(self.entries.len() - 1);
             self.current = Some(self.entries[nearest].clone());
+            self.cached_index = Some(nearest);
+            self.generation = self.generation.wrapping_add(1);
         }
         true
     }
@@ -319,12 +353,9 @@ impl FolderContext {
         &self.entries
     }
 
+    /// O(1) zero-syscall cached index lookup.
     pub fn current_index(&self) -> Option<usize> {
-        let cur = self.current.as_ref()?;
-        let cur_key = canonical_key(cur);
-        self.entries
-            .iter()
-            .position(|p| p == cur || canonical_key(p) == cur_key)
+        self.cached_index
     }
 
     pub fn previous(&self, wrap: bool) -> Option<&PathBuf> {
@@ -488,11 +519,13 @@ mod tests {
             PathBuf::from("c.mp4"),
         ];
         ctx.current = Some(PathBuf::from("a.mp4"));
+        ctx.recompute_cached_index();
         assert!(ctx.previous(false).is_none());
         assert_eq!(ctx.previous(true), Some(&PathBuf::from("c.mp4")));
         assert_eq!(ctx.next(false), Some(&PathBuf::from("b.mp4")));
 
         ctx.current = Some(PathBuf::from("c.mp4"));
+        ctx.recompute_cached_index();
         assert!(ctx.next(false).is_none());
         assert_eq!(ctx.next(true), Some(&PathBuf::from("a.mp4")));
         assert_eq!(ctx.previous(false), Some(&PathBuf::from("b.mp4")));
