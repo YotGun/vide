@@ -30,6 +30,10 @@ pub struct RecentItem {
     pub opened_at: i64,
 }
 
+fn default_skip_interval() -> u32 {
+    10
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub wrap_folder_navigation: bool,
@@ -37,6 +41,8 @@ pub struct AppSettings {
     pub resume_on_arrow_nav: bool,
     pub hardware_decode: bool,
     pub volume: f64,
+    #[serde(default = "default_skip_interval")]
+    pub skip_interval_secs: u32,
 }
 
 impl Default for AppSettings {
@@ -47,6 +53,7 @@ impl Default for AppSettings {
             resume_on_arrow_nav: true,
             hardware_decode: true,
             volume: 100.0,
+            skip_interval_secs: default_skip_interval(),
         }
     }
 }

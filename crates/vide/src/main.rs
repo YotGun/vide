@@ -657,26 +657,28 @@ impl VideApp {
                 if self.state.trim_mode && self.state.snapshot.state != PlaybackState::Playing {
                     self.state.step_frame(StepDirection::Backward);
                 } else {
-                    let delta = if shift { -30.0 } else { -5.0 };
+                    let base = self.state.settings.skip_interval_secs.max(1);
+                    let secs = if shift { 30.max(base * 2) } else { base };
                     self.state.send_cmd(PlaybackCommand::SeekRelative {
-                        delta_secs: delta,
-                        mode: SeekMode::Keyframe,
+                        delta_secs: -(secs as f64),
+                        mode: SeekMode::Accurate,
                     });
                     self.state.poke_hud();
-                    self.state.flash_osd(if shift { "-30S" } else { "-5S" });
+                    self.state.flash_osd(format!("-{secs}S"));
                 }
             }
             PhysicalKey::Code(KeyCode::ArrowRight) => {
                 if self.state.trim_mode && self.state.snapshot.state != PlaybackState::Playing {
                     self.state.step_frame(StepDirection::Forward);
                 } else {
-                    let delta = if shift { 30.0 } else { 5.0 };
+                    let base = self.state.settings.skip_interval_secs.max(1);
+                    let secs = if shift { 30.max(base * 2) } else { base };
                     self.state.send_cmd(PlaybackCommand::SeekRelative {
-                        delta_secs: delta,
-                        mode: SeekMode::Keyframe,
+                        delta_secs: secs as f64,
+                        mode: SeekMode::Accurate,
                     });
                     self.state.poke_hud();
-                    self.state.flash_osd(if shift { "+30S" } else { "+5S" });
+                    self.state.flash_osd(format!("+{secs}S"));
                 }
             }
             PhysicalKey::Code(KeyCode::Comma) => {

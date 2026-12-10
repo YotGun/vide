@@ -1048,11 +1048,12 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let back_resp = flat_icon_btn(ui, back_rect, "osc_back", alpha, false, |p, c, col| {
         icons::paint_skip_back(p, c, 13.0, col);
     });
-    artcraft_hover_tip(&ctx, &back_resp, "osc_back", "BACK 10S");
+    let skip_secs = state.settings.skip_interval_secs.max(1);
+    artcraft_hover_tip(&ctx, &back_resp, "osc_back", &format!("BACK {skip_secs}S"));
     if back_resp.clicked() {
         state.send_cmd(PlaybackCommand::SeekRelative {
-            delta_secs: -10.0,
-            mode: SeekMode::Keyframe,
+            delta_secs: -(skip_secs as f64),
+            mode: SeekMode::Accurate,
         });
     }
 
@@ -1077,11 +1078,11 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let fwd_resp = flat_icon_btn(ui, fwd_rect, "osc_fwd", alpha, false, |p, c, col| {
         icons::paint_skip_forward(p, c, 13.0, col);
     });
-    artcraft_hover_tip(&ctx, &fwd_resp, "osc_fwd", "FORWARD 10S");
+    artcraft_hover_tip(&ctx, &fwd_resp, "osc_fwd", &format!("FORWARD {skip_secs}S"));
     if fwd_resp.clicked() {
         state.send_cmd(PlaybackCommand::SeekRelative {
-            delta_secs: 10.0,
-            mode: SeekMode::Keyframe,
+            delta_secs: skip_secs as f64,
+            mode: SeekMode::Accurate,
         });
     }
 
@@ -2126,6 +2127,24 @@ fn draw_active_popover(
                         if artcraft_mono_toggle_row(ui, "HARDWARE VIDEO DECODING", pop_w, &mut hw) {
                             state.send_cmd(PlaybackCommand::SetHardwareDecode(hw));
                             state.settings.hardware_decode = hw;
+                            changed = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("SKIP INTERVAL")
+                                .size(T_LABEL)
+                                .family(FontFamily::Monospace)
+                                .color(INK_MUTED),
+                        );
+                        ui.add_space(6.0);
+                        if artcraft_segmented_strip(
+                            ui,
+                            "pop_skip_seg",
+                            &[(5u32, "5"), (10, "10"), (15, "15"), (30, "30")],
+                            &mut state.settings.skip_interval_secs,
+                            true,
+                            false,
+                        ) {
                             changed = true;
                         }
                         if changed {
