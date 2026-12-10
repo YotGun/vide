@@ -1,0 +1,500 @@
+use crossbeam_channel::{Receiver, Sender, bounded};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
+
+/// Supported media file extensions matching Design Doc Section 9.2.
+const MEDIA_EXTENSIONS: &[&str] = &[
+    // Video
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "m2ts", "mts", "3gp", "flv",
+    "ogv", "vob", "wmv", "asf", "rmvb", "divx",
+    // Audio
+    "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff", "aif", "alac", "wma",
+];
+
+pub fn is_media_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    MEDIA_EXTENSIONS.contains(&lower.as_str())
+}
+
+fn is_hidden(path: &Path) -> bool {
+    let name_hidden = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.'));
+    if name_hidden {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+            const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+            if (meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Natural, case-insensitive comparator matching Windows Explorer ordering (Section 4.1):
+/// `clip2.mp4` comes before `clip10.mp4`.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut a_digits = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        a_digits.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut b_digits = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        b_digits.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+
+                let a_trim = a_digits.trim_start_matches('0');
+                let b_trim = b_digits.trim_start_matches('0');
+                let ord = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                // Tie-break on leading zero count (e.g., "01" vs "1")
+                let len_ord = a_digits.len().cmp(&b_digits.len());
+                if len_ord != Ordering::Equal {
+                    return len_ord;
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                ai.next();
+                bi.next();
+                let a_low = ac.to_lowercase();
+                let b_low = bc.to_lowercase();
+                let ord = a_low.cmp(b_low);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn canonical_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn file_name_str(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Enumerate media files in `dir`, naturally sorted, skipping hidden files and subfolders.
+pub fn scan_media_folder(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(String, PathBuf)> = read_dir
+        .filter_map(|res| res.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let ft = entry.file_type().ok()?;
+            if !ft.is_file() {
+                return None;
+            }
+            if !is_media_file(&path) || is_hidden(&path) {
+                return None;
+            }
+            Some((file_name_str(&path), path))
+        })
+        .collect();
+
+    items.sort_by(|(an, _), (bn, _)| natural_cmp(an, bn));
+    items.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Events produced by live folder watching or async initial enumeration.
+#[derive(Debug, Clone)]
+pub enum FolderEvent {
+    Enumerated {
+        dir: PathBuf,
+        entries: Vec<PathBuf>,
+    },
+    DirectoryChanged {
+        dir: PathBuf,
+    },
+}
+
+/// Implicit folder playlist with live file watching (Design Doc Section 4).
+pub struct FolderContext {
+    dir: Option<PathBuf>,
+    entries: Vec<PathBuf>,
+    current: Option<PathBuf>,
+    /// True if built from an explicit multi-file list instead of a folder.
+    explicit_list: bool,
+    watcher: Option<RecommendedWatcher>,
+    watcher_stop: Arc<AtomicBool>,
+    event_rx: Receiver<FolderEvent>,
+    event_tx: Sender<FolderEvent>,
+    last_refresh: Instant,
+    monitor_available: bool,
+}
+
+impl Default for FolderContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FolderContext {
+    pub fn new() -> Self {
+        let (event_tx, event_rx) = bounded(16);
+        Self {
+            dir: None,
+            entries: Vec::new(),
+            current: None,
+            explicit_list: false,
+            watcher: None,
+            watcher_stop: Arc::new(AtomicBool::new(false)),
+            event_rx,
+            event_tx,
+            last_refresh: Instant::now(),
+            monitor_available: false,
+        }
+    }
+
+    /// Open a single file and asynchronously build its folder context (never blocks playback).
+    pub fn open_file(&mut self, path: PathBuf) {
+        let same_dir = self
+            .dir
+            .as_ref()
+            .zip(path.parent())
+            .is_some_and(|(cur_dir, new_dir)| {
+                !self.explicit_list && canonical_key(cur_dir) == canonical_key(new_dir)
+            });
+
+        self.current = Some(path.clone());
+        if same_dir {
+            // Ensure path is present even if freshly created
+            if self.current_index().is_none() {
+                self.entries.push(path);
+                self.entries
+                    .sort_by(|a, b| natural_cmp(&file_name_str(a), &file_name_str(b)));
+            }
+            return;
+        }
+
+        self.explicit_list = false;
+        self.stop_watcher();
+
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            self.dir = None;
+            self.entries = vec![path];
+            return;
+        };
+
+        self.dir = Some(parent.clone());
+        self.entries = vec![path];
+
+        // Async enumeration so opening the file never waits for a 10,000-file folder (Section 4.1).
+        let tx = self.event_tx.clone();
+        let dir_clone = parent.clone();
+        std::thread::spawn(move || {
+            let entries = scan_media_folder(&dir_clone);
+            let _ = tx.send(FolderEvent::Enumerated {
+                dir: dir_clone,
+                entries,
+            });
+        });
+
+        self.start_watcher(&parent);
+    }
+
+    /// Open an explicit list of files (e.g., multiple files dropped or passed on CLI).
+    pub fn open_explicit_list(&mut self, mut paths: Vec<PathBuf>) {
+        self.stop_watcher();
+        self.explicit_list = true;
+        self.dir = None;
+        paths.retain(|p| p.is_file());
+        self.current = paths.first().cloned();
+        self.entries = paths;
+    }
+
+    /// Poll background enumeration and debounced folder-watch events.
+    /// Returns `true` if the current file disappeared from the folder.
+    pub fn poll_events(&mut self) -> bool {
+        let mut need_rescan = false;
+        let mut current_removed = false;
+
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                FolderEvent::Enumerated { dir, entries } => {
+                    if self.dir.as_ref() == Some(&dir) && !self.explicit_list {
+                        self.apply_new_entries(entries);
+                    }
+                }
+                FolderEvent::DirectoryChanged { dir } => {
+                    if self.dir.as_ref() == Some(&dir) && !self.explicit_list {
+                        need_rescan = true;
+                    }
+                }
+            }
+        }
+
+        if need_rescan && self.last_refresh.elapsed() >= Duration::from_millis(200) {
+            current_removed = self.refresh_now();
+        }
+        current_removed
+    }
+
+    /// Refresh folder contents immediately (e.g., on window focus when monitor is unavailable).
+    pub fn refresh_on_focus(&mut self) -> bool {
+        if self.explicit_list || self.monitor_available {
+            return false;
+        }
+        self.refresh_now()
+    }
+
+    pub fn refresh_now(&mut self) -> bool {
+        let Some(dir) = self.dir.clone() else {
+            return false;
+        };
+        self.last_refresh = Instant::now();
+        let entries = scan_media_folder(&dir);
+        self.apply_new_entries(entries)
+    }
+
+    fn apply_new_entries(&mut self, entries: Vec<PathBuf>) -> bool {
+        let had_current = self.current.is_some();
+        let prev_idx = self.current_index();
+        self.entries = entries;
+
+        if !had_current {
+            return false;
+        }
+        if self.current_index().is_some() {
+            return false;
+        }
+        // Current file disappeared: keep nearest neighbour available (Section 4.1).
+        if let Some(old_i) = prev_idx
+            && !self.entries.is_empty()
+        {
+            let nearest = old_i.min(self.entries.len() - 1);
+            self.current = Some(self.entries[nearest].clone());
+        }
+        true
+    }
+
+    pub fn current(&self) -> Option<&PathBuf> {
+        self.current.as_ref()
+    }
+
+    pub fn entries(&self) -> &[PathBuf] {
+        &self.entries
+    }
+
+    pub fn current_index(&self) -> Option<usize> {
+        let cur = self.current.as_ref()?;
+        let cur_key = canonical_key(cur);
+        self.entries
+            .iter()
+            .position(|p| p == cur || canonical_key(p) == cur_key)
+    }
+
+    pub fn previous(&self, wrap: bool) -> Option<&PathBuf> {
+        if self.entries.len() < 2 {
+            return None;
+        }
+        let idx = self.current_index()?;
+        if idx > 0 {
+            self.entries.get(idx - 1)
+        } else if wrap {
+            self.entries.last()
+        } else {
+            None
+        }
+    }
+
+    pub fn next(&self, wrap: bool) -> Option<&PathBuf> {
+        if self.entries.len() < 2 {
+            return None;
+        }
+        let idx = self.current_index()?;
+        if idx + 1 < self.entries.len() {
+            self.entries.get(idx + 1)
+        } else if wrap {
+            self.entries.first()
+        } else {
+            None
+        }
+    }
+
+    pub fn prev_tooltip(&self, wrap: bool) -> Option<String> {
+        self.previous(wrap)
+            .map(|p| format!("Previous: {}", file_name_str(p)))
+    }
+
+    pub fn next_tooltip(&self, wrap: bool) -> Option<String> {
+        self.next(wrap)
+            .map(|p| format!("Next: {}", file_name_str(p)))
+    }
+
+    pub fn position_display(&self) -> Option<String> {
+        let idx = self.current_index()?;
+        if self.entries.len() <= 1 {
+            return None;
+        }
+        Some(format!("{} / {}", idx + 1, self.entries.len()))
+    }
+
+    fn start_watcher(&mut self, dir: &Path) {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.watcher_stop = stop.clone();
+        let tx = self.event_tx.clone();
+        let dir_owned = dir.to_path_buf();
+
+        let (raw_tx, raw_rx) = bounded::<()>(8);
+        let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if res.is_ok() {
+                let _ = raw_tx.try_send(());
+            }
+        });
+
+        match watcher_res {
+            Ok(mut w) => {
+                if w.watch(dir, RecursiveMode::NonRecursive).is_ok() {
+                    self.watcher = Some(w);
+                    self.monitor_available = true;
+                    // Debounce thread (~200 ms per Section 4.1)
+                    std::thread::spawn(move || {
+                        while !stop.load(AtomicOrdering::Relaxed) {
+                            match raw_rx.recv_timeout(Duration::from_millis(250)) {
+                                Ok(()) => {
+                                    // Coalesce burst of FS events over 200ms
+                                    let deadline = Instant::now() + Duration::from_millis(200);
+                                    while let Some(rem) =
+                                        deadline.checked_duration_since(Instant::now())
+                                    {
+                                        if raw_rx.recv_timeout(rem).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    if !stop.load(AtomicOrdering::Relaxed) {
+                                        let _ = tx.try_send(FolderEvent::DirectoryChanged {
+                                            dir: dir_owned.clone(),
+                                        });
+                                    }
+                                }
+                                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    });
+                } else {
+                    self.monitor_available = false;
+                }
+            }
+            Err(_) => {
+                self.monitor_available = false;
+            }
+        }
+    }
+
+    fn stop_watcher(&mut self) {
+        self.watcher_stop.store(true, AtomicOrdering::Relaxed);
+        self.watcher = None;
+        self.monitor_available = false;
+    }
+}
+
+impl Drop for FolderContext {
+    fn drop(&mut self) {
+        self.stop_watcher();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_sort_matches_explorer_ordering() {
+        let mut names = vec![
+            "clip10.mp4",
+            "clip2.mp4",
+            "Clip1.mp4",
+            "clip20.mp4",
+            "clip3.mp4",
+            "alpha_02.mkv",
+            "alpha_10.mkv",
+            "alpha_1.mkv",
+        ];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            vec![
+                "alpha_1.mkv",
+                "alpha_02.mkv",
+                "alpha_10.mkv",
+                "Clip1.mp4",
+                "clip2.mp4",
+                "clip3.mp4",
+                "clip10.mp4",
+                "clip20.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn natural_sort_handles_huge_numbers_without_overflow() {
+        assert_eq!(
+            natural_cmp("vid_999999999999999999999999.mp4", "vid_1000000000000000000000000.mp4"),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn folder_context_arrows_hide_at_ends_and_wrap_when_enabled() {
+        let mut ctx = FolderContext::new();
+        ctx.entries = vec![
+            PathBuf::from("a.mp4"),
+            PathBuf::from("b.mp4"),
+            PathBuf::from("c.mp4"),
+        ];
+        ctx.current = Some(PathBuf::from("a.mp4"));
+        assert!(ctx.previous(false).is_none());
+        assert_eq!(ctx.previous(true), Some(&PathBuf::from("c.mp4")));
+        assert_eq!(ctx.next(false), Some(&PathBuf::from("b.mp4")));
+
+        ctx.current = Some(PathBuf::from("c.mp4"));
+        assert!(ctx.next(false).is_none());
+        assert_eq!(ctx.next(true), Some(&PathBuf::from("a.mp4")));
+        assert_eq!(ctx.previous(false), Some(&PathBuf::from("b.mp4")));
+    }
+}

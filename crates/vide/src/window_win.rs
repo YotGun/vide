@@ -1,0 +1,273 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use winit::dpi::PhysicalSize;
+use winit::window::{CursorIcon, ResizeDirection, Window};
+
+/// Locked aspect ratio (width / height) as f64 bits; 0.0 means unlocked.
+static LOCKED_ASPECT_BITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+/// Set or clear the window's locked aspect ratio (width / height).
+pub fn set_locked_aspect_ratio(ratio: Option<f64>) {
+    let bits = ratio
+        .filter(|r| r.is_finite() && *r > 0.1 && *r < 10.0)
+        .unwrap_or(0.0)
+        .to_bits();
+    LOCKED_ASPECT_BITS.store(bits, Ordering::Release);
+}
+
+/// Resize the windowed app to match the exact video aspect ratio (zero black bars),
+/// keeping it comfortably within the current monitor bounds.
+pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32) {
+    if video_w == 0 || video_h == 0 {
+        set_locked_aspect_ratio(None);
+        return;
+    }
+    let ratio = video_w as f64 / video_h as f64;
+    set_locked_aspect_ratio(Some(ratio));
+
+    if window.fullscreen().is_some() || window.is_maximized() {
+        return;
+    }
+
+    let cur = window.inner_size();
+    let monitor_sz = window
+        .current_monitor()
+        .map(|m| m.size())
+        .unwrap_or(PhysicalSize::new(1920, 1080));
+
+    let max_w = (monitor_sz.width as f64 * 0.86).max(640.0);
+    let max_h = (monitor_sz.height as f64 * 0.84).max(400.0);
+
+    // Keep roughly the current window's visual footprint while locking exact aspect ratio
+    let cur_w = (cur.width as f64).max(520.0);
+    let mut target_w = cur_w;
+    let mut target_h = target_w / ratio;
+
+    if target_h > max_h {
+        target_h = max_h;
+        target_w = target_h * ratio;
+    }
+    if target_w > max_w {
+        target_w = max_w;
+        target_h = target_w / ratio;
+    }
+    if target_w < 480.0 {
+        target_w = 480.0;
+        target_h = target_w / ratio;
+    }
+    if target_h < 270.0 {
+        target_h = 270.0;
+        target_w = target_h * ratio;
+    }
+
+    let tw = target_w.round().max(1.0) as u32;
+    let th = target_h.round().max(1.0) as u32;
+    if cur.width.abs_diff(tw) > 1 || cur.height.abs_diff(th) > 1 {
+        let _ = window.request_inner_size(PhysicalSize::new(tw, th));
+    }
+}
+
+/// Configure Windows DWM rounded corners, dark immersive frame, and `WM_SIZING` aspect-ratio lock.
+pub fn configure_borderless_window(window: &Window) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+            DwmSetWindowAttribute,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GWLP_WNDPROC, SetWindowLongPtrW};
+
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                let dark: i32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                    (&dark as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                // Sharp 90° architectural corners matching the ArtCraft UI language
+                let pref = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    (&pref as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+
+                // Install WM_SIZING subclass once for native zero-jitter aspect-ratio lock
+                if ORIG_WNDPROC.load(Ordering::Acquire) == 0 {
+                    let prev = SetWindowLongPtrW(
+                        hwnd,
+                        GWLP_WNDPROC,
+                        aspect_ratio_wndproc as *const () as isize,
+                    );
+                    ORIG_WNDPROC.store(prev, Ordering::Release);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn aspect_ratio_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT,
+        WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+    };
+
+    if msg == WM_SIZING && lparam != 0 {
+        let ratio = f64::from_bits(LOCKED_ASPECT_BITS.load(Ordering::Acquire));
+        if ratio > 0.1 {
+            let rect = unsafe { &mut *(lparam as *mut RECT) };
+            let min_h = (270.0_f64).max(480.0 / ratio);
+            let min_w = min_h * ratio;
+
+            let cur_w = (rect.right - rect.left).max(1) as f64;
+            let cur_h = (rect.bottom - rect.top).max(1) as f64;
+
+            match wparam as u32 {
+                WMSZ_LEFT => {
+                    let nw = cur_w.max(min_w);
+                    let nh = (nw / ratio).round();
+                    rect.left = rect.right - nw.round() as i32;
+                    rect.bottom = rect.top + nh as i32;
+                }
+                WMSZ_RIGHT => {
+                    let nw = cur_w.max(min_w);
+                    let nh = (nw / ratio).round();
+                    rect.right = rect.left + nw.round() as i32;
+                    rect.bottom = rect.top + nh as i32;
+                }
+                WMSZ_TOP => {
+                    let nh = cur_h.max(min_h);
+                    let nw = (nh * ratio).round();
+                    rect.top = rect.bottom - nh.round() as i32;
+                    rect.right = rect.left + nw as i32;
+                }
+                WMSZ_BOTTOM => {
+                    let nh = cur_h.max(min_h);
+                    let nw = (nh * ratio).round();
+                    rect.bottom = rect.top + nh.round() as i32;
+                    rect.right = rect.left + nw as i32;
+                }
+                edge @ (WMSZ_TOPLEFT | WMSZ_TOPRIGHT | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT) => {
+                    // Orthogonal projection onto (ratio, 1.0) so dragging any corner smoothly grows & shrinks!
+                    let scale = ((cur_w * ratio + cur_h) / (ratio * ratio + 1.0)).max(min_h);
+                    let nw = (scale * ratio).round() as i32;
+                    let nh = scale.round() as i32;
+                    match edge {
+                        WMSZ_TOPLEFT => {
+                            rect.left = rect.right - nw;
+                            rect.top = rect.bottom - nh;
+                        }
+                        WMSZ_TOPRIGHT => {
+                            rect.right = rect.left + nw;
+                            rect.top = rect.bottom - nh;
+                        }
+                        WMSZ_BOTTOMLEFT => {
+                            rect.left = rect.right - nw;
+                            rect.bottom = rect.top + nh;
+                        }
+                        WMSZ_BOTTOMRIGHT => {
+                            rect.right = rect.left + nw;
+                            rect.bottom = rect.top + nh;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return 1;
+        }
+    }
+
+    let orig = ORIG_WNDPROC.load(Ordering::Acquire);
+    if orig != 0 {
+        let orig_fn: unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HWND,
+            u32,
+            windows_sys::Win32::Foundation::WPARAM,
+            windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
+    } else {
+        0
+    }
+}
+
+/// Detect whether the cursor is in the invisible border resize strip of our frameless window.
+pub fn hit_test_resize_border(
+    pos: egui::Pos2,
+    size: egui::Vec2,
+    border_px: f32,
+) -> Option<ResizeDirection> {
+    let left = pos.x <= border_px;
+    let right = pos.x >= size.x - border_px;
+    let top = pos.y <= border_px;
+    let bottom = pos.y >= size.y - border_px;
+
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        _ => None,
+    }
+}
+
+pub fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
+    match dir {
+        ResizeDirection::East => CursorIcon::EResize,
+        ResizeDirection::West => CursorIcon::WResize,
+        ResizeDirection::North => CursorIcon::NResize,
+        ResizeDirection::South => CursorIcon::SResize,
+        ResizeDirection::NorthEast => CursorIcon::NeResize,
+        ResizeDirection::NorthWest => CursorIcon::NwResize,
+        ResizeDirection::SouthEast => CursorIcon::SeResize,
+        ResizeDirection::SouthWest => CursorIcon::SwResize,
+    }
+}
+
+/// Reveal an exported file in the native OS file manager (`explorer.exe /select,<path>` on Windows).
+pub fn show_in_folder(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+}

@@ -1,0 +1,139 @@
+use crate::time::Rational;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+/// Fingerprint for caching frame indexes and validating markers (Section 5.2 & 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileFingerprint {
+    pub size: u64,
+    pub modified_unix_secs: i64,
+}
+
+impl FileFingerprint {
+    pub fn from_path(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        let size = meta.len();
+        let modified_unix_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Ok(Self {
+            size,
+            modified_unix_secs,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoStreamInfo {
+    pub index: usize,
+    pub codec_name: String,
+    pub profile: Option<String>,
+    pub level: Option<i32>,
+    pub width: u32,
+    pub height: u32,
+    pub pix_fmt: Option<String>,
+    pub sample_aspect_ratio: Option<String>,
+    pub color_primaries: Option<String>,
+    pub color_transfer: Option<String>,
+    pub color_space: Option<String>,
+    pub color_range: Option<String>,
+    pub avg_frame_rate: Option<Rational>,
+    pub r_frame_rate: Option<Rational>,
+    pub time_base: Rational,
+    pub start_time: Option<i64>,
+    pub bit_rate: Option<u64>,
+    pub rotation: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioStreamInfo {
+    pub index: usize,
+    pub codec_name: String,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u32>,
+    pub channel_layout: Option<String>,
+    pub bit_rate: Option<u64>,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleStreamInfo {
+    pub index: usize,
+    pub codec_name: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub is_default: bool,
+    pub is_forced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaProbeInfo {
+    pub format_name: String,
+    pub duration_us: Option<i64>,
+    pub start_time_us: Option<i64>,
+    pub bit_rate: Option<u64>,
+    pub video: Option<VideoStreamInfo>,
+    pub audio_streams: Vec<AudioStreamInfo>,
+    pub subtitle_streams: Vec<SubtitleStreamInfo>,
+    pub is_vfr: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackInfo {
+    pub id: i64,
+    pub kind: TrackKind,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub is_default: bool,
+    pub is_forced: bool,
+}
+
+impl TrackInfo {
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(title) = &self.title
+            && !title.is_empty()
+        {
+            parts.push(title.clone());
+        }
+        if let Some(lang) = &self.lang
+            && !lang.is_empty()
+        {
+            parts.push(lang.to_uppercase());
+        }
+        if let Some(codec) = &self.codec
+            && !codec.is_empty()
+        {
+            parts.push(codec.to_uppercase());
+        }
+        if self.is_forced {
+            parts.push("Forced".to_string());
+        }
+        if parts.is_empty() {
+            format!("Track {}", self.id)
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChapterInfo {
+    pub title: String,
+    pub start_secs: f64,
+}

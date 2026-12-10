@@ -1,0 +1,56 @@
+# Published codec capability table (Design Doc Section 9.3)
+# Smart render is only enabled for codecs that pass the frame-identity round-trip test.
+
+[[codecs]]
+name = "h264"
+decode = true
+hardware_decode = true
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = true
+encode = true
+
+[[codecs]]
+name = "hevc"
+decode = true
+hardware_decode = true
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = true
+
+[[codecs]]
+name = "vp9"
+decode = true
+hardware_decode = true
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = true
+
+[[codecs]]
+name = "av1"
+decode = true
+hardware_decode = true
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = true
+
+[[codecs]]
+name = "mpeg2video"
+decode = true
+hardware_decode = false
+copy_trim = false
+trust_keyframe_flag = false
+smart_render = false
+encode = false
+
+[[codecs]]
+name = "prores"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = true

@@ -1,0 +1,439 @@
+use media_core::{FileFingerprint, FrameIndex};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum LibraryError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPlaybackPosition {
+    pub position_secs: f64,
+    pub audio_track: Option<i64>,
+    pub subtitle_track: Option<i64>,
+    pub rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentItem {
+    pub path: PathBuf,
+    pub display_name: String,
+    pub opened_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub wrap_folder_navigation: bool,
+    pub auto_advance_folder: bool,
+    pub resume_on_arrow_nav: bool,
+    pub hardware_decode: bool,
+    pub volume: f64,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            wrap_folder_navigation: false,
+            auto_advance_folder: false,
+            resume_on_arrow_nav: true,
+            hardware_decode: true,
+            volume: 100.0,
+        }
+    }
+}
+
+/// SQLite-backed local app state (Design Doc Section 11).
+pub struct MediaLibrary {
+    conn: Connection,
+}
+
+impl MediaLibrary {
+    pub fn open_default() -> Result<Self, LibraryError> {
+        let db_path = default_db_path()?;
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::open(&db_path)
+    }
+
+    pub fn open(path: &Path) -> Result<Self, LibraryError> {
+        let conn = Connection::open(path)?;
+        let lib = Self { conn };
+        lib.init_schema()?;
+        Ok(lib)
+    }
+
+    pub fn open_in_memory() -> Result<Self, LibraryError> {
+        let conn = Connection::open_in_memory()?;
+        let lib = Self { conn };
+        lib.init_schema()?;
+        Ok(lib)
+    }
+
+    fn init_schema(&self) -> Result<(), LibraryError> {
+        self.conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                canonical_path TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT 0,
+                modified_secs INTEGER NOT NULL DEFAULT 0,
+                duration_us INTEGER,
+                container TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS playback_positions (
+                media_id INTEGER PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
+                position_secs REAL NOT NULL,
+                audio_track INTEGER,
+                subtitle_track INTEGER,
+                rate REAL NOT NULL DEFAULT 1.0,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS recent_items (
+                media_id INTEGER PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
+                opened_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS frame_indexes (
+                media_id INTEGER PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
+                file_size INTEGER NOT NULL,
+                modified_secs INTEGER NOT NULL,
+                reliable INTEGER NOT NULL,
+                index_json TEXT NOT NULL,
+                built_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS export_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                input_path TEXT NOT NULL,
+                output_path TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error_summary TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    fn upsert_media_item(&self, path: &Path) -> Result<i64, LibraryError> {
+        let key = canonical_string(path);
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| key.clone());
+        let fp = FileFingerprint::from_path(path).unwrap_or(FileFingerprint {
+            size: 0,
+            modified_unix_secs: 0,
+        });
+
+        self.conn.execute(
+            r#"
+            INSERT INTO media_items (canonical_path, display_name, size, modified_secs)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(canonical_path) DO UPDATE SET
+                display_name = excluded.display_name,
+                size = excluded.size,
+                modified_secs = excluded.modified_secs
+            "#,
+            params![key, display_name, fp.size as i64, fp.modified_unix_secs],
+        )?;
+
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM media_items WHERE canonical_path = ?1",
+            params![key],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn record_recent(&self, path: &Path) -> Result<(), LibraryError> {
+        let id = self.upsert_media_item(path)?;
+        let now = unix_now();
+        self.conn.execute(
+            r#"
+            INSERT INTO recent_items (media_id, opened_at) VALUES (?1, ?2)
+            ON CONFLICT(media_id) DO UPDATE SET opened_at = excluded.opened_at
+            "#,
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_files(&self, limit: usize) -> Result<Vec<RecentItem>, LibraryError> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT m.canonical_path, m.display_name, r.opened_at
+            FROM recent_items r
+            JOIN media_items m ON m.id = r.media_id
+            ORDER BY r.opened_at DESC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let path: String = row.get(0)?;
+            let display_name: String = row.get(1)?;
+            let opened_at: i64 = row.get(2)?;
+            Ok(RecentItem {
+                path: PathBuf::from(strip_verbatim_prefix(&path)),
+                display_name,
+                opened_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            if r.path.exists() {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_position(
+        &self,
+        path: &Path,
+        pos: &SavedPlaybackPosition,
+    ) -> Result<(), LibraryError> {
+        let id = self.upsert_media_item(path)?;
+        let now = unix_now();
+        self.conn.execute(
+            r#"
+            INSERT INTO playback_positions (media_id, position_secs, audio_track, subtitle_track, rate, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(media_id) DO UPDATE SET
+                position_secs = excluded.position_secs,
+                audio_track = excluded.audio_track,
+                subtitle_track = excluded.subtitle_track,
+                rate = excluded.rate,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                id,
+                pos.position_secs,
+                pos.audio_track,
+                pos.subtitle_track,
+                pos.rate,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_position(&self, path: &Path) -> Result<Option<SavedPlaybackPosition>, LibraryError> {
+        let key = canonical_string(path);
+        let res = self
+            .conn
+            .query_row(
+                r#"
+                SELECT p.position_secs, p.audio_track, p.subtitle_track, p.rate
+                FROM playback_positions p
+                JOIN media_items m ON m.id = p.media_id
+                WHERE m.canonical_path = ?1
+                "#,
+                params![key],
+                |row| {
+                    Ok(SavedPlaybackPosition {
+                        position_secs: row.get(0)?,
+                        audio_track: row.get(1)?,
+                        subtitle_track: row.get(2)?,
+                        rate: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn cache_frame_index(
+        &self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+        index: &FrameIndex,
+    ) -> Result<(), LibraryError> {
+        let id = self.upsert_media_item(path)?;
+        let json = serde_json::to_string(index)?;
+        let now = unix_now();
+        self.conn.execute(
+            r#"
+            INSERT INTO frame_indexes (media_id, file_size, modified_secs, reliable, index_json, built_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(media_id) DO UPDATE SET
+                file_size = excluded.file_size,
+                modified_secs = excluded.modified_secs,
+                reliable = excluded.reliable,
+                index_json = excluded.index_json,
+                built_at = excluded.built_at
+            "#,
+            params![
+                id,
+                fingerprint.size as i64,
+                fingerprint.modified_unix_secs,
+                if index.reliable { 1 } else { 0 },
+                json,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_frame_index(
+        &self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+    ) -> Result<Option<FrameIndex>, LibraryError> {
+        let key = canonical_string(path);
+        let row: Option<(i64, i64, String)> = self
+            .conn
+            .query_row(
+                r#"
+                SELECT f.file_size, f.modified_secs, f.index_json
+                FROM frame_indexes f
+                JOIN media_items m ON m.id = f.media_id
+                WHERE m.canonical_path = ?1
+                "#,
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let Some((size, mtime, json)) = row else {
+            return Ok(None);
+        };
+        if size as u64 != fingerprint.size || mtime != fingerprint.modified_unix_secs {
+            return Ok(None);
+        }
+        let parsed: FrameIndex = serde_json::from_str(&json)?;
+        Ok(Some(parsed))
+    }
+
+    pub fn record_export_job(
+        &self,
+        input: &Path,
+        output: &Path,
+        mode: &str,
+        status: &str,
+        error_summary: Option<&str>,
+    ) -> Result<(), LibraryError> {
+        self.conn.execute(
+            r#"
+            INSERT INTO export_jobs (input_path, output_path, mode, status, error_summary, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![
+                input.to_string_lossy(),
+                output.to_string_lossy(),
+                mode,
+                status,
+                error_summary,
+                unix_now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_settings(&self) -> AppSettings {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        row.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), LibraryError> {
+        let json = serde_json::to_string(settings)?;
+        self.conn.execute(
+            r#"
+            INSERT INTO settings (key, value) VALUES ('app_settings_v1', ?1)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            "#,
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_cached_encoders(&self) -> Option<Vec<String>> {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'hw_encoders_cache_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        row.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save_cached_encoders(&self, encoders: &[String]) -> Result<(), LibraryError> {
+        let json = serde_json::to_string(encoders)?;
+        self.conn.execute(
+            r#"
+            INSERT INTO settings (key, value) VALUES ('hw_encoders_cache_v1', ?1)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            "#,
+            params![json],
+        )?;
+        Ok(())
+    }
+}
+
+fn default_db_path() -> Result<PathBuf, LibraryError> {
+    if let Some(proj) = directories::ProjectDirs::from("com", "vide", "vide") {
+        return Ok(proj.data_local_dir().join("vide.sqlite"));
+    }
+    Ok(PathBuf::from("vide.sqlite"))
+}
+
+fn canonical_string(path: &Path) -> String {
+    let raw = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    strip_verbatim_prefix(&raw)
+}
+
+fn strip_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

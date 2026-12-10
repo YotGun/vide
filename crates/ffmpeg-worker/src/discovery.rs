@@ -1,0 +1,117 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[derive(Debug, Clone)]
+pub struct ToolPaths {
+    pub ffmpeg: Option<PathBuf>,
+    pub ffprobe: Option<PathBuf>,
+    pub libmpv: Option<PathBuf>,
+    pub ffmpeg_version: Option<String>,
+}
+
+/// Discover bundled runtime binaries relative to the app first, then workspace `runtime/`,
+/// then system PATH (Design Doc Section 14).
+pub fn discover_tools() -> ToolPaths {
+    let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let ffprobe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+    let libmpv_names: &[&str] = if cfg!(windows) {
+        &["libmpv-2.dll", "mpv-2.dll", "mpv-1.dll"]
+    } else if cfg!(target_os = "macos") {
+        &["libmpv.2.dylib", "libmpv.dylib"]
+    } else {
+        &["libmpv.so.2", "libmpv.so"]
+    };
+
+    let search_dirs = candidate_dirs();
+
+    let ffmpeg = find_in_dirs(&search_dirs, &[ffmpeg_name]).or_else(|| find_in_path(ffmpeg_name));
+    let ffprobe =
+        find_in_dirs(&search_dirs, &[ffprobe_name]).or_else(|| find_in_path(ffprobe_name));
+    let libmpv = find_in_dirs(&search_dirs, libmpv_names)
+        .or_else(|| libmpv_names.iter().find_map(|n| find_in_path(n)));
+
+    let ffmpeg_version = ffmpeg.as_deref().and_then(query_version);
+
+    ToolPaths {
+        ffmpeg,
+        ffprobe,
+        libmpv,
+        ffmpeg_version,
+    }
+}
+
+fn candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        dirs.push(exe_dir.to_path_buf());
+        dirs.push(exe_dir.join("runtime"));
+        // Walk up ancestors (covers `target/debug/vide.exe` -> `<repo>/runtime/`)
+        for ancestor in exe_dir.ancestors().take(5) {
+            let rt = ancestor.join("runtime");
+            if rt.is_dir() && !dirs.contains(&rt) {
+                dirs.push(rt);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let rt = cwd.join("runtime");
+        if rt.is_dir() && !dirs.contains(&rt) {
+            dirs.push(rt);
+        }
+        for ancestor in cwd.ancestors().take(4) {
+            let rt = ancestor.join("runtime");
+            if rt.is_dir() && !dirs.contains(&rt) {
+                dirs.push(rt);
+            }
+        }
+    }
+    dirs
+}
+
+fn find_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn query_version(bin: &Path) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().next().map(|s| s.trim().to_string())
+}

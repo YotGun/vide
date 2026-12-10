@@ -1,0 +1,777 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod icons;
+mod state;
+mod ui;
+mod window_win;
+
+use egui::ViewportId;
+use glow::HasContext;
+use glutin::config::{ConfigTemplateBuilder, GlConfig};
+use glutin::context::{ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext};
+use glutin::display::{GetGlDisplay, GlDisplay};
+use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
+use glutin_winit::{DisplayBuilder, GlWindow};
+use media_core::{PlaybackCommand, PlaybackState, SeekMode, StepDirection};
+use raw_window_handle::HasWindowHandle;
+use state::{ActivePopover, AppState};
+use std::ffi::CString;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId};
+
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    MpvFrameReady,
+}
+
+/// Offscreen OpenGL FBO cache for libmpv video frames.
+/// Decouples UI repaints (mouse hover, HUD fades, dialogs) from `mpv_render_context_render`
+/// so UI runs at locked 60–144 FPS with ZERO decoder lock contention!
+struct VideoFbo {
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
+    width: i32,
+    height: i32,
+    valid: bool,
+}
+
+impl VideoFbo {
+    fn new(gl: &glow::Context) -> Self {
+        unsafe {
+            let fbo = gl.create_framebuffer().expect("create video FBO");
+            let tex = gl.create_texture().expect("create video texture");
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            Self {
+                fbo,
+                tex,
+                width: 0,
+                height: 0,
+                valid: false,
+            }
+        }
+    }
+
+    fn ensure_size(&mut self, gl: &glow::Context, w: i32, h: i32) -> bool {
+        if w <= 0 || h <= 0 || (self.width == w && self.height == h) {
+            return false;
+        }
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(self.tex),
+                0,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        self.width = w;
+        self.height = h;
+        self.valid = false;
+        true
+    }
+
+    fn raw_id(&self) -> i32 {
+        self.fbo.0.get() as i32
+    }
+
+    fn blit_to_default(&self, gl: &glow::Context, w: i32, h: i32) {
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.blit_framebuffer(
+                0,
+                0,
+                self.width,
+                self.height,
+                0,
+                0,
+                w,
+                h,
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+    }
+
+    fn destroy(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_framebuffer(self.fbo);
+            gl.delete_texture(self.tex);
+        }
+    }
+}
+
+struct GlRuntime {
+    window: Arc<Window>,
+    gl_surface: Surface<WindowSurface>,
+    gl_context: PossiblyCurrentContext,
+    gl: Arc<glow::Context>,
+    video_fbo: VideoFbo,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_painter: egui_glow::Painter,
+}
+
+struct VideApp {
+    proxy: EventLoopProxy<UserEvent>,
+    initial_paths: Vec<PathBuf>,
+    state: AppState,
+    gl_rt: Option<GlRuntime>,
+    modifiers: ModifiersState,
+    last_frame_time: Instant,
+    pending_resize_dir: Option<ResizeDirection>,
+    cursor_hidden: bool,
+    dropped_batch: Vec<PathBuf>,
+    last_drop_time: Option<Instant>,
+}
+
+impl VideApp {
+    fn new(proxy: EventLoopProxy<UserEvent>, initial_paths: Vec<PathBuf>) -> Self {
+        Self {
+            proxy,
+            initial_paths,
+            state: AppState::new(),
+            gl_rt: None,
+            modifiers: ModifiersState::empty(),
+            last_frame_time: Instant::now(),
+            pending_resize_dir: None,
+            cursor_hidden: false,
+            dropped_batch: Vec::new(),
+            last_drop_time: None,
+        }
+    }
+
+    fn init_window_and_gl(&mut self, event_loop: &ActiveEventLoop) {
+        let win_attrs = WindowAttributes::default()
+            .with_title("vide")
+            .with_decorations(false)
+            .with_inner_size(LogicalSize::new(1240.0, 720.0))
+            .with_min_inner_size(LogicalSize::new(500.0, 300.0));
+
+        let template = ConfigTemplateBuilder::new()
+            .with_alpha_size(8)
+            .with_depth_size(0)
+            .with_stencil_size(0);
+
+        let display_builder = DisplayBuilder::new().with_window_attributes(Some(win_attrs));
+        let (window, gl_config) = display_builder
+            .build(event_loop, template, |configs| {
+                configs
+                    .reduce(|accum, config| {
+                        if config.num_samples() < accum.num_samples() {
+                            config
+                        } else {
+                            accum
+                        }
+                    })
+                    .expect("no compatible OpenGL config")
+            })
+            .expect("failed to create window and GL display");
+
+        let window = Arc::new(window.expect("window not created"));
+        window_win::configure_borderless_window(&window);
+
+        let raw_window_handle = window.window_handle().ok().map(|h| h.as_raw());
+        let gl_display = gl_config.display();
+
+        let context_attrs = ContextAttributesBuilder::new().build(raw_window_handle);
+        let not_current_ctx = unsafe {
+            gl_display
+                .create_context(&gl_config, &context_attrs)
+                .expect("failed to create OpenGL context")
+        };
+
+        let surface_attrs = window
+            .build_surface_attributes(Default::default())
+            .expect("failed to build surface attributes");
+        let gl_surface = unsafe {
+            gl_display
+                .create_window_surface(&gl_config, &surface_attrs)
+                .expect("failed to create OpenGL window surface")
+        };
+
+        let gl_context = not_current_ctx
+            .make_current(&gl_surface)
+            .expect("failed to make OpenGL context current");
+
+        let _ = gl_surface
+            .set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
+
+        let gl = Arc::new(unsafe {
+            glow::Context::from_loader_function_cstr(|s| gl_display.get_proc_address(s))
+        });
+
+        let video_fbo = VideoFbo::new(&gl);
+
+        if let Some(backend) = &self.state.backend {
+            let proxy_wake = self.proxy.clone();
+            let display_for_mpv = gl_display.clone();
+            let res = backend.init_gl_render(
+                move |name| {
+                    if let Ok(cstr) = CString::new(name) {
+                        display_for_mpv.get_proc_address(&cstr)
+                    } else {
+                        std::ptr::null()
+                    }
+                },
+                move || {
+                    let _ = proxy_wake.send_event(UserEvent::MpvFrameReady);
+                },
+            );
+            if let Err(e) = res {
+                self.state.backend_error = Some(e.to_string());
+            }
+        }
+
+        let egui_ctx = egui::Context::default();
+        ui::apply_artcraft_theme(&egui_ctx);
+
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            ViewportId::ROOT,
+            &*window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let egui_painter = egui_glow::Painter::new(gl.clone(), "", None, false)
+            .expect("failed to initialize egui_glow painter");
+
+        self.gl_rt = Some(GlRuntime {
+            window,
+            gl_surface,
+            gl_context,
+            gl,
+            video_fbo,
+            egui_ctx,
+            egui_state,
+            egui_painter,
+        });
+
+        if !self.initial_paths.is_empty() {
+            let paths = std::mem::take(&mut self.initial_paths);
+            self.state.open_paths(paths);
+        }
+    }
+
+    fn render_frame(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame_time).as_secs_f32().clamp(0.001, 0.08);
+        self.last_frame_time = now;
+
+        if !self.dropped_batch.is_empty()
+            && self
+                .last_drop_time
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(60))
+        {
+            let batch = std::mem::take(&mut self.dropped_batch);
+            self.last_drop_time = None;
+            self.state.open_paths(batch);
+        }
+
+        self.state.poll();
+
+        let Some(rt) = self.gl_rt.as_mut() else {
+            return;
+        };
+
+        if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
+            window_win::fit_window_to_video_aspect(&rt.window, vw, vh);
+        }
+
+        let phys = rt.window.inner_size();
+        if phys.width == 0 || phys.height == 0 {
+            return;
+        }
+        let w = phys.width as i32;
+        let h = phys.height as i32;
+
+        self.state.is_maximized = rt.window.is_maximized();
+        self.state.is_fullscreen = rt.window.fullscreen().is_some();
+
+        // 1. Render libmpv into our cached offscreen VideoFbo ONLY when mpv has a fresh frame
+        //    (or after resize). On UI-only repaints, blit cached FBO in ~0.03ms with ZERO mpv lock!
+        let mut rendered_new_video = false;
+        if self.state.snapshot.path.is_some()
+            && let Some(backend) = &self.state.backend
+        {
+            let resized = rt.video_fbo.ensure_size(&rt.gl, w, h);
+            let mpv_updated = backend.check_update();
+            if mpv_updated || resized || !rt.video_fbo.valid {
+                unsafe {
+                    rt.gl.disable(glow::SCISSOR_TEST);
+                    rt.gl.disable(glow::BLEND);
+                }
+                backend.render_to_fbo(rt.video_fbo.raw_id(), w, h);
+                rt.video_fbo.valid = true;
+                rendered_new_video = mpv_updated;
+            }
+            unsafe {
+                rt.gl.disable(glow::SCISSOR_TEST);
+                rt.gl.disable(glow::BLEND);
+                rt.gl.viewport(0, 0, w, h);
+            }
+            rt.video_fbo.blit_to_default(&rt.gl, w, h);
+        } else {
+            rt.video_fbo.valid = false;
+            unsafe {
+                rt.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                rt.gl.disable(glow::SCISSOR_TEST);
+                rt.gl.disable(glow::BLEND);
+                rt.gl.viewport(0, 0, w, h);
+                rt.gl.clear_color(0.071, 0.075, 0.086, 1.0);
+                rt.gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+        }
+
+        // 2. Run egui HUD pass cleanly over FBO 0
+        let raw_input = rt.egui_state.take_egui_input(&rt.window);
+        let mut ui_out = ui::UiOutput {
+            pointer_over_controls: false,
+            pointer_in_left_edge: false,
+            pointer_in_right_edge: false,
+            video_clicked: false,
+            video_double_clicked: false,
+            start_window_drag: false,
+        };
+        let full_output = rt.egui_ctx.run(raw_input, |ctx| {
+            ui_out = ui::draw_ui(ctx, &mut self.state);
+        });
+
+        self.state.update_fades(
+            dt,
+            ui_out.pointer_over_controls,
+            ui_out.pointer_in_left_edge,
+            ui_out.pointer_in_right_edge,
+        );
+
+        if ui_out.video_double_clicked {
+            self.state.req_toggle_fullscreen = true;
+        } else if ui_out.video_clicked {
+            self.state.toggle_ui_visibility();
+        }
+        if ui_out.start_window_drag {
+            self.state.req_drag_window = true;
+        }
+
+        if let Some(diag_text) = self.state.req_copy_diagnostics.take() {
+            rt.egui_ctx.copy_text(diag_text);
+        }
+
+        rt.egui_state
+            .handle_platform_output(&rt.window, full_output.platform_output);
+
+        let clipped_primitives = rt
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        rt.egui_painter.paint_and_update_textures(
+            [phys.width, phys.height],
+            full_output.pixels_per_point,
+            &clipped_primitives,
+            &full_output.textures_delta,
+        );
+
+        let _ = rt.gl_surface.swap_buffers(&rt.gl_context);
+        if rendered_new_video
+            && let Some(backend) = &self.state.backend
+        {
+            backend.report_swap();
+        }
+
+        let should_hide_cursor = self.state.is_fullscreen
+            && self.state.hud_alpha < 0.02
+            && !ui_out.pointer_over_controls;
+        if should_hide_cursor != self.cursor_hidden {
+            rt.window.set_cursor_visible(!should_hide_cursor);
+            self.cursor_hidden = should_hide_cursor;
+        }
+
+        if self.state.req_drag_window {
+            self.state.req_drag_window = false;
+            let _ = rt.window.drag_window();
+        }
+        if self.state.req_minimize {
+            self.state.req_minimize = false;
+            rt.window.set_minimized(true);
+        }
+        if self.state.req_toggle_maximize {
+            self.state.req_toggle_maximize = false;
+            let was_max = rt.window.is_maximized();
+            rt.window.set_maximized(!was_max);
+            if was_max
+                && self.state.snapshot.video_width > 0
+                && self.state.snapshot.video_height > 0
+            {
+                window_win::fit_window_to_video_aspect(
+                    &rt.window,
+                    self.state.snapshot.video_width,
+                    self.state.snapshot.video_height,
+                );
+            }
+        }
+        if self.state.req_toggle_fullscreen {
+            self.state.req_toggle_fullscreen = false;
+            if rt.window.fullscreen().is_some() {
+                rt.window.set_fullscreen(None);
+                if self.state.snapshot.video_width > 0 && self.state.snapshot.video_height > 0 {
+                    window_win::fit_window_to_video_aspect(
+                        &rt.window,
+                        self.state.snapshot.video_width,
+                        self.state.snapshot.video_height,
+                    );
+                }
+            } else {
+                rt.window
+                    .set_fullscreen(Some(Fullscreen::Borderless(None)));
+            }
+        }
+    }
+
+    fn handle_keyboard(&mut self, key: Key, physical: PhysicalKey) {
+        if let Some(rt) = &self.gl_rt
+            && rt.egui_ctx.wants_keyboard_input()
+        {
+            if key == Key::Named(NamedKey::Escape) {
+                self.state.save_sheet_open = false;
+            }
+            return;
+        }
+
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        let shift = self.modifiers.shift_key();
+
+        if ctrl {
+            match physical {
+                PhysicalKey::Code(KeyCode::KeyO) => {
+                    self.state.open_file_dialog();
+                    return;
+                }
+                PhysicalKey::Code(KeyCode::KeyE) => {
+                    self.state.open_save_sheet();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match physical {
+            PhysicalKey::Code(KeyCode::Space) | PhysicalKey::Code(KeyCode::MediaPlayPause) => {
+                self.state.toggle_play_pause();
+            }
+            PhysicalKey::Code(KeyCode::ArrowLeft) => {
+                if self.state.trim_mode && self.state.snapshot.state != PlaybackState::Playing {
+                    self.state.step_frame(StepDirection::Backward);
+                } else {
+                    let delta = if shift { -30.0 } else { -5.0 };
+                    self.state.send_cmd(PlaybackCommand::SeekRelative {
+                        delta_secs: delta,
+                        mode: SeekMode::Keyframe,
+                    });
+                    self.state.poke_hud();
+                }
+            }
+            PhysicalKey::Code(KeyCode::ArrowRight) => {
+                if self.state.trim_mode && self.state.snapshot.state != PlaybackState::Playing {
+                    self.state.step_frame(StepDirection::Forward);
+                } else {
+                    let delta = if shift { 30.0 } else { 5.0 };
+                    self.state.send_cmd(PlaybackCommand::SeekRelative {
+                        delta_secs: delta,
+                        mode: SeekMode::Keyframe,
+                    });
+                    self.state.poke_hud();
+                }
+            }
+            PhysicalKey::Code(KeyCode::Comma) => {
+                self.state.step_frame(StepDirection::Backward);
+                self.state.poke_hud();
+            }
+            PhysicalKey::Code(KeyCode::Period) => {
+                self.state.step_frame(StepDirection::Forward);
+                self.state.poke_hud();
+            }
+            PhysicalKey::Code(KeyCode::ArrowUp) => {
+                let v = (self.state.snapshot.volume + 5.0).min(150.0);
+                self.state.send_cmd(PlaybackCommand::SetVolume(v));
+                self.state.poke_hud();
+            }
+            PhysicalKey::Code(KeyCode::ArrowDown) => {
+                let v = (self.state.snapshot.volume - 5.0).max(0.0);
+                self.state.send_cmd(PlaybackCommand::SetVolume(v));
+                self.state.poke_hud();
+            }
+            PhysicalKey::Code(KeyCode::KeyM) => {
+                let next = !self.state.snapshot.muted;
+                self.state.send_cmd(PlaybackCommand::SetMute(next));
+                self.state.poke_hud();
+            }
+            PhysicalKey::Code(KeyCode::KeyF) => {
+                self.state.req_toggle_fullscreen = true;
+            }
+            PhysicalKey::Code(KeyCode::KeyV) => {
+                self.state.toggle_subtitles();
+            }
+            PhysicalKey::Code(KeyCode::KeyA) => {
+                self.state.cycle_fit_mode();
+            }
+            PhysicalKey::Code(KeyCode::KeyT) => {
+                self.state.toggle_trim_mode();
+            }
+            PhysicalKey::Code(KeyCode::KeyI) => {
+                if !self.state.trim_mode {
+                    self.state.toggle_trim_mode();
+                }
+                self.state.set_trim_in_to_current();
+            }
+            PhysicalKey::Code(KeyCode::KeyO) => {
+                if !self.state.trim_mode {
+                    self.state.toggle_trim_mode();
+                }
+                self.state.set_trim_out_to_current();
+            }
+            PhysicalKey::Code(KeyCode::PageDown) | PhysicalKey::Code(KeyCode::MediaTrackNext) => {
+                self.state.navigate_next();
+            }
+            PhysicalKey::Code(KeyCode::PageUp) | PhysicalKey::Code(KeyCode::MediaTrackPrevious) => {
+                self.state.navigate_prev();
+            }
+            PhysicalKey::Code(KeyCode::Escape) => {
+                if self.state.save_sheet_open {
+                    self.state.save_sheet_open = false;
+                } else if self.state.active_popover != ActivePopover::None {
+                    self.state.active_popover = ActivePopover::None;
+                } else if self.state.trim_mode {
+                    self.state.toggle_trim_mode();
+                } else if self.state.is_fullscreen {
+                    self.state.req_toggle_fullscreen = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.state.save_current_state_before_switch();
+        if let Some(backend) = &self.state.backend {
+            backend.destroy_gl_render();
+        }
+        if let Some(mut rt) = self.gl_rt.take() {
+            rt.video_fbo.destroy(&rt.gl);
+            rt.egui_painter.destroy();
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for VideApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gl_rt.is_none() {
+            self.init_window_and_gl(event_loop);
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
+        if let Some(rt) = &self.gl_rt {
+            rt.window.request_redraw();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if let WindowEvent::CursorMoved { position, .. } = &event {
+            if let Some(rt) = &self.gl_rt {
+                let scale = rt.window.scale_factor() as f32;
+                let logical = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
+                self.state.on_pointer_moved(logical);
+
+                if !self.state.is_fullscreen && !self.state.is_maximized {
+                    let sz = rt.window.inner_size();
+                    let logical_sz = egui::vec2(sz.width as f32 / scale, sz.height as f32 / scale);
+                    self.pending_resize_dir =
+                        window_win::hit_test_resize_border(logical, logical_sz, 6.0);
+                    if let Some(dir) = self.pending_resize_dir {
+                        rt.window.set_cursor(window_win::resize_cursor(dir));
+                    } else {
+                        rt.window.set_cursor(CursorIcon::Default);
+                    }
+                } else {
+                    self.pending_resize_dir = None;
+                }
+            }
+        }
+
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+            ..
+        } = &event
+            && let Some(dir) = self.pending_resize_dir
+            && let Some(rt) = &self.gl_rt
+        {
+            let _ = rt.window.drag_resize_window(dir);
+            return;
+        }
+
+        let mut consumed_by_egui = false;
+        if let Some(rt) = self.gl_rt.as_mut() {
+            let resp = rt.egui_state.on_window_event(&rt.window, &event);
+            consumed_by_egui = resp.consumed;
+            if resp.repaint {
+                rt.window.request_redraw();
+            }
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                self.shutdown();
+                event_loop.exit();
+            }
+            WindowEvent::Resized(new_size) => {
+                if let Some(rt) = &self.gl_rt
+                    && let (Some(w), Some(h)) = (
+                        NonZeroU32::new(new_size.width),
+                        NonZeroU32::new(new_size.height),
+                    )
+                {
+                    rt.gl_surface.resize(&rt.gl_context, w, h);
+                    rt.window.request_redraw();
+                }
+            }
+            WindowEvent::Focused(true) => {
+                let _ = self.state.folder.refresh_on_focus();
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+            }
+            WindowEvent::KeyboardInput { event: key_ev, .. }
+                if key_ev.state == ElementState::Pressed =>
+            {
+                self.handle_keyboard(key_ev.logical_key, key_ev.physical_key);
+                if let Some(rt) = &self.gl_rt {
+                    rt.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if !consumed_by_egui => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64,
+                    MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
+                };
+                if dy.abs() > 0.01 {
+                    let next = (self.state.snapshot.volume + dy * 5.0).clamp(0.0, 150.0);
+                    self.state.send_cmd(PlaybackCommand::SetVolume(next));
+                    self.state.poke_hud();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.dropped_batch.push(path);
+                self.last_drop_time = Some(Instant::now());
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_frame();
+                if self.state.req_close {
+                    self.shutdown();
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.req_close {
+            self.shutdown();
+            event_loop.exit();
+            return;
+        }
+        if let Some(rt) = &self.gl_rt {
+            let active_anim = self.state.snapshot.state == PlaybackState::Playing
+                || self.state.scrubbing_seek
+                || self.state.dragging_trim_handle
+                || (self.state.hud_alpha > 0.0 && self.state.hud_alpha < 1.0)
+                || (self.state.left_arrow_alpha > 0.0 && self.state.left_arrow_alpha < 1.0)
+                || (self.state.right_arrow_alpha > 0.0 && self.state.right_arrow_alpha < 1.0)
+                || self.state.export_running
+                || self.state.indexing_in_progress
+                || !self.dropped_batch.is_empty();
+            let interval = if active_anim {
+                Duration::from_millis(8) // High-refresh smooth 120Hz responsiveness when active!
+            } else {
+                Duration::from_millis(60)
+            };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + interval));
+            rt.window.request_redraw();
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.shutdown();
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .expect("failed to build winit event loop");
+    let proxy = event_loop.create_proxy();
+
+    let mut app = VideApp::new(proxy, initial_paths);
+    let _ = event_loop.run_app(&mut app);
+}
