@@ -235,7 +235,9 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
     // Main menu stays displayed until the first real video frame is loaded;
     // once ready, aspect fit settles behind a flat #121316 veil and simply fades cleanly into the video!
     if !video_active {
-        draw_empty_landing(ctx, state, screen);
+        if !state.direct_launch_loading {
+            draw_empty_landing(ctx, state, screen);
+        }
         out.pointer_over_controls = true;
     } else if state.load_fade_alpha > 0.005 {
         egui::Area::new(Id::new("video_load_fade_veil"))

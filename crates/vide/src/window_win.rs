@@ -323,6 +323,30 @@ pub fn sync_win_maximized(window: &Window, maximized: bool) {
     }
 }
 
+/// Restore a minimized window and bring it to the foreground cleanly (used for single-instance handoff).
+pub fn bring_to_foreground(window: &Window) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    window.set_minimized(false);
+    window.focus_window();
+}
+
 /// Reveal an exported file in the native OS file manager (`explorer.exe /select,<path>` on Windows).
 pub fn show_in_folder(path: &Path) {
     #[cfg(windows)]

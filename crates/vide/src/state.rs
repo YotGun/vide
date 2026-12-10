@@ -163,6 +163,8 @@ pub struct AppState {
     /// Main menu -> video load transition (stays on landing until first frame loads,
     /// then fits window cleanly behind a flat `#121316` veil and fades directly into the video!).
     pub loading_from_landing: bool,
+    /// True when launched directly with a file from Explorer/CLI (suppresses main menu flash).
+    pub direct_launch_loading: bool,
     pub loading_path: Option<PathBuf>,
     loading_started_at: Option<Instant>,
     load_fade_hold_until: Option<Instant>,
@@ -333,6 +335,7 @@ impl AppState {
             trim_t: 0.0,
             trim_anim: 0.0,
             loading_from_landing: false,
+            direct_launch_loading: false,
             loading_path: None,
             loading_started_at: None,
             load_fade_hold_until: None,
@@ -493,6 +496,7 @@ impl AppState {
         let dims = (self.snapshot.video_width, self.snapshot.video_height);
         if dims.0 > 0 && dims.1 > 0 {
             self.loading_from_landing = false;
+            self.direct_launch_loading = false;
             self.loading_path = None;
             self.loading_started_at = None;
             self.last_fitted_dims = dims;
@@ -1288,6 +1292,7 @@ impl AppState {
         if self.loading_from_landing {
             if matches!(self.snapshot.state, PlaybackState::Failed(_)) {
                 self.loading_from_landing = false;
+                self.direct_launch_loading = false;
                 self.loading_path = None;
                 self.loading_started_at = None;
                 self.snapshot.path = None;
@@ -1300,6 +1305,7 @@ impl AppState {
                     && elapsed >= Duration::from_millis(280);
                 if audio_only_ready || elapsed >= Duration::from_millis(2500) {
                     self.loading_from_landing = false;
+                    self.direct_launch_loading = false;
                     self.loading_path = None;
                     self.loading_started_at = None;
                     let dims = (self.snapshot.video_width, self.snapshot.video_height);

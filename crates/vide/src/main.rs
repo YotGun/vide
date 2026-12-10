@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod icons;
+mod single_instance;
 mod state;
 mod ui;
 mod window_win;
@@ -27,10 +28,11 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum UserEvent {
     MpvFrameReady,
     BgWake,
+    ExternalOpen(Vec<PathBuf>),
 }
 
 /// Offscreen OpenGL FBO cache for libmpv video frames.
@@ -321,6 +323,7 @@ impl VideApp {
         });
 
         if !self.initial_paths.is_empty() {
+            self.state.direct_launch_loading = true;
             let paths = std::mem::take(&mut self.initial_paths);
             self.state.open_paths(paths);
         }
@@ -769,7 +772,17 @@ impl ApplicationHandler<UserEvent> for VideApp {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        if let UserEvent::ExternalOpen(paths) = event {
+            if !paths.is_empty() {
+                self.state.open_paths(paths);
+            }
+            if let Some(rt) = &self.gl_rt {
+                window_win::bring_to_foreground(&rt.window);
+                rt.window.request_redraw();
+            }
+            return;
+        }
         if let Some(rt) = &self.gl_rt {
             rt.window.request_redraw();
         }
@@ -968,10 +981,21 @@ fn main() {
 
     let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
+    // Single-instance handoff: if `vide` is already running, forward the opened file(s)
+    // to the existing window (replacing the current video) and exit immediately.
+    if single_instance::try_forward_to_existing(&initial_paths) {
+        return;
+    }
+
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .expect("failed to build winit event loop");
     let proxy = event_loop.create_proxy();
+
+    let ipc_proxy = proxy.clone();
+    single_instance::start_listener(move |paths| {
+        let _ = ipc_proxy.send_event(UserEvent::ExternalOpen(paths));
+    });
 
     let mut app = VideApp::new(proxy, initial_paths);
     let _ = event_loop.run_app(&mut app);
