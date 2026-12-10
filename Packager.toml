@@ -1,0 +1,31 @@
+name = "vide"
+productName = "vide"
+version = "0.1.0"
+identifier = "io.github.yotgun.vide"
+publisher = "YotGun"
+homepage = "https://github.com/YotGun/vide"
+description = "A fast, borderless native Rust desktop media viewer with video trimming."
+outDir = "./dist"
+binariesDir = "./target/release"
+formats = ["nsis"]
+beforePackagingCommand = "cargo build --workspace --release"
+icons = ["resources/vide.ico", "resources/logo.png"]
+resources = [
+  { src = "runtime/libmpv-2.dll", target = "libmpv-2.dll" },
+  { src = "runtime/ffmpeg.exe", target = "ffmpeg.exe" },
+  { src = "runtime/ffprobe.exe", target = "ffprobe.exe" },
+]
+
+[[binaries]]
+path = "vide.exe"
+main = true
+
+[[fileAssociations]]
+extensions = ["mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "m2ts", "mts", "flv", "wmv"]
+name = "vide Video"
+description = "Video file"
+role = "viewer"
+
+[nsis]
+installMode = "currentUser"
+compression = "lzma"

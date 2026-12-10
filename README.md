@@ -27,6 +27,7 @@ Unlike basic trimmers that cut loosely at the nearest keyframe, `vide` indexes p
 
 Prebuilt Windows binaries are published on the [GitHub Releases](https://github.com/YotGun/vide/releases) page.
 
+- **Windows Installer (`.exe`)**: Standard installer with Start Menu shortcut, uninstaller, and video file associations.
 - **Portable (`.zip`)**: Extract anywhere and run `vide.exe` (includes `libmpv-2.dll`, `ffmpeg.exe`, and `ffprobe.exe`).
 - **Build from source**: Follow the [Building from Source](#building-from-source) instructions below.
 
@@ -129,12 +130,17 @@ You can also pass a file or folder directly on the command line:
 .\target\release\vide.exe "D:\Clips\sample.mp4"
 ```
 
-### 5. Package a Portable Release ZIP
+### 5. Package Releases (Installer `.exe` & Portable `.zip`)
 
-To build a release binary and bundle `vide.exe` alongside the required runtime binaries into a portable archive under `dist/`:
+Both release artifacts output into `dist/`:
 
 ```powershell
+# Portable ZIP
 .\scripts\package-portable.ps1
+
+# Windows NSIS Installer (.exe) via cargo-packager
+cargo install cargo-packager --locked
+cargo packager -c Packager.toml
 ```
 
 ### 6. Run the Test Suite
