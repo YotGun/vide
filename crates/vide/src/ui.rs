@@ -654,12 +654,15 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
                     1.75,
                     with_alpha(icon_c, a_left),
                 );
-                if resp.hovered() {
-                    paint_artcraft_tooltip(
+                if ht > 0.01 {
+                    let tip_a = ease_hover(ht) * a_left;
+                    let tip_slide = (1.0 - tip_a) * 4.0;
+                    paint_artcraft_tooltip_alpha(
                         painter,
-                        pos2(btn_rect.max.x + S_SM, btn_rect.center().y),
+                        pos2(btn_rect.max.x + S_SM - tip_slide, btn_rect.center().y),
                         tip,
                         Align2::LEFT_CENTER,
+                        tip_a,
                     );
                 }
                 if resp.clicked() {
@@ -701,12 +704,15 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
                     1.75,
                     with_alpha(icon_c, a_right),
                 );
-                if resp.hovered() {
-                    paint_artcraft_tooltip(
+                if ht > 0.01 {
+                    let tip_a = ease_hover(ht) * a_right;
+                    let tip_slide = (1.0 - tip_a) * 4.0;
+                    paint_artcraft_tooltip_alpha(
                         painter,
-                        pos2(btn_rect.min.x - S_SM, btn_rect.center().y),
+                        pos2(btn_rect.min.x - S_SM + tip_slide, btn_rect.center().y),
                         tip,
                         Align2::RIGHT_CENTER,
+                        tip_a,
                     );
                 }
                 if resp.clicked() {
@@ -1048,11 +1054,12 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let back_resp = flat_icon_btn(ui, back_rect, "osc_back", alpha, false, |p, c, col| {
         icons::paint_skip_back(p, c, 13.0, col);
     });
-    artcraft_hover_tip(&ctx, &back_resp, "osc_back", "BACK 10S");
+    let skip_secs = state.settings.skip_interval_secs.max(1);
+    artcraft_hover_tip(&ctx, &back_resp, "osc_back", &format!("BACK {skip_secs}S"));
     if back_resp.clicked() {
         state.send_cmd(PlaybackCommand::SeekRelative {
-            delta_secs: -10.0,
-            mode: SeekMode::Keyframe,
+            delta_secs: -(skip_secs as f64),
+            mode: SeekMode::Accurate,
         });
     }
 
@@ -1077,11 +1084,11 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let fwd_resp = flat_icon_btn(ui, fwd_rect, "osc_fwd", alpha, false, |p, c, col| {
         icons::paint_skip_forward(p, c, 13.0, col);
     });
-    artcraft_hover_tip(&ctx, &fwd_resp, "osc_fwd", "FORWARD 10S");
+    artcraft_hover_tip(&ctx, &fwd_resp, "osc_fwd", &format!("FORWARD {skip_secs}S"));
     if fwd_resp.clicked() {
         state.send_cmd(PlaybackCommand::SeekRelative {
-            delta_secs: 10.0,
-            mode: SeekMode::Keyframe,
+            delta_secs: skip_secs as f64,
+            mode: SeekMode::Accurate,
         });
     }
 
@@ -1386,18 +1393,32 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
         with_alpha(INK_STRONG, alpha),
     );
 
+    let tip_x_id = Id::new("osc_seek_tip_x");
     if resp.hovered()
         && let Some(hp) = resp.hover_pos()
     {
-        let hf = ((hp.x - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0) as f64;
-        paint_artcraft_tooltip(
+        ctx.data_mut(|d| d.insert_temp(tip_x_id, hp.x));
+    }
+    let tip_raw = ctx.animate_bool_with_time(
+        Id::new("osc_seek_tip_a"),
+        resp.hovered(),
+        HOVER_ANIM_SECS,
+    );
+    let tip_a = ease_hover(tip_raw) * alpha;
+    if tip_a > 0.01
+        && let Some(hx) = ctx.data(|d| d.get_temp::<f32>(tip_x_id))
+    {
+        let hf = ((hx - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0) as f64;
+        let tip_slide = (1.0 - ease_hover(tip_raw)) * 3.0;
+        paint_artcraft_tooltip_alpha(
             painter,
             pos2(
-                hp.x.clamp(bar_rect.min.x + 28.0, bar_rect.max.x - 28.0),
-                bar_rect.min.y - 12.0,
+                hx.clamp(bar_rect.min.x + 28.0, bar_rect.max.x - 28.0),
+                bar_rect.min.y - 12.0 + tip_slide,
             ),
             &format_secs_compact(hf * dur),
             Align2::CENTER_BOTTOM,
+            tip_a,
         );
     }
 
@@ -2126,6 +2147,24 @@ fn draw_active_popover(
                         if artcraft_mono_toggle_row(ui, "HARDWARE VIDEO DECODING", pop_w, &mut hw) {
                             state.send_cmd(PlaybackCommand::SetHardwareDecode(hw));
                             state.settings.hardware_decode = hw;
+                            changed = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("SKIP INTERVAL")
+                                .size(T_LABEL)
+                                .family(FontFamily::Monospace)
+                                .color(INK_MUTED),
+                        );
+                        ui.add_space(6.0);
+                        if artcraft_segmented_strip(
+                            ui,
+                            "pop_skip_seg",
+                            &[(5u32, "5"), (10, "10"), (15, "15"), (30, "30")],
+                            &mut state.settings.skip_interval_secs,
+                            true,
+                            false,
+                        ) {
                             changed = true;
                         }
                         if changed {
