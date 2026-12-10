@@ -32,9 +32,10 @@ const LINE: Color32 = Color32::from_rgba_premultiplied(242, 241, 238, 38); // #F
 const LINE_SOLID: Color32 = Color32::from_rgb(44, 44, 48); // Solid equivalent for opaque panels
 const LINE_STRONG: Color32 = Color32::from_rgb(84, 84, 90);
 
-// Accents & semantic
-const ACCENT_BLUE: Color32 = Color32::from_rgb(45, 129, 255); // #2D81FF
-const ACCENT_BLUE_HOVER: Color32 = Color32::from_rgb(31, 102, 214); // #1F66D6 darkened cobalt on hover
+// Violet from the app icon's play glyph. White stays the action color;
+// this marks the trim range, text focus, and a speed other than 1.0×.
+const ACCENT: Color32 = Color32::from_rgb(147, 51, 234); // #9333EA
+const ACCENT_HOVER: Color32 = Color32::from_rgb(126, 34, 206); // #7E22CE
 const DANGER_RED: Color32 = Color32::from_rgb(232, 68, 68);
 
 // Inverted high-contrast CTA (darkens cleanly on hover!)
@@ -62,6 +63,14 @@ const H_TOGGLE: f32 = 20.0;
 const H_BAR_BTN: f32 = 28.0;
 const H_FORM_ROW: f32 = 28.0;
 const H_CTA: f32 = 32.0;
+
+const SPEED_BADGE_W: f32 = 42.0;
+const TRIM_IN_W: f32 = 66.0;
+const TRIM_OUT_W: f32 = 72.0;
+const TRIM_DONE_W: f32 = 48.0;
+const TRIM_EXPORT_W: f32 = 64.0;
+const TRIM_BTN_GAP: f32 = 4.0;
+const TRIM_SPEED_GAP: f32 = 10.0;
 
 // Standardized smooth hover animation timings
 const HOVER_ANIM_SECS: f32 = 0.12;
@@ -183,10 +192,10 @@ pub fn apply_artcraft_theme(ctx: &egui::Context) {
 
     visuals.widgets.active.bg_fill = BG_HOVER;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, INK_STRONG);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_BLUE);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
     visuals.widgets.active.corner_radius = CornerRadius::same(0);
 
-    visuals.selection.bg_fill = ACCENT_BLUE;
+    visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = Stroke::new(1.0, INK_STRONG);
     ctx.set_visuals(visuals);
 
@@ -197,6 +206,11 @@ pub fn apply_artcraft_theme(ctx: &egui::Context) {
 }
 
 pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new("osc_control_click"), false);
+        d.insert_temp(Id::new("osc_bar_ready"), false);
+    });
+
     let screen = ctx.screen_rect();
     let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
     let video_active = state.is_video_view_active();
@@ -283,6 +297,7 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
     if video_active && state.hud_alpha > 0.01 && draw_bottom_bar(ctx, state, screen, pointer_pos) {
         out.pointer_over_controls = true;
     }
+    dismiss_popover_on_bar_click(ctx, state);
 
     // Crisp hairline-bordered popovers (smooth open AND close animations!)
     if video_active
@@ -400,7 +415,7 @@ fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                         logo_rect.min,
                         36.0,
                         INK_STRONG,
-                        ACCENT_BLUE,
+                        ACCENT,
                     );
 
                     ui.add_space(12.0);
@@ -446,7 +461,7 @@ fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                         "MP4 · MKV · MOV · WEBM · GIF EXPORT"
                     };
                     let meta_col = if state.loading_from_landing {
-                        ACCENT_BLUE
+                        INK_PRIMARY
                     } else {
                         INK_FAINT
                     };
@@ -736,6 +751,7 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
                     );
                 }
                 if resp.clicked() {
+                    state.active_popover = ActivePopover::None;
                     go_prev = true;
                 }
             }
@@ -790,6 +806,7 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
                     );
                 }
                 if resp.clicked() {
+                    state.active_popover = ActivePopover::None;
                     go_next = true;
                 }
             }
@@ -963,13 +980,189 @@ fn draw_bottom_bar(
             }
         });
 
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new("osc_bar_rect"), bar_rect);
+        d.insert_temp(Id::new("osc_bar_ready"), true);
+    });
     is_hovered
+}
+
+fn note_control_click(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("osc_control_click"), true));
+}
+
+/// A click on the timeline's empty track closes an open menu.
+/// Button clicks are marked and leave the menu to that button.
+fn dismiss_popover_on_bar_click(ctx: &egui::Context, state: &mut AppState) {
+    if state.active_popover == ActivePopover::None || !state.is_video_view_active() {
+        return;
+    }
+    let clicked = ctx.input(|i| i.pointer.primary_clicked());
+    if !clicked {
+        return;
+    }
+    let keep = ctx
+        .data(|d| d.get_temp::<bool>(Id::new("osc_control_click")))
+        .unwrap_or(false);
+    if keep {
+        return;
+    }
+    let ready = ctx
+        .data(|d| d.get_temp::<bool>(Id::new("osc_bar_ready")))
+        .unwrap_or(false);
+    let Some(bar) = ctx.data(|d| d.get_temp::<Rect>(Id::new("osc_bar_rect"))) else {
+        return;
+    };
+    if !ready {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+    else {
+        return;
+    };
+    if bar.contains(pos) {
+        state.active_popover = ActivePopover::None;
+    }
+}
+
+fn remember_trim_drag(ctx: &egui::Context, salt: &str, x: f32, idx: usize) {
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new((salt, "x")), x);
+        d.insert_temp(Id::new((salt, "idx")), idx);
+    });
+}
+
+fn trim_drag_index(
+    ctx: &egui::Context,
+    salt: &str,
+    x: f32,
+    width: f32,
+    max_idx: f32,
+    fallback: usize,
+) -> usize {
+    let origin_x = ctx
+        .data(|d| d.get_temp::<f32>(Id::new((salt, "x"))))
+        .unwrap_or(x);
+    let origin_idx = ctx
+        .data(|d| d.get_temp::<usize>(Id::new((salt, "idx"))))
+        .unwrap_or(fallback);
+    let delta = ((x - origin_x) / width.max(1.0)) * max_idx;
+    (origin_idx as f32 + delta)
+        .round()
+        .clamp(0.0, max_idx) as usize
+}
+
+fn format_rate_badge(rate: f64) -> String {
+    const KNOWN: &[(f64, &str)] = &[
+        (0.25, "0.25X"),
+        (0.5, "0.5X"),
+        (0.75, "0.75X"),
+        (1.0, "1.0X"),
+        (1.25, "1.25X"),
+        (1.5, "1.5X"),
+        (2.0, "2.0X"),
+        (3.0, "3.0X"),
+    ];
+    for &(known, label) in KNOWN {
+        if (rate - known).abs() < 0.02 {
+            return label.to_string();
+        }
+    }
+    format!("{rate:.2}X")
+}
+
+/// Right-edge of the playback icon cluster, then the hairline gap, then the badge.
+fn playback_speed_badge_x(inner_x1: f32) -> f32 {
+    let icons = 4.0 * H_BAR_BTN + 3.0 * S_XS;
+    inner_x1 + 5.0 - icons - 12.0 - SPEED_BADGE_W
+}
+
+/// EXPORT, DONE, hairline, then the same badge, packed from the trim bar's right edge.
+fn trim_speed_badge_x(inner_x1: f32) -> f32 {
+    inner_x1 - (TRIM_EXPORT_W + TRIM_BTN_GAP + TRIM_DONE_W + TRIM_SPEED_GAP + SPEED_BADGE_W)
+}
+
+fn draw_speed_badge(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: f32) {
+    let ctx = ui.ctx().clone();
+    let painter = ui.painter().clone();
+    let active = state.active_popover == ActivePopover::Speed;
+    let resp = ui
+        .interact(rect, Id::new("osc_speed"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let ht = ease_hover(ctx.animate_bool_with_time(
+        Id::new("osc_spd_h"),
+        resp.hovered(),
+        ICON_HOVER_SECS,
+    ));
+    if active {
+        painter.rect_filled(
+            rect,
+            0.0,
+            with_alpha(lerp_color(INVERT_BG, INVERT_BG_HOVER, ht), alpha),
+        );
+    } else if ht > 0.01 {
+        painter.rect_filled(rect, 0.0, with_alpha(INVERT_BG, alpha * ht));
+    }
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        format_rate_badge(state.snapshot.rate),
+        mono(T_CONTROL),
+        if active {
+            with_alpha(INVERT_FG, alpha)
+        } else if (state.snapshot.rate - 1.0).abs() > 0.01 {
+            lerp_color(
+                with_alpha(ACCENT, alpha),
+                with_alpha(INVERT_FG, alpha),
+                ht,
+            )
+        } else {
+            lerp_color(
+                with_alpha(INK_MUTED, alpha),
+                with_alpha(INVERT_FG, alpha),
+                ht,
+            )
+        },
+    );
+    artcraft_hover_tip(&ctx, &resp, "osc_speed", "PLAYBACK SPEED");
+    if resp.clicked() {
+        note_control_click(&ctx);
+        state.active_popover = if active {
+            ActivePopover::None
+        } else {
+            ActivePopover::Speed
+        };
+    }
+}
+
+fn paint_trim_spec(
+    painter: &egui::Painter,
+    origin: Pos2,
+    label: &str,
+    value: &str,
+    alpha: f32,
+) -> f32 {
+    let label_c = with_alpha(INK_FAINT, alpha);
+    let value_c = with_alpha(INK_PRIMARY, alpha);
+    let label_g = painter.layout_no_wrap(label.to_string(), mono(T_LABEL), label_c);
+    let value_g = painter.layout_no_wrap(value.to_string(), mono(T_CONTROL), value_c);
+    painter.galley(
+        pos2(origin.x, origin.y - label_g.size().y * 0.5),
+        label_g.clone(),
+        label_c,
+    );
+    let value_x = origin.x + label_g.size().x + 6.0;
+    painter.galley(
+        pos2(value_x, origin.y - value_g.size().y * 0.5),
+        value_g.clone(),
+        value_c,
+    );
+    label_g.size().x + 6.0 + value_g.size().x
 }
 
 fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rect, alpha: f32) {
     let ctx = ui.ctx().clone();
     let painter = ui.painter().clone();
-    let muted_col = with_alpha(INK_MUTED, alpha);
     let pad_x = 18.0;
     let inner_x0 = bar_rect.min.x + pad_x;
     let inner_x1 = bar_rect.max.x - pad_x;
@@ -1057,7 +1250,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         painter.rect_stroke(
             box_rect,
             0.0,
-            Stroke::new(1.0, with_alpha(ACCENT_BLUE, alpha * ta)),
+            Stroke::new(1.0, with_alpha(ACCENT, alpha * ta)),
             StrokeKind::Inside,
         );
         if state.editing_title && !ext_suffix.is_empty() {
@@ -1369,62 +1562,11 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
     );
 
-    let speed_str = if (state.snapshot.rate - 1.0).abs() < 0.01 {
-        "1.0X".to_string()
-    } else {
-        format!("{:.2}X", state.snapshot.rate)
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    };
-    let spd_w = 42.0;
     let spd_rect = Rect::from_min_size(
-        pos2(rx - 12.0 - spd_w, ctrl_row.min.y),
-        vec2(spd_w, H_BAR_BTN),
+        pos2(playback_speed_badge_x(inner_x1), ctrl_row.min.y),
+        vec2(SPEED_BADGE_W, H_BAR_BTN),
     );
-    let spd_active = state.active_popover == ActivePopover::Speed;
-    let spd_resp = ui
-        .interact(spd_rect, Id::new("osc_speed"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let spd_ht = ease_hover(ctx.animate_bool_with_time(
-        Id::new("osc_spd_h"),
-        spd_resp.hovered(),
-        ICON_HOVER_SECS,
-    ));
-    if spd_active {
-        painter.rect_filled(
-            spd_rect,
-            0.0,
-            with_alpha(lerp_color(INVERT_BG, INVERT_BG_HOVER, spd_ht), alpha),
-        );
-    } else if spd_ht > 0.01 {
-        painter.rect_filled(spd_rect, 0.0, with_alpha(INVERT_BG, alpha * spd_ht));
-    }
-    painter.text(
-        spd_rect.center(),
-        Align2::CENTER_CENTER,
-        speed_str,
-        mono(T_CONTROL),
-        if spd_active {
-            with_alpha(INVERT_FG, alpha)
-        } else if (state.snapshot.rate - 1.0).abs() > 0.01 {
-            lerp_color(
-                with_alpha(ACCENT_BLUE, alpha),
-                with_alpha(INVERT_FG, alpha),
-                spd_ht,
-            )
-        } else {
-            lerp_color(muted_col, with_alpha(INVERT_FG, alpha), spd_ht)
-        },
-    );
-    artcraft_hover_tip(&ctx, &spd_resp, "osc_speed", "PLAYBACK SPEED");
-    if spd_resp.clicked() {
-        state.active_popover = if spd_active {
-            ActivePopover::None
-        } else {
-            ActivePopover::Speed
-        };
-    }
+    draw_speed_badge(ui, state, spd_rect, alpha);
 }
 
 fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: f32) {
@@ -1543,7 +1685,7 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
     painter.rect_filled(
         Rect::from_min_size(bar_rect.min, vec2(bar_rect.width() * frac, bar_h)),
         0.0,
-        with_alpha(ACCENT_BLUE, alpha),
+        with_alpha(INK_STRONG, alpha),
     );
 
     for ch in &state.snapshot.chapters {
@@ -1642,15 +1784,53 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         ("—".into(), "—".into(), "—".into())
     };
 
-    painter.text(
-        pos2(row1.min.x, row1.center().y),
-        Align2::LEFT_CENTER,
-        format!("IN {in_str}   /   OUT {out_str}   /   DUR {len_str}"),
-        mono(T_CONTROL),
-        with_alpha(INK_PRIMARY, alpha),
-    );
+    let indexing = state.indexing_in_progress || state.current_index.is_none();
+    let index_w = if indexing {
+        painter
+            .layout_no_wrap(
+                "INDEXING FRAMES…".to_string(),
+                mono(T_LABEL),
+                INK_MUTED,
+            )
+            .size()
+            .x
+    } else {
+        0.0
+    };
+    let specs_right = if indexing {
+        row1.max.x - index_w - 12.0
+    } else {
+        row1.max.x
+    };
+    let mut spec_x = row1.min.x;
+    for (i, (label, value)) in [("IN", in_str.as_str()), ("OUT", out_str.as_str()), ("DUR", len_str.as_str())]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            let sep = (spec_x + 8.0).round() + 0.5;
+            painter.line_segment(
+                [
+                    pos2(sep, row1.center().y - 5.0),
+                    pos2(sep, row1.center().y + 5.0),
+                ],
+                Stroke::new(1.0, with_alpha(LINE_SOLID, alpha * 0.9)),
+            );
+            spec_x += 16.0;
+        }
+        if spec_x >= specs_right {
+            break;
+        }
+        spec_x += paint_trim_spec(
+            &painter,
+            pos2(spec_x, row1.center().y),
+            label,
+            value,
+            alpha,
+        );
+    }
 
-    if state.indexing_in_progress || state.current_index.is_none() {
+    if indexing {
         painter.text(
             pos2(row1.max.x, row1.center().y),
             Align2::RIGHT_CENTER,
@@ -1664,100 +1844,95 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     let row2 = Rect::from_min_size(pos2(inner_x0, row1.max.y + 10.0), vec2(inner_w, 36.0));
     draw_artcraft_trim_timeline(ui, state, row2, alpha);
 
-    // Row 3 (28px): Action strip with exact 0px default spacing (zero double-gap drift!)
+    // Row 3: same center transport as playback. Marks on the left, speed + commit on the right.
     let ctx = ui.ctx().clone();
     let row3 = Rect::from_min_size(pos2(inner_x0, row2.max.y + S_MD), vec2(inner_w, H_BAR_BTN));
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row3), |ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            let is_playing = state.snapshot.state == PlaybackState::Playing;
-            let p_rect = ui
-                .allocate_exact_size(vec2(H_BAR_BTN, H_BAR_BTN), Sense::click())
-                .0;
-            let p_resp = flat_icon_btn(ui, p_rect, "trim_play", alpha, false, |p, c, col| {
-                if is_playing {
-                    icons::paint_pause(p, c, 12.5, col);
-                } else {
-                    icons::paint_play(p, c, 13.5, col);
-                }
-            });
-            artcraft_hover_tip(
-                &ctx,
-                &p_resp,
-                "trim_play",
-                if is_playing {
-                    "PAUSE  [SPACE]"
-                } else {
-                    "PLAY  [SPACE]"
-                },
-            );
-            if p_resp.clicked() {
-                state.toggle_play_pause();
-            }
+    let cy = row3.center().y;
+    let cx = row3.center().x;
+    let marks_ready = state.current_index.is_some();
+    let is_playing = state.snapshot.state == PlaybackState::Playing;
 
-            ui.add_space(S_XS);
-            let sb_rect = ui
-                .allocate_exact_size(vec2(H_BAR_BTN, H_BAR_BTN), Sense::click())
-                .0;
-            let sb_resp = flat_icon_btn(ui, sb_rect, "trim_step_b", alpha, false, |p, c, col| {
-                icons::paint_step_back(p, c, 11.5, col);
-            });
-            artcraft_hover_tip(&ctx, &sb_resp, "trim_step_b", "PREVIOUS FRAME  [,]");
-            if sb_resp.clicked() {
-                state.step_frame(StepDirection::Backward);
-            }
+    let in_rect = Rect::from_min_size(row3.min, vec2(TRIM_IN_W, H_BAR_BTN));
+    let out_rect = Rect::from_min_size(
+        pos2(in_rect.max.x + 6.0, row3.min.y),
+        vec2(TRIM_OUT_W, H_BAR_BTN),
+    );
+    let play_rect = Rect::from_center_size(pos2(cx, cy), vec2(34.0, H_BAR_BTN));
+    let back_rect = Rect::from_center_size(pos2(cx - 39.0, cy), vec2(H_BAR_BTN, H_BAR_BTN));
+    let fwd_rect = Rect::from_center_size(pos2(cx + 39.0, cy), vec2(H_BAR_BTN, H_BAR_BTN));
+    let export_rect = Rect::from_min_size(
+        pos2(row3.max.x - TRIM_EXPORT_W, row3.min.y),
+        vec2(TRIM_EXPORT_W, H_BAR_BTN),
+    );
+    let done_rect = Rect::from_min_size(
+        pos2(export_rect.min.x - TRIM_BTN_GAP - TRIM_DONE_W, row3.min.y),
+        vec2(TRIM_DONE_W, H_BAR_BTN),
+    );
+    let speed_rect = Rect::from_min_size(
+        pos2(trim_speed_badge_x(inner_x1), row3.min.y),
+        vec2(SPEED_BADGE_W, H_BAR_BTN),
+    );
 
-            ui.add_space(S_XS);
-            let sf_rect = ui
-                .allocate_exact_size(vec2(H_BAR_BTN, H_BAR_BTN), Sense::click())
-                .0;
-            let sf_resp = flat_icon_btn(ui, sf_rect, "trim_step_f", alpha, false, |p, c, col| {
-                icons::paint_step_forward(p, c, 11.5, col);
-            });
-            artcraft_hover_tip(&ctx, &sf_resp, "trim_step_f", "NEXT FRAME  [.]");
-            if sf_resp.clicked() {
-                state.step_frame(StepDirection::Forward);
-            }
+    let in_resp = artcraft_secondary_btn_at(ui, in_rect, "trim_set_in", "SET IN", marks_ready);
+    artcraft_hover_tip(&ctx, &in_resp, "trim_set_in", "SET TRIM START  [I]");
+    if in_resp.clicked() {
+        state.set_trim_in_to_current();
+    }
+    let out_resp = artcraft_secondary_btn_at(ui, out_rect, "trim_set_out", "SET OUT", marks_ready);
+    artcraft_hover_tip(&ctx, &out_resp, "trim_set_out", "SET TRIM END  [O]");
+    if out_resp.clicked() {
+        state.set_trim_out_to_current();
+    }
 
-            ui.add_space(S_MD);
-            let in_resp = artcraft_secondary_btn(
-                ui,
-                "SET IN",
-                state.current_index.is_some(),
-                vec2(66.0, H_BAR_BTN),
-            );
-            artcraft_hover_tip(&ctx, &in_resp, "trim_set_in", "SET TRIM START  [I]");
-            if in_resp.clicked() {
-                state.set_trim_in_to_current();
-            }
-            ui.add_space(6.0);
-            let out_resp = artcraft_secondary_btn(
-                ui,
-                "SET OUT",
-                state.current_index.is_some(),
-                vec2(72.0, H_BAR_BTN),
-            );
-            artcraft_hover_tip(&ctx, &out_resp, "trim_set_out", "SET TRIM END  [O]");
-            if out_resp.clicked() {
-                state.set_trim_out_to_current();
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                let can_export = state.current_index.is_some() && !state.export_running;
-                if artcraft_primary_btn(ui, "EXPORT ↗", can_export, vec2(100.0, H_BAR_BTN))
-                    .clicked()
-                {
-                    state.open_save_sheet();
-                }
-                ui.add_space(S_SM);
-                if artcraft_secondary_btn(ui, "DONE", true, vec2(64.0, H_BAR_BTN)).clicked() {
-                    state.toggle_trim_mode();
-                }
-            });
-        });
+    let back_resp = flat_icon_btn(ui, back_rect, "trim_step_b", alpha, false, |p, c, col| {
+        icons::paint_step_back(p, c, 12.0, col);
     });
+    artcraft_hover_tip(&ctx, &back_resp, "trim_step_b", "PREVIOUS FRAME  [,]");
+    if back_resp.clicked() {
+        state.step_frame(StepDirection::Backward);
+    }
+    let play_resp = flat_icon_btn(ui, play_rect, "trim_play", alpha, false, |p, c, col| {
+        if is_playing {
+            icons::paint_pause(p, c, 16.0, col);
+        } else {
+            icons::paint_play(p, c, 17.0, col);
+        }
+    });
+    artcraft_hover_tip(
+        &ctx,
+        &play_resp,
+        "trim_play",
+        if is_playing {
+            "PAUSE  [SPACE]"
+        } else {
+            "PLAY  [SPACE]"
+        },
+    );
+    if play_resp.clicked() {
+        state.toggle_play_pause();
+    }
+    let fwd_resp = flat_icon_btn(ui, fwd_rect, "trim_step_f", alpha, false, |p, c, col| {
+        icons::paint_step_forward(p, c, 12.0, col);
+    });
+    artcraft_hover_tip(&ctx, &fwd_resp, "trim_step_f", "NEXT FRAME  [.]");
+    if fwd_resp.clicked() {
+        state.step_frame(StepDirection::Forward);
+    }
+
+    let sep_x = (speed_rect.max.x + TRIM_SPEED_GAP * 0.5).round() + 0.5;
+    painter.line_segment(
+        [pos2(sep_x, cy - 7.0), pos2(sep_x, cy + 7.0)],
+        Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+    );
+    draw_speed_badge(ui, state, speed_rect, alpha);
+
+    if artcraft_secondary_btn_at(ui, done_rect, "trim_done", "DONE", true).clicked() {
+        state.toggle_trim_mode();
+    }
+    let can_export = marks_ready && !state.export_running;
+    if artcraft_primary_btn_at(ui, export_rect, "trim_export", "EXPORT", can_export).clicked() {
+        state.open_save_sheet();
+    }
 }
 
 fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: f32) {
@@ -1812,29 +1987,25 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     let in_x = track_rect.min.x + track_rect.width() * in_f;
     let out_x = track_rect.min.x + track_rect.width() * out_f;
 
-    // Cobalt Blue #2D81FF selection region
+    // Purple selection, the same violet as the app icon.
     let sel_rect = Rect::from_min_max(
         pos2(in_x, track_rect.min.y),
         pos2(out_x.max(in_x + 2.0), track_rect.max.y),
     );
-    painter.rect_filled(
-        sel_rect,
-        0.0,
-        with_alpha(Color32::from_rgba_unmultiplied(45, 129, 255, 58), alpha),
-    );
+    painter.rect_filled(sel_rect, 0.0, with_alpha(ACCENT, alpha * 0.30));
     painter.line_segment(
         [
             pos2(in_x, track_rect.min.y + 1.0),
             pos2(out_x, track_rect.min.y + 1.0),
         ],
-        Stroke::new(2.0, with_alpha(ACCENT_BLUE, alpha)),
+        Stroke::new(2.0, with_alpha(ACCENT, alpha)),
     );
     painter.line_segment(
         [
             pos2(in_x, track_rect.max.y - 1.0),
             pos2(out_x, track_rect.max.y - 1.0),
         ],
-        Stroke::new(2.0, with_alpha(ACCENT_BLUE, alpha)),
+        Stroke::new(2.0, with_alpha(ACCENT, alpha)),
     );
 
     // Track body scrub — handle BEFORE painting playhead so clicks land on the exact same frame!
@@ -1963,6 +2134,8 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         Stroke::new(1.5, with_alpha(INVERT_FG, alpha)),
     );
     if in_resp.drag_started() {
+        let x = in_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(in_cx);
+        remember_trim_drag(&ctx, "trim_in_drag", x, state.trim_in_idx);
         state.begin_scrub();
         state.dragging_trim_handle = true;
     }
@@ -1970,11 +2143,20 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         && total_frames > 0
         && let Some(p) = in_resp.interact_pointer_pos()
     {
-        let f = ((p.x - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
-        let target = (f * max_idx).round() as usize;
+        let target = trim_drag_index(
+            &ctx,
+            "trim_in_drag",
+            p.x,
+            track_rect.width(),
+            max_idx,
+            state.trim_in_idx,
+        );
         state.drag_trim_in(target);
     }
     if in_resp.drag_stopped() {
+        if ctx.input(|i| i.pointer.primary_clicked()) {
+            note_control_click(&ctx);
+        }
         let exact = state
             .current_index
             .as_ref()
@@ -2026,6 +2208,8 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         Stroke::new(1.5, with_alpha(INVERT_FG, alpha)),
     );
     if out_resp.drag_started() {
+        let x = out_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(out_cx);
+        remember_trim_drag(&ctx, "trim_out_drag", x, state.trim_out_idx);
         state.begin_scrub();
         state.dragging_trim_handle = true;
     }
@@ -2033,11 +2217,20 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         && total_frames > 0
         && let Some(p) = out_resp.interact_pointer_pos()
     {
-        let f = ((p.x - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
-        let target = (f * max_idx).round() as usize;
+        let target = trim_drag_index(
+            &ctx,
+            "trim_out_drag",
+            p.x,
+            track_rect.width(),
+            max_idx,
+            state.trim_out_idx,
+        );
         state.drag_trim_out(target);
     }
     if out_resp.drag_stopped() {
+        if ctx.input(|i| i.pointer.primary_clicked()) {
+            note_control_click(&ctx);
+        }
         let exact = state
             .current_index
             .as_ref()
@@ -2085,7 +2278,18 @@ fn draw_active_popover(
     let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
     let bar_h = 108.0 + (136.0 - 108.0) * state.trim_anim;
     let bar_right = screen.center().x + bar_w * 0.5;
-    let anchor_x = (bar_right - pop_w - 28.0).max(16.0);
+    let inner_x1 = bar_right - 18.0;
+    let badge_x = if state.trim_anim > 0.5 {
+        trim_speed_badge_x(inner_x1)
+    } else {
+        playback_speed_badge_x(inner_x1)
+    };
+    let anchor_x = if pop_kind == ActivePopover::Speed {
+        (badge_x + SPEED_BADGE_W * 0.5 - pop_w * 0.5)
+            .clamp(12.0, (screen.max.x - pop_w - 12.0).max(12.0))
+    } else {
+        (bar_right - pop_w - 28.0).max(16.0)
+    };
     let bottom_y = screen.max.y - (bar_h + 24.0) + slide_y;
 
     let mut hovered = false;
@@ -2403,7 +2607,7 @@ fn draw_active_popover(
                             ],
                             &mut fit,
                             true,
-                            false,
+                            true,
                         ) {
                             state.send_cmd(PlaybackCommand::SetVideoFitMode(fit));
                         }
@@ -2451,7 +2655,7 @@ fn draw_active_popover(
                             &[(5u32, "5"), (10, "10"), (15, "15"), (30, "30")],
                             &mut state.settings.skip_interval_secs,
                             true,
-                            false,
+                            true,
                         ) {
                             changed = true;
                         }
@@ -2763,7 +2967,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                     &[(10, "10"), (15, "15"), (20, "20"), (24, "24"), (30, "30")],
                                     &mut state.export_gif.fps,
                                     !state.export_running,
-                                    false,
+                                    true,
                                 )
                             });
                             ui.add_space(10.0);
@@ -2779,7 +2983,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                     ],
                                     &mut state.export_gif.max_width,
                                     !state.export_running,
-                                    false,
+                                    true,
                                 )
                             });
                             ui.add_space(10.0);
@@ -2790,7 +2994,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                     &[(256, "256"), (128, "128"), (64, "64")],
                                     &mut state.export_gif.max_colors,
                                     !state.export_running,
-                                    false,
+                                    true,
                                 )
                             });
                             ui.add_space(10.0);
@@ -2806,7 +3010,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                     ],
                                     &mut state.export_gif.dither,
                                     !state.export_running,
-                                    false,
+                                    true,
                                 )
                             });
                             ui.add_space(14.0);
@@ -2884,7 +3088,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     Stroke::new(
                         1.0,
                         if edit_resp.has_focus() {
-                            ACCENT_BLUE
+                            ACCENT
                         } else {
                             LINE_SOLID
                         },
@@ -3026,7 +3230,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     let accent = if toast.is_error {
         DANGER_RED
     } else {
-        ACCENT_BLUE
+        INK_STRONG
     };
     let border = if toast.is_error {
         DANGER_RED
@@ -3287,7 +3491,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
     let active_fill = if invert_active {
         INVERT_BG
     } else {
-        ACCENT_BLUE
+        ACCENT
     };
 
     // First pass: hover fills beneath the sliding active indicator
@@ -3338,7 +3542,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
     let final_active_fill = if invert_active {
         lerp_color(active_fill, INVERT_BG_HOVER, sel_ht)
     } else {
-        lerp_color(ACCENT_BLUE, ACCENT_BLUE_HOVER, sel_ht)
+        lerp_color(ACCENT, ACCENT_HOVER, sel_ht)
     };
     painter.rect_filled(slide_rect, 0.0, final_active_fill);
 
@@ -3428,6 +3632,9 @@ fn artcraft_primary_btn_at(
         mono(T_CONTROL),
         if enabled { INVERT_FG } else { INK_FAINT },
     );
+    if resp.clicked() {
+        note_control_click(ui.ctx());
+    }
     resp
 }
 
@@ -3485,6 +3692,9 @@ fn artcraft_secondary_btn_at(
         mono(T_CONTROL),
         fg,
     );
+    if resp.clicked() {
+        note_control_click(ui.ctx());
+    }
     resp
 }
 
@@ -3556,8 +3766,8 @@ fn artcraft_mono_toggle_row(
         lerp_color(INK_MUTED, INK_PRIMARY, ht),
     );
     let (bg, fg, border, txt) = if *value {
-        let b = lerp_color(ACCENT_BLUE, ACCENT_BLUE_HOVER, ht);
-        (b, INK_STRONG, b, "ON")
+        let b = lerp_color(INVERT_BG, INVERT_BG_HOVER, ht);
+        (b, INVERT_FG, b, "ON")
     } else {
         (
             lerp_color(BG_SUNKEN, INVERT_BG, ht),
@@ -3656,7 +3866,7 @@ fn artcraft_numbered_row(
         Align2::LEFT_CENTER,
         num,
         mono(T_LABEL),
-        lerp_color(INK_FAINT, ACCENT_BLUE, ht),
+        lerp_color(INK_FAINT, INK_STRONG, ht),
     );
     let right_pad = if is_loading { 76.0 } else { 24.0 };
     let name_clip = Rect::from_min_max(
@@ -3676,7 +3886,7 @@ fn artcraft_numbered_row(
             Align2::RIGHT_CENTER,
             "LOADING…",
             mono(T_MICRO),
-            ACCENT_BLUE,
+            INK_STRONG,
         );
     } else {
         painter.text(
@@ -3706,7 +3916,7 @@ fn draw_artcraft_progress(ui: &mut egui::Ui, width: f32, fraction: f32, label: &
     painter.rect_filled(
         Rect::from_min_size(rect.min, vec2(fill_w, rect.height())),
         0.0,
-        ACCENT_BLUE,
+        ACCENT,
     );
 }
 
@@ -3742,5 +3952,8 @@ fn flat_icon_btn(
         )
     };
     paint(ui.painter(), rect.center(), fg);
+    if resp.clicked() {
+        note_control_click(ui.ctx());
+    }
     resp
 }

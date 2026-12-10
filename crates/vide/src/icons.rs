@@ -459,7 +459,7 @@ pub fn paint_vide_logo(
     );
     x += ew;
 
-    // --- Cobalt geometric signature mark (baseline square) ---
+    // --- Purple signature mark, the same violet as the app icon's play glyph ---
     let dot = (t * 1.05).round();
     let dot_gap = (track * 0.65).round();
     painter.rect_filled(
