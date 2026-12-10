@@ -2412,7 +2412,6 @@ fn draw_active_popover(
                                 );
                                 if resp.clicked() {
                                     state.send_cmd(PlaybackCommand::SetRate(rate));
-                                    state.flash_osd(format!("SPEED  {lbl}"));
                                     state.active_popover = ActivePopover::None;
                                 }
                             }
