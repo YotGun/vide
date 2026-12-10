@@ -1,3 +1,4 @@
+use crate::encoders::degrade_encoder;
 use crate::planner::{plan_export, plan_export_force_full};
 use crate::verify::verify_export_basic;
 use crossbeam_channel::Sender;
@@ -109,16 +110,30 @@ pub fn execute_export(
         available_hw,
     );
 
-    let result = run_plan_once(
-        ffmpeg_path,
-        ffprobe_path,
-        &selection.source_path,
-        &options.output_path,
-        options.copy_audio,
-        &initial_plan,
-        progress_tx,
-        cancel,
-    );
+    let result = if initial_plan.mode == ExportMode::Full {
+        run_full_resilient(
+            ffmpeg_path,
+            ffprobe_path,
+            &selection.source_path,
+            &options.output_path,
+            options.copy_audio,
+            &initial_plan,
+            encoders,
+            progress_tx,
+            cancel,
+        )
+    } else {
+        run_plan_once(
+            ffmpeg_path,
+            ffprobe_path,
+            &selection.source_path,
+            &options.output_path,
+            options.copy_audio,
+            &initial_plan,
+            progress_tx,
+            cancel,
+        )
+    };
 
     match result {
         Ok(res) => Ok(res),
@@ -146,26 +161,100 @@ pub fn execute_export(
                     encoders,
                     available_hw,
                 );
-                let mut res = run_plan_once(
+                let mut res = run_full_resilient(
                     ffmpeg_path,
                     ffprobe_path,
                     &selection.source_path,
                     &options.output_path,
                     options.copy_audio,
                     &full_plan,
+                    encoders,
                     progress_tx,
                     cancel,
                 )?;
-                res.fallback_note = Some(format!(
-                    "Fell back from {:?} to Near-Native encode ({first_err})",
-                    initial_plan.mode
-                ));
+                let encoder_note = res.fallback_note.take();
+                res.fallback_note = Some(match encoder_note {
+                    Some(extra) => format!(
+                        "Fell back from {:?} to Near-Native encode ({first_err}). {extra}",
+                        initial_plan.mode
+                    ),
+                    None => format!(
+                        "Fell back from {:?} to Near-Native encode ({first_err})",
+                        initial_plan.mode
+                    ),
+                });
                 Ok(res)
             } else {
                 Err(first_err)
             }
         }
     }
+}
+
+/// Run a full re-encode, stepping AMF QVBR → CQP and any hardware encoder → software
+/// when FFmpeg rejects the selected encoder. Frame selection stays on the same plan.
+#[allow(clippy::too_many_arguments)]
+fn run_full_resilient(
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+    input: &Path,
+    dest: &Path,
+    copy_audio: bool,
+    plan: &ExportPlan,
+    encoders: &EncoderProfileTable,
+    progress_tx: Option<&Sender<ExportProgress>>,
+    cancel: &AtomicBool,
+) -> Result<ExportResult, ExportError> {
+    let mut current = plan.clone();
+    let original = current.video_encoder.clone();
+    for _ in 0..4 {
+        match run_plan_once(
+            ffmpeg_path,
+            ffprobe_path,
+            input,
+            dest,
+            copy_audio,
+            &current,
+            progress_tx,
+            cancel,
+        ) {
+            Ok(mut res) => {
+                if current.video_encoder != original
+                    && let (Some(from), Some(to)) =
+                        (original.as_deref(), current.video_encoder.as_deref())
+                {
+                    let note = format!("Encoder {from} failed; used {to}");
+                    res.fallback_note = Some(match res.fallback_note.take() {
+                        Some(prev) => format!("{prev}. {note}"),
+                        None => note,
+                    });
+                }
+                return Ok(res);
+            }
+            Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
+            Err(err) => {
+                let failed = current.video_encoder.clone().unwrap_or_default();
+                match degrade_encoder(
+                    encoders,
+                    &failed,
+                    &current.encoder_args,
+                    current.quality,
+                    current.target_bitrate_kbps,
+                ) {
+                    Some((enc, args)) => {
+                        tracing::warn!("encoder {failed} failed ({err}); retrying with {enc}");
+                        current.video_encoder = Some(enc);
+                        current.encoder_args = args;
+                    }
+                    None => return Err(err),
+                }
+            }
+        }
+    }
+    Err(ExportError::FfmpegFailed {
+        code: None,
+        stderr: "encoder fallback exhausted".into(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -182,10 +271,18 @@ fn run_plan_once(
     let tmp_out = temp_output_path(dest, &plan.container);
 
     let run_res = match plan.mode {
-        ExportMode::Copy => run_copy_export(ffmpeg_path, input, &tmp_out, plan, progress_tx, cancel),
-        ExportMode::Full => {
-            run_full_export(ffmpeg_path, input, &tmp_out, copy_audio, plan, progress_tx, cancel)
+        ExportMode::Copy => {
+            run_copy_export(ffmpeg_path, input, &tmp_out, plan, progress_tx, cancel)
         }
+        ExportMode::Full => run_full_export(
+            ffmpeg_path,
+            input,
+            &tmp_out,
+            copy_audio,
+            plan,
+            progress_tx,
+            cancel,
+        ),
         ExportMode::Smart => run_smart_export(
             ffmpeg_path,
             input,
@@ -496,7 +593,7 @@ fn run_smart_inner(
     input: &Path,
     work_dir: &Path,
     tmp_out: &Path,
-    copy_audio: bool,
+    _copy_audio: bool,
     plan: &ExportPlan,
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
@@ -636,8 +733,11 @@ fn run_smart_inner(
         handles
             .into_iter()
             .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(ExportError::VerificationFailed("segment worker panicked".into())))
+                h.join().unwrap_or_else(|_| {
+                    Err(ExportError::VerificationFailed(
+                        "segment worker panicked".into(),
+                    ))
+                })
             })
             .collect()
     });
@@ -648,7 +748,10 @@ fn run_smart_inner(
     let concat_list = work_dir.join("concat.txt");
     let mut list_text = String::new();
     for p in &seg_files {
-        let s = p.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
+        let s = p
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('\'', "'\\''");
         list_text.push_str(&format!("file '{s}'\n"));
     }
     std::fs::write(&concat_list, list_text)?;
@@ -691,14 +794,16 @@ fn run_smart_inner(
         args.push("1:a?".into());
         args.push("-c:v".into());
         args.push("copy".into());
-        if copy_audio || plan.container != "webm" {
+        if plan.container != "webm" {
             args.push("-c:a".into());
             args.push("copy".into());
         } else {
+            // WebM cannot carry the usual AAC recording. Opus has no CRF;
+            // its quality mode is a bitrate target.
             args.push("-c:a".into());
             args.push("libopus".into());
             args.push("-b:a".into());
-            args.push("192k".into());
+            args.push(plan.quality.audio_bitrate().into());
         }
     } else {
         args.push("-map".into());

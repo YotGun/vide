@@ -85,13 +85,35 @@ impl QualityPreset {
         }
     }
 
-    /// Constant quality value for hardware encoders (NVENC/QSV/AMF).
+    /// Constant quality value for NVENC CQ, Intel ICQ, and AMF CQP.
+    /// Lower is higher quality.
     pub fn hw_cq(self) -> u8 {
         match self {
             Self::Native => 16,
             Self::High => 20,
             Self::Medium => 25,
             Self::Low => 30,
+        }
+    }
+
+    /// AMF QVBR quality level. Higher is higher quality (1 worst, 51 best).
+    /// 23 is AMD's "barely visible artifacts" default; Native sits well above that.
+    pub fn amf_qvbr_level(self) -> u8 {
+        match self {
+            Self::Native => 46,
+            Self::High => 38,
+            Self::Medium => 28,
+            Self::Low => 20,
+        }
+    }
+
+    /// AMF AV1 CQP index on the 0–255 scale (AVC/HEVC CQP uses [`Self::hw_cq`]).
+    pub fn amf_av1_cqp(self) -> u8 {
+        match self {
+            Self::Native => 64,
+            Self::High => 88,
+            Self::Medium => 120,
+            Self::Low => 156,
         }
     }
 
@@ -197,7 +219,8 @@ impl FpsChoice {
     }
 }
 
-/// Target video bitrate selector for Custom exports (`Auto` uses Quality CRF/CQ).
+/// Target video bitrate selector for Custom exports.
+/// `Auto` leaves rate control to the encoder's constant-quality mode (CRF, CQ, QVBR, ICQ).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum BitrateChoice {
     #[default]
@@ -374,6 +397,35 @@ impl ExportPlan {
 
     pub fn formatted_estimated_size(&self) -> String {
         format_bytes_human(self.estimated_size_bytes)
+    }
+
+    /// Short rate-control token for the export sheet (`CRF 15`, `CQ 16`, `QVBR 46`, `8.0M`).
+    pub fn rate_control_label(&self) -> Option<String> {
+        if let Some(kbps) = self.target_bitrate_kbps {
+            return Some(format!("{:.1}M", kbps as f64 / 1000.0));
+        }
+        let args = &self.encoder_args;
+        let mut i = 0;
+        while i < args.len() {
+            let label = match args[i].as_str() {
+                "-crf" => args.get(i + 1).map(|v| format!("CRF {v}")),
+                "-cq" => args.get(i + 1).map(|v| format!("CQ {v}")),
+                "-global_quality" => args.get(i + 1).map(|v| format!("ICQ {v}")),
+                "-qvbr_quality_level" => args.get(i + 1).map(|v| format!("QVBR {v}")),
+                "-qp_i" => args.get(i + 1).map(|v| format!("CQP {v}")),
+                _ => None,
+            };
+            if label.is_some() {
+                return label;
+            }
+            i += 1;
+        }
+        if args.iter().any(|a| a == "-rate_control")
+            && let Some(pos) = args.iter().position(|a| a == "-quality")
+        {
+            return args.get(pos + 1).map(|v| format!("Q {v}"));
+        }
+        None
     }
 }
 

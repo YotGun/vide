@@ -59,7 +59,7 @@ pub fn build_frame_index(
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=time_base,start_time:packet=pts,dts,duration,flags",
+        "stream=time_base,start_time:packet=pts,dts,duration,flags,size",
         "-of",
         "csv=p=1",
         "-i",
@@ -106,11 +106,13 @@ pub fn build_frame_index(
             let dts_s = cols.next().unwrap_or("");
             let dur_s = cols.next().unwrap_or("");
             let flags_s = cols.next().unwrap_or("");
+            let size_s = cols.next().unwrap_or("");
 
             let pts = pts_s.trim().parse::<i64>().ok();
             let dts = dts_s.trim().parse::<i64>().ok();
             let duration = dur_s.trim().parse::<i64>().ok().filter(|&d| d > 0);
             let keyframe = flags_s.contains('K');
+            let size = size_s.trim().parse::<u32>().unwrap_or(0);
 
             match pts {
                 Some(p) => {
@@ -123,6 +125,7 @@ pub fn build_frame_index(
                         pts: p,
                         duration,
                         keyframe,
+                        size,
                     });
                 }
                 None => {
@@ -132,6 +135,7 @@ pub fn build_frame_index(
                             pts: d,
                             duration,
                             keyframe,
+                            size,
                         });
                     }
                 }
@@ -176,6 +180,7 @@ pub fn build_frame_index(
         entries,
         has_reordering,
         reliable,
+        version: 2,
     })
 }
 
@@ -239,12 +244,7 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
     for s in raw.streams.unwrap_or_default() {
         let codec_type = s.codec_type.as_deref().unwrap_or("");
         let codec_name = s.codec_name.clone().unwrap_or_else(|| "unknown".into());
-        let is_default = s
-            .disposition
-            .as_ref()
-            .and_then(|d| d.default)
-            .unwrap_or(0)
-            != 0;
+        let is_default = s.disposition.as_ref().and_then(|d| d.default).unwrap_or(0) != 0;
         let is_forced = s.disposition.as_ref().and_then(|d| d.forced).unwrap_or(0) != 0;
         let language = s.tags.as_ref().and_then(|t| t.language.clone());
         let title = s.tags.as_ref().and_then(|t| t.title.clone());

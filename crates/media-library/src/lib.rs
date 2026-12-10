@@ -255,7 +255,10 @@ impl MediaLibrary {
         Ok(())
     }
 
-    pub fn load_position(&self, path: &Path) -> Result<Option<SavedPlaybackPosition>, LibraryError> {
+    pub fn load_position(
+        &self,
+        path: &Path,
+    ) -> Result<Option<SavedPlaybackPosition>, LibraryError> {
         let key = canonical_string(path);
         let res = self
             .conn
@@ -339,6 +342,10 @@ impl MediaLibrary {
             return Ok(None);
         }
         let parsed: FrameIndex = serde_json::from_str(&json)?;
+        // Version 2 stores per-frame packet sizes used for export size estimates.
+        if parsed.version < 2 {
+            return Ok(None);
+        }
         Ok(Some(parsed))
     }
 
@@ -398,7 +405,7 @@ impl MediaLibrary {
         let row: Option<String> = self
             .conn
             .query_row(
-                "SELECT value FROM settings WHERE key = 'hw_encoders_cache_v2'",
+                "SELECT value FROM settings WHERE key = 'hw_encoders_cache_v3'",
                 [],
                 |r| r.get(0),
             )
@@ -412,7 +419,7 @@ impl MediaLibrary {
         let json = serde_json::to_string(encoders)?;
         self.conn.execute(
             r#"
-            INSERT INTO settings (key, value) VALUES ('hw_encoders_cache_v2', ?1)
+            INSERT INTO settings (key, value) VALUES ('hw_encoders_cache_v3', ?1)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             "#,
             params![json],

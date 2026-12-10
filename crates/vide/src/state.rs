@@ -5,10 +5,10 @@ use ffmpeg_worker::{
 };
 use media_core::{
     BitrateChoice, CodecCapabilityTable, EncoderProfileTable, ExportOptions, ExportPlan,
-    FileFingerprint, FpsChoice, FrameIndex, FrameRef, GifSettings, MediaProbeInfo,
-    PlaybackBackend, PlaybackCommand, PlaybackEvent, PlaybackSnapshot, PlaybackState,
-    QualityPreset, RequestedExportMode, ResolutionCap, SeekMode, StepDirection, TrimSelection,
-    VideoCodecChoice, VideoFitMode,
+    FileFingerprint, FpsChoice, FrameIndex, FrameRef, GifSettings, MediaProbeInfo, PlaybackBackend,
+    PlaybackCommand, PlaybackEvent, PlaybackSnapshot, PlaybackState, QualityPreset,
+    RequestedExportMode, ResolutionCap, SeekMode, StepDirection, TrimSelection, VideoCodecChoice,
+    VideoFitMode,
 };
 use media_index::{build_frame_index, probe_media};
 use media_library::{AppSettings, MediaLibrary, RecentItem, SavedPlaybackPosition};
@@ -266,10 +266,7 @@ impl AppState {
         snapshot.muted = settings.muted;
         snapshot.hwdec_enabled = settings.hardware_decode;
         let title_upper = snapshot.title.to_uppercase();
-        let last_snapshot_version = backend
-            .as_ref()
-            .map(|b| b.snapshot_version())
-            .unwrap_or(0);
+        let last_snapshot_version = backend.as_ref().map(|b| b.snapshot_version()).unwrap_or(0);
         let now = Instant::now();
 
         Self {
@@ -411,7 +408,11 @@ impl AppState {
                 if let Some(first) = files.first().cloned() {
                     self.open_single_file(first, false, true);
                 } else {
-                    self.show_toast("No playable media files found in folder.".into(), true, None);
+                    self.show_toast(
+                        "No playable media files found in folder.".into(),
+                        true,
+                        None,
+                    );
                 }
             } else {
                 self.open_single_file(p, false, true);
@@ -542,8 +543,7 @@ impl AppState {
             let prev_dims = self.last_fitted_dims;
             let same_aspect = prev_dims.0 > 0
                 && prev_dims.1 > 0
-                && ((prev_dims.0 as f64 / prev_dims.1 as f64)
-                    - (dims.0 as f64 / dims.1 as f64))
+                && ((prev_dims.0 as f64 / prev_dims.1 as f64) - (dims.0 as f64 / dims.1 as f64))
                     .abs()
                     < 0.01;
             self.switching_video = false;
@@ -604,7 +604,9 @@ impl AppState {
             return;
         }
         let illegal = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-        if new_stem.chars().any(|c| illegal.contains(&c) || c.is_control())
+        if new_stem
+            .chars()
+            .any(|c| illegal.contains(&c) || c.is_control())
             || new_stem.ends_with('.')
         {
             self.show_toast("INVALID FILENAME CHARACTERS".into(), true, None);
@@ -630,7 +632,11 @@ impl AppState {
             && new_path.to_string_lossy().to_lowercase()
                 != old_path.to_string_lossy().to_lowercase()
         {
-            self.show_toast(format!("FILE ALREADY EXISTS: {}", new_filename.to_uppercase()), true, None);
+            self.show_toast(
+                format!("FILE ALREADY EXISTS: {}", new_filename.to_uppercase()),
+                true,
+                None,
+            );
             return;
         }
 
@@ -1042,8 +1048,10 @@ impl AppState {
             && idx.reliable
             && !idx.is_empty()
         {
-            let cur = idx
-                .nearest_index_for_micros((self.snapshot.position_secs * 1_000_000.0).round() as i64)
+            let cur =
+                idx.nearest_index_for_micros(
+                    (self.snapshot.position_secs * 1_000_000.0).round() as i64
+                )
                 .unwrap_or(self.current_frame_idx);
             let next = match dir {
                 StepDirection::Forward => (cur + 1).min(idx.len() - 1),
@@ -1183,7 +1191,11 @@ impl AppState {
     /// Active expected container extension for the current export options/plan (e.g. `"mp4"`, `"gif"`).
     pub fn active_export_extension(&self) -> String {
         if let Some(plan) = &self.cached_plan {
-            return plan.container.trim().trim_start_matches('.').to_ascii_lowercase();
+            return plan
+                .container
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
         }
         if self.export_requested_mode == RequestedExportMode::Gif {
             return "gif".to_string();
@@ -1363,7 +1375,10 @@ impl AppState {
             } else {
                 Some(self.export_container_override.clone())
             },
-            copy_audio: self.export_copy_audio,
+            // Native keeps the original audio. Custom follows the sheet toggle.
+            // WebM still re-encodes to Opus because it cannot hold AAC.
+            copy_audio: self.export_copy_audio
+                || self.export_requested_mode == RequestedExportMode::Native,
             gif: self.export_gif.clone(),
             output_path: self.export_output_path.clone(),
         }
@@ -1406,10 +1421,7 @@ impl AppState {
         // Release playhead display lock once mpv finishes seeking and catches up (or safety timeout)
         if let Some((target, since)) = self.seek_display_lock {
             let elapsed = since.elapsed();
-            let mpv_seeking = self
-                .backend
-                .as_ref()
-                .is_some_and(|b| b.is_seek_in_flight())
+            let mpv_seeking = self.backend.as_ref().is_some_and(|b| b.is_seek_in_flight())
                 || self.snapshot.state == PlaybackState::Seeking
                 || self.scrub_refine_at.is_some();
             let caught_up = !mpv_seeking
@@ -1625,7 +1637,11 @@ impl AppState {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| "clip".into());
-                            self.show_toast(format!("SAVED  {name}"), false, Some(done.output_path));
+                            self.show_toast(
+                                format!("SAVED  {name}"),
+                                false,
+                                Some(done.output_path),
+                            );
                         }
                         Err(err) => {
                             if let Some(lib) = &self.library
@@ -1756,12 +1772,22 @@ impl AppState {
         self.left_arrow_t = move_linear(
             self.left_arrow_t,
             left_target,
-            dt_secs * if left_target > self.left_arrow_t { arrow_in } else { arrow_out },
+            dt_secs
+                * if left_target > self.left_arrow_t {
+                    arrow_in
+                } else {
+                    arrow_out
+                },
         );
         self.right_arrow_t = move_linear(
             self.right_arrow_t,
             right_target,
-            dt_secs * if right_target > self.right_arrow_t { arrow_in } else { arrow_out },
+            dt_secs
+                * if right_target > self.right_arrow_t {
+                    arrow_in
+                } else {
+                    arrow_out
+                },
         );
         self.left_arrow_alpha = smoothstep(self.left_arrow_t);
         self.right_arrow_alpha = smoothstep(self.right_arrow_t);
@@ -1879,7 +1905,9 @@ impl AppState {
         if let Some(t) = &self.toast {
             let ttl = Duration::from_secs(if t.reveal_path.is_some() { 9 } else { 5 });
             let rem = ttl.saturating_sub(t.created_at.elapsed());
-            let wake_in = rem.saturating_sub(Duration::from_millis(210)).max(Duration::from_millis(16));
+            let wake_in = rem
+                .saturating_sub(Duration::from_millis(210))
+                .max(Duration::from_millis(16));
             soonest = Some(match soonest {
                 Some(s) => s.min(wake_in),
                 None => wake_in,
@@ -1989,7 +2017,11 @@ impl AppState {
         let hw = if self.available_hw_encoders.is_empty() {
             "none detected".into()
         } else {
-            self.available_hw_encoders.join(", ")
+            self.available_hw_encoders
+                .iter()
+                .map(|enc| enc.split('@').next().unwrap_or(enc))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let idx_info = match &self.current_index {
             Some(i) => format!(
@@ -2072,7 +2104,10 @@ fn smoothstep(t: f32) -> f32 {
 /// - Mismatched media extension (`b.mov` when `mp4` is selected -> `b.mp4`) replaces it cleanly.
 fn enforce_extension_for_container(path: &Path, expected_ext: &str) -> PathBuf {
     let clean = ffmpeg_worker::clean_display_path(path);
-    let expected = expected_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let expected = expected_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
     if expected.is_empty() || clean.as_os_str().is_empty() {
         return clean;
     }

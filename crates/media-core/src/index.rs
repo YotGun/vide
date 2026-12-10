@@ -7,6 +7,9 @@ pub struct FrameEntry {
     pub pts: i64,
     pub duration: Option<i64>,
     pub keyframe: bool,
+    /// Elementary-stream packet size in bytes. `0` when the indexer did not record it.
+    #[serde(default)]
+    pub size: u32,
 }
 
 /// Complete frame timestamp index for the primary video stream.
@@ -20,6 +23,9 @@ pub struct FrameIndex {
     pub has_reordering: bool,
     /// False when timestamps are missing or packet/frame mapping is doubtful.
     pub reliable: bool,
+    /// `2` when `FrameEntry::size` was filled by the indexer. Older caches load as `0`.
+    #[serde(default)]
+    pub version: u32,
 }
 
 impl FrameIndex {
@@ -55,11 +61,7 @@ impl FrameIndex {
             if out_idx > 0 {
                 let prev = self.entries[out_idx - 1].pts;
                 let diff = entry.pts.saturating_sub(prev);
-                if diff > 0 {
-                    Some(diff)
-                } else {
-                    None
-                }
+                if diff > 0 { Some(diff) } else { None }
             } else {
                 None
             }
@@ -113,9 +115,9 @@ impl FrameIndex {
         if self.entries.is_empty() {
             return None;
         }
-        let pos = self
-            .entries
-            .partition_point(|e| MediaTimestamp::new(e.pts, self.time_base).to_micros() < target_us);
+        let pos = self.entries.partition_point(|e| {
+            MediaTimestamp::new(e.pts, self.time_base).to_micros() < target_us
+        });
         if pos == 0 {
             return Some(0);
         }
@@ -190,6 +192,24 @@ impl FrameIndex {
         (0..=clamped).rev().find(|&i| self.entries[i].keyframe)
     }
 
+    /// Sum of video packet bytes in the half-open frame range `[start, end)`.
+    /// `None` for a legacy index that has no packet sizes.
+    pub fn packet_bytes(&self, start: usize, end_exclusive: usize) -> Option<u64> {
+        if self.version < 2 || start >= end_exclusive || start >= self.entries.len() {
+            return None;
+        }
+        let end = end_exclusive.min(self.entries.len());
+        let mut sum = 0u64;
+        let mut known = 0usize;
+        for entry in &self.entries[start..end] {
+            if entry.size > 0 {
+                sum += u64::from(entry.size);
+                known += 1;
+            }
+        }
+        (known > 0).then_some(sum)
+    }
+
     /// Total duration of the indexed video stream in microseconds.
     pub fn total_duration_us(&self) -> i64 {
         if self.entries.is_empty() {
@@ -216,6 +236,7 @@ mod tests {
                 pts: i,
                 duration: Some(1),
                 keyframe: i % 10 == 0,
+                size: 1000 + (i as u32 % 10) * 100,
             })
             .collect();
         FrameIndex {
@@ -224,7 +245,18 @@ mod tests {
             entries,
             has_reordering: true,
             reliable: true,
+            version: 2,
         }
+    }
+
+    #[test]
+    fn packet_bytes_sum_the_selected_range() {
+        let idx = sample_index();
+        assert_eq!(idx.packet_bytes(0, 2), Some(1000 + 1100));
+        assert_eq!(idx.packet_bytes(0, 0), None);
+        let mut legacy = idx.clone();
+        legacy.version = 0;
+        assert_eq!(legacy.packet_bytes(0, 10), None);
     }
 
     #[test]

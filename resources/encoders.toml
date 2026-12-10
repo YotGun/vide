@@ -1,5 +1,10 @@
 # Encoder profile table (Design Doc Section 6.5)
-# Hardware encoders are tested with a one-frame probe and cached per machine.
+# Hardware encoders are probed with the rate-control arguments export actually uses,
+# then cached per machine.
+#
+# Runtime arguments are built in crates/ffmpeg-worker/src/encoders.rs.
+# Auto bitrate is constant quality (x264/x265/SVT-AV1/VP9 CRF, NVENC CQ, AMF QVBR
+# with CQP fallback, Intel ICQ). The profiles below are reference settings only.
 
 [h264]
 hardware_priority = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"]
@@ -16,9 +21,9 @@ high_quality_args = ["-preset", "veryslow", "-global_quality", "17"]
 smart_args = ["-preset", "medium", "-global_quality", "18"]
 
 [h264.profiles.h264_amf]
-default_args = ["-quality", "balanced", "-rc", "cqp", "-qp_i", "19", "-qp_p", "20"]
-high_quality_args = ["-quality", "quality", "-rc", "cqp", "-qp_i", "16", "-qp_p", "17"]
-smart_args = ["-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p", "19"]
+default_args = ["-quality", "balanced", "-rc", "qvbr", "-qvbr_quality_level", "38"]
+high_quality_args = ["-quality", "balanced", "-rc", "qvbr", "-qvbr_quality_level", "46"]
+smart_args = ["-quality", "speed", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"]
 
 [h264.profiles.h264_mf]
 default_args = ["-rate_control", "quality", "-quality", "80"]
@@ -45,9 +50,9 @@ high_quality_args = ["-preset", "veryslow", "-global_quality", "19"]
 smart_args = ["-preset", "medium", "-global_quality", "20"]
 
 [hevc.profiles.hevc_amf]
-default_args = ["-quality", "balanced", "-rc", "cqp", "-qp_i", "21", "-qp_p", "22"]
-high_quality_args = ["-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "19"]
-smart_args = ["-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "21"]
+default_args = ["-quality", "balanced", "-rc", "qvbr", "-qvbr_quality_level", "38"]
+high_quality_args = ["-quality", "balanced", "-rc", "qvbr", "-qvbr_quality_level", "46"]
+smart_args = ["-quality", "speed", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"]
 
 [hevc.profiles.hevc_mf]
 default_args = ["-rate_control", "quality", "-quality", "80"]
