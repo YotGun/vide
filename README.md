@@ -4,7 +4,7 @@
 
 # vide
 
-**A fast, borderless native Rust desktop media viewer with frame-exact video trimming.**
+**A fast, borderless native Rust desktop media viewer with video trimming.**
 
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-2D81FF?style=flat-square)](#download)
@@ -17,7 +17,7 @@
 
 ## Overview
 
-`vide` is built for instant everyday media viewing and quick, **frame-exact** video clipping — combining the workflow simplicity of Windows Movies & TV with fast native Rust + OpenGL performance and a sharp, high-contrast dark interface inspired by [IINA](https://iina.io/) and [ArtCraft](https://getartcraft.com/).
+`vide` is built for instant everyday media viewing and quick, video clipping. Combining the functionality of Windows Movies & TV with fast native Rust + OpenGL performance and a sharp, high-contrast dark interface inspired by [IINA](https://iina.io/) and [ArtCraft](https://getartcraft.com/).
 
 Unlike basic trimmers that cut loosely at the nearest keyframe, `vide` indexes packet presentation timestamps using exact rational math (`i128`) and executes a lossless **Copy → Smart Render → Native Encode** ladder so exported clips start and end on the exact frame shown on screen.
 
