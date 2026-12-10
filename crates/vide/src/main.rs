@@ -162,7 +162,6 @@ struct GlRuntime {
 enum FsPhase {
     Idle,
     FadeIn { entering: bool },
-    WaitUnmaximize(Instant),
     HoldAfterSwitch(Instant),
     FadeOut,
 }
@@ -392,27 +391,26 @@ impl VideApp {
             FsPhase::FadeIn { entering } => {
                 self.fs_veil_t = (self.fs_veil_t + dt / 0.070).min(1.0);
                 if self.fs_veil_t >= 1.0 {
+                    // Silence Win32's native maximize/restore animation during the atomic geometry swap
+                    // so maximized <-> fullscreen plays ONLY our single smooth ArtCraft veil fade!
+                    window_win::set_dwm_transitions_disabled(&rt.window, true);
                     if entering {
                         if rt.window.is_maximized() {
-                            // CRITICAL: strip WS_MAXIMIZE BEFORE entering borderless fullscreen
-                            // so Windows never leaves a DWM accent border or taskbar-offset black bars!
                             self.was_maximized_before_fs = true;
-                            rt.window.set_maximized(false);
-                            self.fs_phase = FsPhase::WaitUnmaximize(Instant::now());
+                            window_win::sync_win_maximized(&rt.window, false);
                         } else {
                             self.was_maximized_before_fs = false;
-                            rt.window.set_fullscreen(Some(Fullscreen::Borderless(
-                                rt.window.current_monitor(),
-                            )));
-                            rt.video_fbo.valid = false;
-                            self.fs_phase = FsPhase::HoldAfterSwitch(Instant::now());
                         }
+                        rt.window.set_fullscreen(Some(Fullscreen::Borderless(
+                            rt.window.current_monitor(),
+                        )));
+                        rt.video_fbo.valid = false;
                     } else {
                         rt.window.set_fullscreen(None);
                         rt.video_fbo.valid = false;
                         if self.was_maximized_before_fs {
                             self.was_maximized_before_fs = false;
-                            rt.window.set_maximized(true);
+                            window_win::sync_win_maximized(&rt.window, true);
                         } else if self.state.snapshot.video_width > 0
                             && self.state.snapshot.video_height > 0
                         {
@@ -422,21 +420,13 @@ impl VideApp {
                                 self.state.snapshot.video_height,
                             );
                         }
-                        self.fs_phase = FsPhase::HoldAfterSwitch(Instant::now());
                     }
-                }
-            }
-            FsPhase::WaitUnmaximize(started) => {
-                if !rt.window.is_maximized() || started.elapsed() >= Duration::from_millis(45) {
-                    rt.window.set_fullscreen(Some(Fullscreen::Borderless(
-                        rt.window.current_monitor(),
-                    )));
-                    rt.video_fbo.valid = false;
                     self.fs_phase = FsPhase::HoldAfterSwitch(Instant::now());
                 }
             }
             FsPhase::HoldAfterSwitch(started) => {
                 if started.elapsed() >= Duration::from_millis(35) {
+                    window_win::set_dwm_transitions_disabled(&rt.window, false);
                     self.fs_phase = FsPhase::FadeOut;
                 }
             }

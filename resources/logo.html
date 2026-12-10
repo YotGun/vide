@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Vide — App Logo</title>
+  <title>Vide — App Logo & Icon Exporter</title>
   <style>
     *, *::before, *::after {
       box-sizing: border-box;
@@ -13,13 +13,18 @@
 
     body {
       min-height: 100vh;
-      display: grid;
-      place-items: center;
-      background: radial-gradient(circle at 50% 40%, #1c1a27 0%, #0d0b14 100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 28px;
+      padding: 32px 20px;
+      background: radial-gradient(circle at 50% 35%, #1f1c2d 0%, #0d0b14 100%);
+      color: #f3f4f8;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
 
-    /* Smoothly curved 3D glossy white squircle tile */
+    /* Smoothly curved 3D glossy white carbon-fiber squircle tile */
     .vide-logo {
       --size: 256px;
       position: relative;
@@ -31,35 +36,49 @@
       overflow: hidden;
       isolation: isolate;
       background:
-        radial-gradient(95% 85% at 50% 0%, #ffffff 0%, rgba(255, 255, 255, 0) 68%),
-        linear-gradient(180deg, #ffffff 0%, #f7f8fc 44%, #eaedf6 78%, #dce0ee 100%);
+        radial-gradient(95% 82% at 46% 4%, #ffffff 0%, rgba(255, 255, 255, 0) 68%),
+        linear-gradient(180deg, #ffffff 0%, #f5f6fb 44%, #e5e8f3 78%, #d2d7e8 100%);
       box-shadow:
-        /* Soft curved 3D dome light & bottom roll-off (no hard outer edge) */
-        inset 0 12px 24px rgba(255, 255, 255, 0.98),
-        inset 0 -16px 30px rgba(142, 146, 182, 0.36),
-        inset 10px 0 22px rgba(255, 255, 255, 0.65),
-        inset -10px 0 22px rgba(162, 166, 198, 0.24);
-      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+        inset 0 12px 24px rgba(255, 255, 255, 0.96),
+        inset 0 -18px 34px rgba(122, 118, 164, 0.42),
+        inset 12px 0 24px rgba(255, 255, 255, 0.65),
+        inset -12px -6px 26px rgba(132, 128, 174, 0.28),
+        0 24px 44px -10px rgba(16, 10, 38, 0.42),
+        0 10px 20px -5px rgba(34, 18, 74, 0.24),
+        0 2px 6px rgba(16, 10, 38, 0.18);
+      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 240ms ease;
     }
 
     .vide-logo:hover {
-      transform: scale(1.02);
+      transform: translateY(-3px) scale(1.02);
     }
 
-    /* Soft glossy diagonal sheen across the tile */
+    /* White carbon-fiber twill weave overlay */
+    .vide-carbon {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 1;
+      opacity: 0.52;
+      mix-blend-mode: multiply;
+    }
+
+    /* Glossy curved clearcoat sheen over the carbon fiber tile */
     .vide-logo::before {
       content: "";
       position: absolute;
       inset: 0;
       border-radius: inherit;
       background:
-        radial-gradient(92% 54% at 48% 4%, rgba(255, 255, 255, 0.96) 0%, rgba(255, 255, 255, 0.36) 52%, rgba(255, 255, 255, 0) 78%),
-        linear-gradient(138deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0.08) 44%, rgba(255, 255, 255, 0) 62%);
+        radial-gradient(92% 54% at 48% 4%, rgba(255, 255, 255, 0.94) 0%, rgba(255, 255, 255, 0.34) 52%, rgba(255, 255, 255, 0) 78%),
+        linear-gradient(138deg, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0.08) 44%, rgba(255, 255, 255, 0) 62%);
       pointer-events: none;
-      z-index: 1;
+      z-index: 2;
     }
 
-    /* Delicate overhead specular rim highlight wrapping the curved corners */
+    /* Delicate overhead specular rim highlight */
     .vide-logo::after {
       content: "";
       position: absolute;
@@ -77,49 +96,112 @@
       -webkit-mask-composite: xor;
       mask-composite: exclude;
       pointer-events: none;
-      z-index: 3;
+      z-index: 4;
     }
 
     /* Sculpted 3D rounded purple-to-black play button */
     .vide-play {
       position: relative;
-      z-index: 2;
+      z-index: 3;
       width: 68%;
       height: 68%;
       display: block;
       overflow: visible;
     }
+
+    /* Export toolbar */
+    .export-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+    }
+
+    .export-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.07);
+      color: #f3f4f8;
+      padding: 9px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 160ms ease, border-color 160ms ease, transform 120ms ease;
+    }
+
+    .export-btn:hover {
+      background: rgba(168, 85, 247, 0.24);
+      border-color: rgba(192, 132, 252, 0.55);
+      transform: translateY(-1px);
+    }
+
+    .export-btn--primary {
+      background: linear-gradient(135deg, #9333ea 0%, #4c1d95 100%);
+      border-color: rgba(216, 180, 254, 0.45);
+    }
+
+    .export-btn--primary:hover {
+      background: linear-gradient(135deg, #a855f7 0%, #581c87 100%);
+    }
+
+    .export-status {
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.65);
+      min-height: 18px;
+    }
   </style>
 </head>
 <body>
   <div class="vide-logo" role="img" aria-label="Vide app logo">
+    <!-- White carbon-fiber weave texture -->
+    <svg class="vide-carbon" viewBox="0 0 256 256" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="cf-v" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#ffffff" />
+          <stop offset="50%" stop-color="#eaedf6" />
+          <stop offset="100%" stop-color="#d2d6e6" />
+        </linearGradient>
+        <linearGradient id="cf-h" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stop-color="#d5d9e8" />
+          <stop offset="50%" stop-color="#f5f6fb" />
+          <stop offset="100%" stop-color="#ffffff" />
+        </linearGradient>
+        <pattern id="cf-weave" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect x="0" y="0" width="6" height="6" fill="url(#cf-v)" />
+          <rect x="6" y="6" width="6" height="6" fill="url(#cf-v)" />
+          <rect x="6" y="0" width="6" height="6" fill="url(#cf-h)" />
+          <rect x="0" y="6" width="6" height="6" fill="url(#cf-h)" />
+          <path d="M0 0 H12 M0 6 H12 M0 0 V12 M6 0 V12" stroke="#8c88b4" stroke-opacity="0.16" stroke-width="0.6" />
+        </pattern>
+      </defs>
+      <rect width="256" height="256" fill="url(#cf-weave)" />
+    </svg>
+
+    <!-- Sculpted 3D rounded play button -->
     <svg class="vide-play" viewBox="0 0 120 120" fill="none" xmlns="http://www.w3.org/2000/svg">
       <defs>
-        <!-- Reference-inspired plump, full-curve rounded play silhouette -->
         <path
           id="play-shape"
-          d="M 24 40
-             C 25.7 20.4, 33.1 15.7, 46 23
-             L 92 49
-             C 104 55.8, 104 64.2, 92 71
-             L 46 97
-             C 33.1 104.3, 25.7 99.6, 24 80
-             C 22.8 66, 22.8 54, 24 40 Z"
+          d="M 24 43
+             C 26.18 22.98, 33.45 18.14, 48 23.2
+             C 63.32 28.53, 77.16 36.47, 89.5 47
+             C 101.22 57, 101.22 63, 89.5 73
+             C 77.16 83.53, 63.32 91.47, 48 96.8
+             C 33.45 101.86, 26.18 97.02, 24 77
+             C 22.8 66, 22.8 54, 24 43 Z"
         />
-
-        <clipPath id="play-clip">
-          <use href="#play-shape" />
-        </clipPath>
-
-        <!-- Soft Gaussian blur for smooth, sculpted 3D surface curvature -->
+        <clipPath id="play-clip"><use href="#play-shape" /></clipPath>
         <filter id="soft-blur" x="-30%" y="-30%" width="160%" height="160%">
           <feGaussianBlur stdDeviation="5.5" />
         </filter>
         <filter id="ambient-blur" x="-40%" y="-40%" width="180%" height="180%">
-          <feGaussianBlur stdDeviation="7.5" />
+          <feGaussianBlur stdDeviation="8.5" />
         </filter>
-
-        <!-- Primary luminous purple-to-black gradient across the play face -->
+        <filter id="contact-blur" x="-30%" y="-30%" width="160%" height="160%">
+          <feGaussianBlur stdDeviation="3.8" />
+        </filter>
         <linearGradient id="play-base" x1="22" y1="22" x2="96" y2="96" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stop-color="#c084fc" />
           <stop offset="28%" stop-color="#9333ea" />
@@ -127,15 +209,11 @@
           <stop offset="82%" stop-color="#1a062e" />
           <stop offset="100%" stop-color="#050209" />
         </linearGradient>
-
-        <!-- Smooth 3D top-left satin illumination -->
         <radialGradient id="play-top-light" cx="36%" cy="28%" r="62%">
           <stop offset="0%" stop-color="#f3e8ff" stop-opacity="0.48" />
           <stop offset="45%" stop-color="#c084fc" stop-opacity="0.16" />
           <stop offset="100%" stop-color="#a855f7" stop-opacity="0" />
         </radialGradient>
-
-        <!-- Smooth 3D underside curve roll-off gradient -->
         <linearGradient id="play-underside" x1="48" y1="48" x2="86" y2="96" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stop-color="#000000" stop-opacity="0" />
           <stop offset="45%" stop-color="#090212" stop-opacity="0.52" />
@@ -143,26 +221,14 @@
         </linearGradient>
       </defs>
 
-      <!-- Ultra-soft ambient grounding glow on the white tile (no hard drop shadow) -->
-      <use
-        href="#play-shape"
-        fill="#2e1065"
-        opacity="0.16"
-        transform="translate(2, 5)"
-        filter="url(#ambient-blur)"
-      />
-
-      <!-- Main purple-to-black sculpted play body -->
+      <use href="#play-shape" fill="#2e1065" opacity="0.22" transform="translate(3, 10)" filter="url(#ambient-blur)" />
+      <use href="#play-shape" fill="#140726" opacity="0.22" transform="translate(1.5, 4.5)" filter="url(#contact-blur)" />
       <use href="#play-shape" fill="url(#play-base)" />
 
-      <!-- Clipped 3D sculpted curvature shading (smooth roll-off, no flat edges) -->
       <g clip-path="url(#play-clip)">
-        <!-- Soft top-left satin highlight -->
         <use href="#play-shape" fill="url(#play-top-light)" />
-
-        <!-- Smooth blurred 3D inner curve roll-off along bottom-right underside -->
         <path
-          d="M 24 80 C 25.7 99.6, 33.1 104.3, 46 97 L 92 71 C 104 64.2, 104 55.8, 92 49"
+          d="M 24 77 C 26.18 97.02, 33.45 101.86, 48 96.8 C 63.32 91.47, 77.16 83.53, 89.5 73 C 101.22 63, 101.22 57, 89.5 47"
           stroke="#040108"
           stroke-width="15"
           stroke-linecap="round"
@@ -170,21 +236,270 @@
           opacity="0.72"
           filter="url(#soft-blur)"
         />
-
-        <!-- Soft luminous lavender-white upper-left curved rim light -->
         <path
-          d="M 24 72 C 23 62, 23 50, 24 40 C 25.7 20.4, 33.1 15.7, 46 23 L 84 44.5"
+          d="M 24 71 C 22.9 62, 22.9 52, 24 43 C 26.18 22.98, 33.45 18.14, 48 23.2 C 63.32 28.53, 77.16 36.47, 89.5 47"
           stroke="#f5d0fe"
           stroke-width="6.5"
           stroke-linecap="round"
           opacity="0.42"
           filter="url(#soft-blur)"
         />
-
-        <!-- Overall smooth underside shading gradient -->
         <use href="#play-shape" fill="url(#play-underside)" />
       </g>
     </svg>
   </div>
+
+  <div class="export-bar">
+    <button class="export-btn export-btn--primary" id="btn-ico">Export Windows .ico</button>
+    <button class="export-btn" data-png="256">PNG 256px</button>
+    <button class="export-btn" data-png="512">PNG 512px</button>
+    <button class="export-btn" data-png="1024">HD PNG 1024px</button>
+    <button class="export-btn" data-png="2048">Ultra HD 2048px</button>
+  </div>
+  <div class="export-status" id="status">Multi-size Windows .ico (16–256px) and transparent HD PNGs</div>
+
+  <script>
+    function buildExportSvg(size) {
+      return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <rect id="tile-rect" x="36" y="30" width="440" height="440" rx="108" ry="108" />
+    <clipPath id="tile-clip"><use href="#tile-rect" /></clipPath>
+
+    <filter id="tile-shadow" x="-20%" y="-20%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="18" stdDeviation="16" flood-color="#100a26" flood-opacity="0.34" />
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#22124a" flood-opacity="0.18" />
+    </filter>
+
+    <linearGradient id="cf-v" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="50%" stop-color="#eaedf6" />
+      <stop offset="100%" stop-color="#d2d6e6" />
+    </linearGradient>
+    <linearGradient id="cf-h" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d5d9e8" />
+      <stop offset="50%" stop-color="#f5f6fb" />
+      <stop offset="100%" stop-color="#ffffff" />
+    </linearGradient>
+    <pattern id="cf-weave" width="22" height="22" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect x="0" y="0" width="11" height="11" fill="url(#cf-v)" />
+      <rect x="11" y="11" width="11" height="11" fill="url(#cf-v)" />
+      <rect x="11" y="0" width="11" height="11" fill="url(#cf-h)" />
+      <rect x="0" y="11" width="11" height="11" fill="url(#cf-h)" />
+      <path d="M0 0 H22 M0 11 H22 M0 0 V22 M11 0 V22" stroke="#8c88b4" stroke-opacity="0.16" stroke-width="1.1" />
+    </pattern>
+
+    <linearGradient id="tile-bg" x1="256" y1="30" x2="256" y2="470" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="44%" stop-color="#f5f6fb" />
+      <stop offset="78%" stop-color="#e5e8f3" />
+      <stop offset="100%" stop-color="#d2d7e8" />
+    </linearGradient>
+    <radialGradient id="tile-dome" cx="46%" cy="8%" r="72%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="1" />
+      <stop offset="68%" stop-color="#ffffff" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="tile-sheen" cx="48%" cy="6%" r="64%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.92" />
+      <stop offset="52%" stop-color="#ffffff" stop-opacity="0.32" />
+      <stop offset="82%" stop-color="#ffffff" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="tile-diag" x1="36" y1="30" x2="360" y2="350" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.48" />
+      <stop offset="52%" stop-color="#ffffff" stop-opacity="0.08" />
+      <stop offset="76%" stop-color="#ffffff" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="tile-rim" x1="256" y1="30" x2="256" y2="470" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="1" />
+      <stop offset="28%" stop-color="#ffffff" stop-opacity="0.6" />
+      <stop offset="72%" stop-color="#c3c8e0" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.52" />
+    </linearGradient>
+    <filter id="tile-inner-blur" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="16" />
+    </filter>
+
+    <path
+      id="play-shape"
+      d="M 24 43
+         C 26.18 22.98, 33.45 18.14, 48 23.2
+         C 63.32 28.53, 77.16 36.47, 89.5 47
+         C 101.22 57, 101.22 63, 89.5 73
+         C 77.16 83.53, 63.32 91.47, 48 96.8
+         C 33.45 101.86, 26.18 97.02, 24 77
+         C 22.8 66, 22.8 54, 24 43 Z"
+    />
+    <clipPath id="play-clip"><use href="#play-shape" /></clipPath>
+    <filter id="soft-blur" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5.5" />
+    </filter>
+    <filter id="ambient-blur" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="8.5" />
+    </filter>
+    <filter id="contact-blur" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.8" />
+    </filter>
+    <linearGradient id="play-base" x1="22" y1="22" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c084fc" />
+      <stop offset="28%" stop-color="#9333ea" />
+      <stop offset="56%" stop-color="#581c87" />
+      <stop offset="82%" stop-color="#1a062e" />
+      <stop offset="100%" stop-color="#050209" />
+    </linearGradient>
+    <radialGradient id="play-top-light" cx="36%" cy="28%" r="62%">
+      <stop offset="0%" stop-color="#f3e8ff" stop-opacity="0.48" />
+      <stop offset="45%" stop-color="#c084fc" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="play-underside" x1="48" y1="48" x2="86" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0" />
+      <stop offset="45%" stop-color="#090212" stop-opacity="0.52" />
+      <stop offset="100%" stop-color="#020104" stop-opacity="0.92" />
+    </linearGradient>
+  </defs>
+
+  <use href="#tile-rect" fill="url(#tile-bg)" filter="url(#tile-shadow)" />
+
+  <g clip-path="url(#tile-clip)">
+    <use href="#tile-rect" fill="url(#tile-dome)" />
+    <rect x="36" y="30" width="440" height="440" fill="url(#cf-weave)" opacity="0.52" style="mix-blend-mode:multiply" />
+    <rect x="28" y="22" width="456" height="456" rx="116" fill="none" stroke="#7a76a4" stroke-width="26" opacity="0.34" transform="translate(-4, -10)" filter="url(#tile-inner-blur)" />
+    <use href="#tile-rect" fill="url(#tile-sheen)" />
+    <use href="#tile-rect" fill="url(#tile-diag)" />
+
+    <g transform="translate(106.4, 100.4) scale(2.4933)">
+      <use href="#play-shape" fill="#2e1065" opacity="0.22" transform="translate(3, 10)" filter="url(#ambient-blur)" />
+      <use href="#play-shape" fill="#140726" opacity="0.22" transform="translate(1.5, 4.5)" filter="url(#contact-blur)" />
+      <use href="#play-shape" fill="url(#play-base)" />
+      <g clip-path="url(#play-clip)">
+        <use href="#play-shape" fill="url(#play-top-light)" />
+        <path
+          d="M 24 77 C 26.18 97.02, 33.45 101.86, 48 96.8 C 63.32 91.47, 77.16 83.53, 89.5 73 C 101.22 63, 101.22 57, 89.5 47"
+          stroke="#040108"
+          stroke-width="15"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          opacity="0.72"
+          filter="url(#soft-blur)"
+        />
+        <path
+          d="M 24 71 C 22.9 62, 22.9 52, 24 43 C 26.18 22.98, 33.45 18.14, 48 23.2 C 63.32 28.53, 77.16 36.47, 89.5 47"
+          stroke="#f5d0fe"
+          stroke-width="6.5"
+          stroke-linecap="round"
+          opacity="0.42"
+          filter="url(#soft-blur)"
+        />
+        <use href="#play-shape" fill="url(#play-underside)" />
+      </g>
+    </g>
+  </g>
+
+  <use href="#tile-rect" fill="none" stroke="url(#tile-rim)" stroke-width="2.6" />
+</svg>`;
+    }
+
+    async function renderPngBlob(size) {
+      const svgMarkup = buildExportSvg(size);
+      const svgBlob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(svgBlob);
+      try {
+        const img = new Image();
+        img.decoding = 'async';
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = reject;
+          img.src = url;
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, size, size);
+        ctx.drawImage(img, 0, 0, size, size);
+        return await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    function encodeIco(frames) {
+      const headerSize = 6;
+      const entrySize = 16;
+      const count = frames.length;
+      let dataOffset = headerSize + entrySize * count;
+      const totalSize = dataOffset + frames.reduce((sum, f) => sum + f.bytes.length, 0);
+
+      const buffer = new ArrayBuffer(totalSize);
+      const view = new DataView(buffer);
+      const out = new Uint8Array(buffer);
+
+      view.setUint16(0, 0, true);
+      view.setUint16(2, 1, true);
+      view.setUint16(4, count, true);
+
+      frames.forEach((frame, i) => {
+        const offset = headerSize + i * entrySize;
+        view.setUint8(offset, frame.size >= 256 ? 0 : frame.size);
+        view.setUint8(offset + 1, frame.size >= 256 ? 0 : frame.size);
+        view.setUint8(offset + 2, 0);
+        view.setUint8(offset + 3, 0);
+        view.setUint16(offset + 4, 1, true);
+        view.setUint16(offset + 6, 32, true);
+        view.setUint32(offset + 8, frame.bytes.length, true);
+        view.setUint32(offset + 12, dataOffset, true);
+
+        out.set(frame.bytes, dataOffset);
+        dataOffset += frame.bytes.length;
+      });
+
+      return new Blob([buffer], { type: 'image/x-icon' });
+    }
+
+    function triggerDownload(blob, filename) {
+      const a = document.createElement('a');
+      const url = URL.createObjectURL(blob);
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    const statusEl = document.getElementById('status');
+
+    document.querySelectorAll('[data-png]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const size = Number(btn.dataset.png);
+        statusEl.textContent = `Rendering ${size}×${size} PNG...`;
+        try {
+          const blob = await renderPngBlob(size);
+          triggerDownload(blob, `vide-logo-${size}x${size}.png`);
+          statusEl.textContent = `Downloaded vide-logo-${size}x${size}.png`;
+        } catch (err) {
+          statusEl.textContent = 'Export failed: ' + err.message;
+        }
+      });
+    });
+
+    document.getElementById('btn-ico').addEventListener('click', async () => {
+      const sizes = [16, 32, 48, 64, 128, 256];
+      statusEl.textContent = 'Generating multi-size Windows .ico (16–256px)...';
+      try {
+        const frames = [];
+        for (const size of sizes) {
+          const blob = await renderPngBlob(size);
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          frames.push({ size, bytes });
+        }
+        const icoBlob = encodeIco(frames);
+        triggerDownload(icoBlob, 'vide.ico');
+        statusEl.textContent = 'Downloaded vide.ico (16, 32, 48, 64, 128, 256px)';
+      } catch (err) {
+        statusEl.textContent = 'ICO export failed: ' + err.message;
+      }
+    });
+  </script>
 </body>
 </html>

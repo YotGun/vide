@@ -34,7 +34,7 @@ const LINE_STRONG: Color32 = Color32::from_rgb(84, 84, 90);
 
 // Accents & semantic
 const ACCENT_BLUE: Color32 = Color32::from_rgb(45, 129, 255); // #2D81FF
-const ACCENT_CYAN: Color32 = Color32::from_rgb(0, 170, 186); // #00AABA
+const ACCENT_BLUE_HOVER: Color32 = Color32::from_rgb(31, 102, 214); // #1F66D6 darkened cobalt on hover
 const DANGER_RED: Color32 = Color32::from_rgb(232, 68, 68);
 
 // Inverted high-contrast CTA (darkens cleanly on hover!)
@@ -754,9 +754,9 @@ fn paint_artcraft_tooltip_alpha(
 }
 
 /// ArtCraft-styled sharp 0px uppercase monospace hover tooltip rendered on the Tooltip layer
-/// with a deliberate 420 ms dwell delay so quick mouse passes never create visual clutter.
+/// with a deliberate 750 ms dwell delay so quick mouse passes never create visual clutter.
 fn artcraft_hover_tip(ctx: &egui::Context, resp: &egui::Response, id_salt: &str, text: &str) {
-    const TOOLTIP_DELAY_MS: u64 = 420;
+    const TOOLTIP_DELAY_MS: u64 = 750;
     let delay = std::time::Duration::from_millis(TOOLTIP_DELAY_MS);
     let hover_id = Id::new(("ac_tip_since", id_salt));
 
@@ -897,7 +897,8 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let right_reserved = if state.folder_pos_cached.is_some() { 68.0 } else { 0.0 };
     let max_title_w = (inner_w - right_reserved).max(80.0);
 
-    if state.editing_title {
+    if state.editing_title || state.title_edit_alpha > 0.01 {
+        let ta = state.title_edit_alpha.clamp(0.0, 1.0);
         let ext_suffix = state
             .snapshot
             .path
@@ -912,50 +913,73 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         } else {
             (ext_suffix.len() as f32) * 7.0 + 8.0
         };
-        let input_w = (max_title_w - ext_w).clamp(80.0, 420.0);
+        let text_galley =
+            painter.layout_no_wrap(state.title_upper.clone(), mono(T_CONTROL), INK_PRIMARY);
+        let start_w = (text_galley.size().x + 12.0).clamp(80.0, (max_title_w - ext_w).max(80.0));
+        let full_w = (max_title_w - ext_w).clamp(start_w, 420.0);
+        let input_w = start_w + (full_w - start_w) * ta;
         let box_rect = Rect::from_min_size(
             pos2(meta_row.min.x, meta_row.min.y - 1.0),
             vec2(input_w, 20.0),
         );
-        painter.rect_filled(box_rect, 0.0, BG_SUNKEN);
-        let inner = box_rect.shrink2(vec2(6.0, 0.0));
-        let edit_resp = ui
-            .allocate_new_ui(
-                egui::UiBuilder::new()
-                    .max_rect(inner)
-                    .layout(Layout::left_to_right(Align::Center)),
-                |ui| {
-                    let edit = egui::TextEdit::singleline(&mut state.title_edit_buf)
-                        .id(Id::new("inline_title_edit"))
-                        .frame(false)
-                        .text_color(INK_STRONG)
-                        .font(mono(T_CONTROL))
-                        .desired_width(inner.width())
-                        .vertical_align(Align::Center);
-                    ui.add(edit)
-                },
-            )
-            .inner;
-        if state.title_edit_just_opened {
-            edit_resp.request_focus();
-            state.title_edit_just_opened = false;
+        painter.rect_filled(box_rect, 0.0, with_alpha(BG_SUNKEN, alpha * ta));
+
+        if state.editing_title {
+            let inner = box_rect.shrink2(vec2(6.0, 0.0));
+            let edit_resp = ui
+                .allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        let edit = egui::TextEdit::singleline(&mut state.title_edit_buf)
+                            .id(Id::new("inline_title_edit"))
+                            .frame(false)
+                            .text_color(INK_STRONG)
+                            .font(mono(T_CONTROL))
+                            .desired_width(inner.width())
+                            .vertical_align(Align::Center);
+                        ui.add(edit)
+                    },
+                )
+                .inner;
+            if state.title_edit_just_opened {
+                edit_resp.request_focus();
+                state.title_edit_just_opened = false;
+            }
+            let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                state.cancel_title_edit();
+            } else if enter || edit_resp.lost_focus() {
+                state.commit_title_edit();
+            }
+        } else if !state.title_upper.is_empty() {
+            // Smoothly settle title text back to left edge as edit box closes
+            let title_clip = Rect::from_min_size(meta_row.min, vec2(max_title_w, meta_row.height()));
+            painter.with_clip_rect(title_clip).text(
+                pos2(meta_row.min.x + 6.0 * ta, meta_row.center().y),
+                Align2::LEFT_CENTER,
+                &state.title_upper,
+                mono(T_CONTROL),
+                with_alpha(INK_PRIMARY, alpha),
+            );
         }
-        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0, ACCENT_BLUE), StrokeKind::Inside);
-        if !ext_suffix.is_empty() {
+
+        painter.rect_stroke(
+            box_rect,
+            0.0,
+            Stroke::new(1.0, with_alpha(ACCENT_BLUE, alpha * ta)),
+            StrokeKind::Inside,
+        );
+        if state.editing_title && !ext_suffix.is_empty() {
             painter.text(
                 pos2(box_rect.max.x + 5.0, meta_row.center().y),
                 Align2::LEFT_CENTER,
                 &ext_suffix,
                 mono(T_LABEL),
-                with_alpha(INK_FAINT, alpha),
+                with_alpha(INK_FAINT, alpha * ta),
             );
-        }
-        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if esc {
-            state.cancel_title_edit();
-        } else if enter || edit_resp.lost_focus() {
-            state.commit_title_edit();
         }
     } else if !state.title_upper.is_empty() {
         let galley = painter.layout_no_wrap(state.title_upper.clone(), mono(T_CONTROL), INK_PRIMARY);
@@ -1232,7 +1256,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
             with_alpha(lerp_color(INVERT_BG, INVERT_BG_HOVER, spd_ht), alpha),
         );
     } else if spd_ht > 0.01 {
-        painter.rect_filled(spd_rect, 0.0, with_alpha(BG_HOVER, alpha * spd_ht));
+        painter.rect_filled(spd_rect, 0.0, with_alpha(INVERT_BG, alpha * spd_ht));
     }
     painter.text(
         spd_rect.center(),
@@ -1242,9 +1266,9 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         if spd_active {
             with_alpha(INVERT_FG, alpha)
         } else if (state.snapshot.rate - 1.0).abs() > 0.01 {
-            with_alpha(ACCENT_BLUE, alpha)
+            lerp_color(with_alpha(ACCENT_BLUE, alpha), with_alpha(INVERT_FG, alpha), spd_ht)
         } else {
-            lerp_color(muted_col, with_alpha(INK_STRONG, alpha), spd_ht)
+            lerp_color(muted_col, with_alpha(INVERT_FG, alpha), spd_ht)
         },
     );
     artcraft_hover_tip(&ctx, &spd_resp, "osc_speed", "PLAYBACK SPEED");
@@ -1413,9 +1437,9 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     let inner_x1 = bar_rect.max.x - pad_x;
     let inner_w = inner_x1 - inner_x0;
 
-    // Row 1 (18px): Technical mono metadata strip
+    // Row 1 (18px): Technical mono metadata strip (mode readout removed — shown in Export Clip menu)
     let row1 = Rect::from_min_size(pos2(inner_x0, bar_rect.min.y + 12.0), vec2(inner_w, 18.0));
-    let (in_str, out_str, len_str, reliable) = if let Some(idx) = &state.current_index {
+    let (in_str, out_str, len_str) = if let Some(idx) = &state.current_index {
         let in_us = idx.timestamp(state.trim_in_idx).map(|t| t.to_micros()).unwrap_or(0);
         let out_us = idx.timestamp(state.trim_out_idx).map(|t| t.to_micros()).unwrap_or(0);
         let excl_us = idx
@@ -1427,10 +1451,9 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
             format_micros_hms_ms(in_us),
             format_micros_hms_ms(out_us),
             format!("{dur_s:.2}S"),
-            idx.reliable,
         )
     } else {
-        ("—".into(), "—".into(), "—".into(), true)
+        ("—".into(), "—".into(), "—".into())
     };
 
     painter.text(
@@ -1441,28 +1464,15 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         with_alpha(INK_PRIMARY, alpha),
     );
 
-    let (status_text, status_col) = if state.indexing_in_progress || state.current_index.is_none() {
-        ("INDEXING FRAMES…".to_string(), INK_MUTED)
-    } else if !reliable {
-        ("APPROXIMATE".to_string(), ACCENT_BLUE)
-    } else if let Some(plan) = &state.cached_plan {
-        let col = match plan.mode {
-            ExportMode::Copy => ACCENT_CYAN,
-            ExportMode::Smart => ACCENT_BLUE,
-            ExportMode::Full => INK_MUTED,
-            ExportMode::Gif => ACCENT_CYAN,
-        };
-        (plan.ui_label.to_uppercase(), col)
-    } else {
-        ("READY".into(), INK_MUTED)
-    };
-    painter.text(
-        pos2(row1.max.x, row1.center().y),
-        Align2::RIGHT_CENTER,
-        status_text,
-        mono(T_LABEL),
-        with_alpha(status_col, alpha),
-    );
+    if state.indexing_in_progress || state.current_index.is_none() {
+        painter.text(
+            pos2(row1.max.x, row1.center().y),
+            Align2::RIGHT_CENTER,
+            "INDEXING FRAMES…",
+            mono(T_LABEL),
+            with_alpha(INK_MUTED, alpha),
+        );
+    }
 
     // Row 2 (36px): Precision Sunken Trim Timeline (exact inner_x0..inner_x1 edges)
     let row2 = Rect::from_min_size(pos2(inner_x0, row1.max.y + 10.0), vec2(inner_w, 36.0));
@@ -1871,10 +1881,15 @@ fn draw_active_popover(
                                     .interact(cell, Id::new(("spd_grid", r_idx, c_idx)), Sense::click())
                                     .on_hover_cursor(CursorIcon::PointingHand);
                                 let selected = (state.snapshot.rate - rate).abs() < 0.02;
+                                let ht = ease_hover(ui.ctx().animate_bool_with_time(
+                                    Id::new(("spd_grid_h", r_idx, c_idx)),
+                                    resp.hovered(),
+                                    HOVER_ANIM_SECS,
+                                ));
                                 if selected {
-                                    p.rect_filled(cell, 0.0, INVERT_BG);
-                                } else if resp.hovered() {
-                                    p.rect_filled(cell, 0.0, BG_HOVER);
+                                    p.rect_filled(cell, 0.0, lerp_color(INVERT_BG, INVERT_BG_HOVER, ht));
+                                } else if ht > 0.01 {
+                                    p.rect_filled(cell, 0.0, lerp_color(BG_SUNKEN, INVERT_BG, ht));
                                 }
                                 if c_idx > 0 {
                                     p.line_segment(
@@ -1889,10 +1904,8 @@ fn draw_active_popover(
                                     mono(T_CONTROL),
                                     if selected {
                                         INVERT_FG
-                                    } else if resp.hovered() {
-                                        INK_STRONG
                                     } else {
-                                        INK_MUTED
+                                        lerp_color(INK_MUTED, INVERT_FG, ht)
                                     },
                                 );
                                 if resp.clicked() {
@@ -2022,8 +2035,13 @@ fn draw_active_popover(
                             let r = ui
                                 .interact(cell, Id::new(("sub_delay", idx)), Sense::click())
                                 .on_hover_cursor(CursorIcon::PointingHand);
-                            if r.hovered() {
-                                p.rect_filled(cell, 0.0, BG_HOVER);
+                            let ht = ease_hover(ui.ctx().animate_bool_with_time(
+                                Id::new(("sub_delay_h", idx)),
+                                r.hovered(),
+                                HOVER_ANIM_SECS,
+                            ));
+                            if ht > 0.01 {
+                                p.rect_filled(cell, 0.0, lerp_color(BG_SUNKEN, INVERT_BG, ht));
                             }
                             if idx > 0 {
                                 p.line_segment(
@@ -2036,7 +2054,7 @@ fn draw_active_popover(
                                 Align2::CENTER_CENTER,
                                 *lbl,
                                 mono(T_LABEL),
-                                if r.hovered() { INK_STRONG } else { INK_PRIMARY },
+                                lerp_color(INK_PRIMARY, INVERT_FG, ht),
                             );
                             if r.clicked() {
                                 let next = if *delta == 0.0 {
@@ -2932,24 +2950,24 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
             HOVER_ANIM_SECS,
         ));
         if ht > 0.01 {
-            painter.rect_filled(seg_rect, 0.0, lerp_color(BG_SUNKEN, BG_HOVER, ht));
+            painter.rect_filled(seg_rect, 0.0, lerp_color(BG_SUNKEN, INVERT_BG, ht));
         }
         responses.push((seg_rect, x0, resp, selected, ht));
     }
 
-    // Paint sliding active highlight (darkens subtly on hover when inverted white!)
+    // Paint sliding active highlight (darkens cleanly on hover for BOTH inverted white and cobalt blue!)
     let sel_hovered = responses
         .get(sel_idx)
         .is_some_and(|(_, _, r, _, _)| enabled && r.hovered());
     let sel_ht = ease_hover(ctx.animate_bool_with_time(
         Id::new((id_salt, "sel_h")),
-        sel_hovered && invert_active,
+        sel_hovered,
         HOVER_ANIM_SECS,
     ));
     let final_active_fill = if invert_active {
         lerp_color(active_fill, INVERT_BG_HOVER, sel_ht)
     } else {
-        active_fill
+        lerp_color(ACCENT_BLUE, ACCENT_BLUE_HOVER, sel_ht)
     };
     painter.rect_filled(slide_rect, 0.0, final_active_fill);
 
@@ -2969,7 +2987,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
         } else if selected {
             if invert_active { INVERT_FG } else { INK_STRONG }
         } else {
-            lerp_color(INK_MUTED, INK_STRONG, ht)
+            lerp_color(INK_MUTED, INVERT_FG, ht)
         };
 
         painter.text(
@@ -3072,12 +3090,12 @@ fn artcraft_secondary_btn_at(
         HOVER_ANIM_SECS,
     ));
     let painter = ui.painter();
-    let bg = lerp_color(BG_SUNKEN, BG_HOVER, ht);
-    let border = lerp_color(LINE_SOLID, LINE_STRONG, ht);
+    let bg = lerp_color(BG_SUNKEN, INVERT_BG, ht);
+    let border = lerp_color(LINE_SOLID, INVERT_BG, ht);
     let fg = if !enabled {
         INK_FAINT
     } else {
-        lerp_color(INK_PRIMARY, INK_STRONG, ht)
+        lerp_color(INK_PRIMARY, INVERT_FG, ht)
     };
     painter.rect_filled(rect, 0.0, bg);
     painter.rect_stroke(rect, 0.0, Stroke::new(1.0, border), StrokeKind::Inside);
@@ -3091,19 +3109,19 @@ fn artcraft_tag_btn(ui: &mut egui::Ui, label: &str, inverted: bool) -> egui::Res
     let size = galley.size() + vec2(14.0, 8.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(ui.ctx().animate_bool_with_time(
         Id::new(("tag_btn_h", label)),
         resp.hovered(),
         HOVER_ANIM_SECS,
-    );
+    ));
     let painter = ui.painter();
     let (bg, fg, border) = if inverted {
         (lerp_color(INVERT_BG, INVERT_BG_HOVER, ht), INVERT_FG, INVERT_BG)
     } else {
         (
-            lerp_color(BG_SUNKEN, BG_HOVER, ht),
-            lerp_color(INK_PRIMARY, INK_STRONG, ht),
-            lerp_color(LINE_SOLID, LINE_STRONG, ht),
+            lerp_color(BG_SUNKEN, INVERT_BG, ht),
+            lerp_color(INK_PRIMARY, INVERT_FG, ht),
+            lerp_color(LINE_SOLID, INVERT_BG, ht),
         )
     };
     painter.rect_filled(rect, 0.0, bg);
@@ -3166,11 +3184,11 @@ fn artcraft_mono_toggle_row(
         *value = !*value;
         changed = true;
     }
-    let ht = ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(ui.ctx().animate_bool_with_time(
         Id::new(("mono_toggle_h", label)),
         resp.hovered(),
         HOVER_ANIM_SECS,
-    );
+    ));
     let p = ui.painter();
     p.text(
         pos2(row_rect.min.x, row_rect.center().y),
@@ -3180,12 +3198,13 @@ fn artcraft_mono_toggle_row(
         lerp_color(INK_MUTED, INK_PRIMARY, ht),
     );
     let (bg, fg, border, txt) = if *value {
-        (ACCENT_BLUE, INK_STRONG, ACCENT_BLUE, "ON")
+        let b = lerp_color(ACCENT_BLUE, ACCENT_BLUE_HOVER, ht);
+        (b, INK_STRONG, b, "ON")
     } else {
         (
-            lerp_color(BG_SUNKEN, BG_HOVER, ht),
-            lerp_color(INK_MUTED, INK_PRIMARY, ht),
-            lerp_color(LINE_SOLID, LINE_STRONG, ht),
+            lerp_color(BG_SUNKEN, INVERT_BG, ht),
+            lerp_color(INK_MUTED, INVERT_FG, ht),
+            lerp_color(LINE_SOLID, INVERT_BG, ht),
             "OFF",
         )
     };
@@ -3204,21 +3223,21 @@ fn artcraft_select_row(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(ui.ctx().animate_bool_with_time(
         Id::new(("sel_row_h", id_salt)),
         resp.hovered() && !selected,
         HOVER_ANIM_SECS,
-    );
+    ));
     let painter = ui.painter();
     if selected {
         painter.rect_filled(rect, 0.0, INVERT_BG);
     } else if ht > 0.01 {
-        painter.rect_filled(rect, 0.0, lerp_color(BG_RAISED, BG_HOVER, ht));
+        painter.rect_filled(rect, 0.0, lerp_color(BG_RAISED, INVERT_BG, ht));
     }
     let fg = if selected {
         INVERT_FG
     } else {
-        lerp_color(INK_PRIMARY, INK_STRONG, ht)
+        lerp_color(INK_PRIMARY, INVERT_FG, ht)
     };
     let clip = rect.shrink2(vec2(10.0, 0.0));
     painter.with_clip_rect(clip).text(
@@ -3345,11 +3364,11 @@ fn flat_icon_btn(
     } else {
         if ht > 0.01 {
             ui.painter()
-                .rect_filled(rect, 0.0, with_alpha(BG_HOVER, alpha * ht));
+                .rect_filled(rect, 0.0, with_alpha(INVERT_BG, alpha * ht));
         }
         lerp_color(
             with_alpha(INK_PRIMARY, alpha),
-            with_alpha(INK_STRONG, alpha),
+            with_alpha(INVERT_FG, alpha),
             ht,
         )
     };

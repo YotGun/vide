@@ -81,13 +81,29 @@ pub fn configure_borderless_window(window: &Window) {
             DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
             DwmSetWindowAttribute,
         };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GWLP_WNDPROC, SetWindowLongPtrW};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWLP_WNDPROC, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW,
+            SendMessageW, SetWindowLongPtrW, WM_SETICON,
+        };
 
         if let Ok(handle) = window.window_handle()
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
             let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
             unsafe {
+                // Apply embedded vide.ico resource (#1 from winresource) to taskbar & Alt+Tab switcher
+                let hinst = GetModuleHandleW(std::ptr::null());
+                let res_id = std::ptr::without_provenance::<u16>(1);
+                let big_icon = LoadImageW(hinst, res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+                if !big_icon.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big_icon as isize);
+                }
+                let small_icon = LoadImageW(hinst, res_id, IMAGE_ICON, 16, 16, LR_SHARED);
+                if !small_icon.is_null() {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
+                }
+
                 let dark: i32 = 1;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -252,6 +268,58 @@ pub fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
         ResizeDirection::NorthWest => CursorIcon::NwResize,
         ResizeDirection::SouthEast => CursorIcon::SeResize,
         ResizeDirection::SouthWest => CursorIcon::SwResize,
+    }
+}
+
+/// Temporarily enable/disable Windows DWM window transition animations (prevents Win32's
+/// double shrink/maximize animation when toggling borderless fullscreen from a maximized window).
+pub fn set_dwm_transitions_disabled(window: &Window, disabled: bool) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+        };
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            let val: i32 = if disabled { 1 } else { 0 };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                    (&val as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, disabled);
+    }
+}
+
+/// Synchronously clear or apply `WS_MAXIMIZE` via Win32 `ShowWindow` so maximized <-> fullscreen
+/// transitions happen in a single atomic tick with ZERO intermediate small-window frame or blue border.
+pub fn sync_win_maximized(window: &Window, maximized: bool) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, SW_RESTORE, ShowWindow};
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_RESTORE });
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        window.set_maximized(maximized);
     }
 }
 

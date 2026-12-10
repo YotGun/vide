@@ -408,11 +408,11 @@ fn run_full_export(
     for a in &plan.encoder_args {
         args.push(a.into());
     }
-    if enc.contains("hevc") || enc.contains("265") {
-        if plan.container == "mp4" || plan.container == "m4v" || plan.container == "mov" {
-            args.push("-tag:v".into());
-            args.push("hvc1".into());
-        }
+    if (enc.contains("hevc") || enc.contains("265"))
+        && (plan.container == "mp4" || plan.container == "m4v" || plan.container == "mov")
+    {
+        args.push("-tag:v".into());
+        args.push("hvc1".into());
     }
     if let Some(v) = plan.probe.as_ref().and_then(|p| p.video.as_ref()) {
         push_color_and_pixfmt_args(&mut args, v, false);

@@ -57,7 +57,7 @@ enum BgMessage {
     IndexReady {
         path: PathBuf,
         fingerprint: FileFingerprint,
-        probe: Option<MediaProbeInfo>,
+        probe: Option<Box<MediaProbeInfo>>,
         index: Option<FrameIndex>,
         error: Option<String>,
     },
@@ -135,6 +135,8 @@ pub struct AppState {
     pub editing_title: bool,
     pub title_edit_buf: String,
     pub title_edit_just_opened: bool,
+    title_edit_t: f32,
+    pub title_edit_alpha: f32,
 
     // UI overlay & smoothstep-eased transition state
     hud_t: f32,
@@ -310,6 +312,8 @@ impl AppState {
             editing_title: false,
             title_edit_buf: String::new(),
             title_edit_just_opened: false,
+            title_edit_t: 0.0,
+            title_edit_alpha: 0.0,
             hud_t: 1.0,
             hud_alpha: 1.0,
             ui_manually_hidden: false,
@@ -666,7 +670,7 @@ impl AppState {
             let _ = tx.send(BgMessage::IndexReady {
                 path,
                 fingerprint: fp,
-                probe,
+                probe: probe.map(Box::new),
                 index,
                 error,
             });
@@ -1339,7 +1343,7 @@ impl AppState {
                 } => {
                     if self.snapshot.path.as_ref() == Some(&path) {
                         self.indexing_in_progress = false;
-                        self.current_probe = probe;
+                        self.current_probe = probe.map(|b| *b);
                         if let Some(idx) = index {
                             if let Some(lib) = &self.library {
                                 let _ = lib.cache_frame_index(&path, fingerprint, &idx);
@@ -1549,6 +1553,11 @@ impl AppState {
         self.trim_t = move_linear(self.trim_t, trim_target, dt_secs / 0.17);
         self.trim_anim = smoothstep(self.trim_t);
 
+        // Inline title editor smooth 140 ms open/close animation
+        let title_target = if self.editing_title { 1.0 } else { 0.0 };
+        self.title_edit_t = move_linear(self.title_edit_t, title_target, dt_secs / 0.14);
+        self.title_edit_alpha = smoothstep(self.title_edit_t);
+
         // Clean simple fade-in from #121316 after video aspect fit settles (ZERO vertical jump!)
         if let Some(until) = self.load_fade_hold_until {
             if Instant::now() >= until {
@@ -1570,6 +1579,7 @@ impl AppState {
             || (self.sheet_t > 0.0 && self.sheet_t < 1.0)
             || (self.export_tab_t > 0.0 && self.export_tab_t < 1.0)
             || (self.trim_t > 0.0 && self.trim_t < 1.0)
+            || (self.title_edit_t > 0.0 && self.title_edit_t < 1.0)
             || self.load_fade_hold_until.is_some()
             || self.load_fade_t > 0.0
             || self.fs_veil_alpha > 0.001

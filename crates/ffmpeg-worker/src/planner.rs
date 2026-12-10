@@ -110,6 +110,7 @@ fn codec_compatible_with_container(codec: &str, container: &str) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_video_output_bytes(
     selection: &TrimSelection,
     index: &FrameIndex,
