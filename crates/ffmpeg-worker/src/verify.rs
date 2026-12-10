@@ -32,8 +32,9 @@ pub fn verify_export_basic(
         }
     }
     let count = if strict_frame_count {
-        let fast_count = probe_header_nb_frames(ffprobe_path, output)
-            .unwrap_or_else(|| count_video_packets(ffprobe_path, output).unwrap_or(expected_frames));
+        let fast_count = probe_header_nb_frames(ffprobe_path, output).unwrap_or_else(|| {
+            count_video_packets(ffprobe_path, output).unwrap_or(expected_frames)
+        });
         if fast_count != expected_frames {
             return Err(format!(
                 "frame count mismatch: expected {expected_frames}, got {fast_count}"
@@ -166,13 +167,7 @@ fn decode_frame_rgb_at_index(
 
     let filter = format!("select=eq(n\\,{frame_idx}),scale=160:90");
     let out = cmd
-        .args([
-            "-hide_banner",
-            "-nostdin",
-            "-v",
-            "error",
-            "-i",
-        ])
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
         .arg(safe_input_arg(input))
         .args([
             "-vf",

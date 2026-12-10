@@ -2,8 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-const DEFAULT_CAPABILITIES_TOML: &str =
-    include_str!("../../../resources/codec-capabilities.toml");
+const DEFAULT_CAPABILITIES_TOML: &str = include_str!("../../../resources/codec-capabilities.toml");
 const DEFAULT_ENCODERS_TOML: &str = include_str!("../../../resources/encoders.toml");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,22 +45,10 @@ impl CodecCapabilityTable {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncoderProfile {
-    #[serde(default)]
-    pub default_args: Vec<String>,
-    #[serde(default)]
-    pub high_quality_args: Vec<String>,
-    #[serde(default)]
-    pub smart_args: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncoderConfig {
     #[serde(default)]
     pub hardware_priority: Vec<String>,
     pub software_fallback: String,
-    #[serde(default)]
-    pub profiles: HashMap<String, EncoderProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

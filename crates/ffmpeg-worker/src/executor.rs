@@ -4,7 +4,7 @@ use crate::verify::verify_export_basic;
 use crossbeam_channel::Sender;
 use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportMode, ExportOptions, ExportPlan, FrameIndex,
-    MediaProbeInfo, QualityPreset, RequestedExportMode, ResolutionCap, SegmentKind, TrimSelection,
+    MediaProbeInfo, NATIVE_AUDIO_BITRATE, RequestedExportMode, SegmentKind, TrimSelection,
     VideoStreamInfo,
 };
 use media_index::safe_input_arg;
@@ -116,7 +116,6 @@ pub fn execute_export(
             ffprobe_path,
             &selection.source_path,
             &options.output_path,
-            options.copy_audio,
             &initial_plan,
             encoders,
             progress_tx,
@@ -128,7 +127,6 @@ pub fn execute_export(
             ffprobe_path,
             &selection.source_path,
             &options.output_path,
-            options.copy_audio,
             &initial_plan,
             progress_tx,
             cancel,
@@ -139,24 +137,18 @@ pub fn execute_export(
         Ok(res) => Ok(res),
         Err(ExportError::Cancelled) => Err(ExportError::Cancelled),
         Err(first_err) => {
-            // If Copy or Smart fails verification in Native mode, automatically fall back to Full Near-Native!
             if options.requested_mode == RequestedExportMode::Native
                 && matches!(initial_plan.mode, ExportMode::Copy | ExportMode::Smart)
             {
                 tracing::warn!(
-                    "Initial Native mode {:?} failed ({first_err}); falling back to Full Near-Native",
+                    "Native {:?} failed ({first_err}); falling back to a full constant-quality encode",
                     initial_plan.mode
                 );
-                let mut fallback_opts = options.clone();
-                fallback_opts.requested_mode = RequestedExportMode::Custom;
-                fallback_opts.quality = QualityPreset::Native;
-                fallback_opts.resolution = ResolutionCap::Original;
-                fallback_opts.container_override = Some(initial_plan.container.clone());
                 let full_plan = plan_export_force_full(
                     selection,
                     index,
                     probe,
-                    &fallback_opts,
+                    options,
                     capabilities,
                     encoders,
                     available_hw,
@@ -166,7 +158,6 @@ pub fn execute_export(
                     ffprobe_path,
                     &selection.source_path,
                     &options.output_path,
-                    options.copy_audio,
                     &full_plan,
                     encoders,
                     progress_tx,
@@ -175,11 +166,11 @@ pub fn execute_export(
                 let encoder_note = res.fallback_note.take();
                 res.fallback_note = Some(match encoder_note {
                     Some(extra) => format!(
-                        "Fell back from {:?} to Near-Native encode ({first_err}). {extra}",
+                        "Fell back from {:?} to a full encode ({first_err}). {extra}",
                         initial_plan.mode
                     ),
                     None => format!(
-                        "Fell back from {:?} to Near-Native encode ({first_err})",
+                        "Fell back from {:?} to a full encode ({first_err})",
                         initial_plan.mode
                     ),
                 });
@@ -193,13 +184,11 @@ pub fn execute_export(
 
 /// Run a full re-encode, stepping AMF QVBR → CQP and any hardware encoder → software
 /// when FFmpeg rejects the selected encoder. Frame selection stays on the same plan.
-#[allow(clippy::too_many_arguments)]
 fn run_full_resilient(
     ffmpeg_path: &Path,
     ffprobe_path: &Path,
     input: &Path,
     dest: &Path,
-    copy_audio: bool,
     plan: &ExportPlan,
     encoders: &EncoderProfileTable,
     progress_tx: Option<&Sender<ExportProgress>>,
@@ -213,7 +202,6 @@ fn run_full_resilient(
             ffprobe_path,
             input,
             dest,
-            copy_audio,
             &current,
             progress_tx,
             cancel,
@@ -234,13 +222,7 @@ fn run_full_resilient(
             Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
             Err(err) => {
                 let failed = current.video_encoder.clone().unwrap_or_default();
-                match degrade_encoder(
-                    encoders,
-                    &failed,
-                    &current.encoder_args,
-                    current.quality,
-                    current.target_bitrate_kbps,
-                ) {
+                match degrade_encoder(encoders, &failed, &current.encoder_args) {
                     Some((enc, args)) => {
                         tracing::warn!("encoder {failed} failed ({err}); retrying with {enc}");
                         current.video_encoder = Some(enc);
@@ -257,13 +239,11 @@ fn run_full_resilient(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_plan_once(
     ffmpeg_path: &Path,
     ffprobe_path: &Path,
     input: &Path,
     dest: &Path,
-    copy_audio: bool,
     plan: &ExportPlan,
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
@@ -274,21 +254,14 @@ fn run_plan_once(
         ExportMode::Copy => {
             run_copy_export(ffmpeg_path, input, &tmp_out, plan, progress_tx, cancel)
         }
-        ExportMode::Full => run_full_export(
-            ffmpeg_path,
-            input,
-            &tmp_out,
-            copy_audio,
-            plan,
-            progress_tx,
-            cancel,
-        ),
+        ExportMode::Full => {
+            run_full_export(ffmpeg_path, input, &tmp_out, plan, progress_tx, cancel)
+        }
         ExportMode::Smart => run_smart_export(
             ffmpeg_path,
             input,
             dest,
             &tmp_out,
-            copy_audio,
             plan,
             progress_tx,
             cancel,
@@ -358,20 +331,18 @@ fn run_gif_export(
 ) -> Result<(), ExportError> {
     let seg = &plan.segments[0];
     let gif = &plan.gif;
+    let palette = tmp_out.with_extension("palette.png");
+    let pre = gif_preprocess(gif);
 
-    let scale_part = match gif.max_width {
-        Some(w) => format!(",scale='min(iw,{w})':-1:flags=lanczos"),
-        None => String::new(),
-    };
-    let filter_complex = format!(
-        "[0:v]fps={fps}{scale_part},split[s0][s1];[s0]palettegen=max_colors={colors}:stats_mode=diff[p];[s1][p]paletteuse=dither={dither}",
-        fps = gif.fps.clamp(1, 50),
-        colors = gif.max_colors.clamp(8, 256),
-        dither = gif.dither.ffmpeg_arg(),
-    );
-    let loop_val = if gif.loop_forever { "0" } else { "-1" };
+    if let Some(tx) = progress_tx {
+        let _ = tx.try_send(ExportProgress {
+            fraction: 0.02,
+            speed: String::new(),
+            stage: "Building palette...".into(),
+        });
+    }
 
-    let args: Vec<OsString> = vec![
+    let pass1 = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
         "-y".into(),
@@ -387,25 +358,79 @@ fn run_gif_export(
         format_us_seconds(seg.duration_us).into(),
         "-an".into(),
         "-sn".into(),
+        "-vf".into(),
+        format!(
+            "{pre},palettegen=max_colors={colors}:stats_mode=diff",
+            colors = gif.max_colors.clamp(8, 256)
+        )
+        .into(),
+        palette.as_os_str().to_os_string(),
+    ];
+    let pass1_result = spawn_ffmpeg_with_progress(
+        ffmpeg_path,
+        &pass1,
+        plan.expected_duration_us.max(1),
+        0.02,
+        0.4,
+        "Building palette...",
+        progress_tx,
+        cancel,
+    );
+    if let Err(err) = pass1_result {
+        let _ = std::fs::remove_file(&palette);
+        return Err(err);
+    }
+
+    let pass2 = vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-seek_timestamp".into(),
+        "1".into(),
+        "-ss".into(),
+        format_us_seconds(seg.seek_us).into(),
+        "-i".into(),
+        safe_input_arg(input),
+        "-t".into(),
+        format_us_seconds(seg.duration_us).into(),
+        "-i".into(),
+        palette.as_os_str().to_os_string(),
+        "-an".into(),
+        "-sn".into(),
         "-filter_complex".into(),
-        filter_complex.into(),
+        format!(
+            "[0:v]{pre}[x];[x][1:v]paletteuse=dither={dither}",
+            dither = gif.dither.ffmpeg_arg()
+        )
+        .into(),
         "-loop".into(),
-        loop_val.into(),
+        (if gif.loop_forever { "0" } else { "-1" }).into(),
         "-f".into(),
         "gif".into(),
         tmp_out.as_os_str().to_os_string(),
     ];
-
-    spawn_ffmpeg_with_progress(
+    let pass2_result = spawn_ffmpeg_with_progress(
         ffmpeg_path,
-        &args,
+        &pass2,
         plan.expected_duration_us.max(1),
-        0.0,
+        0.4,
         1.0,
-        "Creating GIF...",
+        "Writing GIF...",
         progress_tx,
         cancel,
-    )
+    );
+    let _ = std::fs::remove_file(&palette);
+    pass2_result
+}
+
+fn gif_preprocess(gif: &media_core::GifSettings) -> String {
+    let scale = match gif.max_width {
+        Some(w) => format!(",scale='min(iw,{w})':-1:flags=lanczos"),
+        None => String::new(),
+    };
+    format!("fps={}{scale}", gif.fps.clamp(1, 50))
 }
 
 fn run_copy_export(
@@ -465,7 +490,6 @@ fn run_full_export(
     ffmpeg_path: &Path,
     input: &Path,
     tmp_out: &Path,
-    copy_audio: bool,
     plan: &ExportPlan,
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
@@ -494,23 +518,10 @@ fn run_full_export(
         "0:a?".into(),
     ];
 
-    let mut vf_parts: Vec<String> = Vec::new();
-    if let Some(fps) = plan.target_fps {
-        vf_parts.push(format!("fps={fps}"));
-    } else {
-        args.push("-fps_mode".into());
-        args.push("passthrough".into());
-        args.push("-frames:v".into());
-        args.push(frame_count.to_string().into());
-    }
-    if let Some(max_h) = plan.resolution.max_height() {
-        // Keep aspect ratio and guarantee even width/height for 4:2:0 encoding
-        vf_parts.push(format!("scale=-2:'min(ih,{max_h})':flags=lanczos"));
-    }
-    if !vf_parts.is_empty() {
-        args.push("-vf".into());
-        args.push(vf_parts.join(",").into());
-    }
+    args.push("-fps_mode".into());
+    args.push("passthrough".into());
+    args.push("-frames:v".into());
+    args.push(frame_count.to_string().into());
 
     args.push("-c:v".into());
     args.push(enc.into());
@@ -527,19 +538,14 @@ fn run_full_export(
         push_color_and_pixfmt_args(&mut args, v, false);
     }
 
-    if copy_audio && plan.container != "webm" {
-        args.push("-c:a".into());
-        args.push("copy".into());
-    } else if plan.container == "webm" {
+    if plan.container == "webm" {
         args.push("-c:a".into());
         args.push("libopus".into());
         args.push("-b:a".into());
-        args.push(plan.quality.audio_bitrate().into());
+        args.push(NATIVE_AUDIO_BITRATE.into());
     } else {
         args.push("-c:a".into());
-        args.push("aac".into());
-        args.push("-b:a".into());
-        args.push(plan.quality.audio_bitrate().into());
+        args.push("copy".into());
     }
     if plan.container == "mp4" || plan.container == "m4v" || plan.container == "mov" {
         args.push("-movflags".into());
@@ -559,13 +565,11 @@ fn run_full_export(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_smart_export(
     ffmpeg_path: &Path,
     input: &Path,
     dest: &Path,
     tmp_out: &Path,
-    copy_audio: bool,
     plan: &ExportPlan,
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
@@ -578,7 +582,6 @@ fn run_smart_export(
         input,
         &work_dir,
         tmp_out,
-        copy_audio,
         plan,
         progress_tx,
         cancel,
@@ -587,13 +590,11 @@ fn run_smart_export(
     res
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_smart_inner(
     ffmpeg_path: &Path,
     input: &Path,
     work_dir: &Path,
     tmp_out: &Path,
-    _copy_audio: bool,
     plan: &ExportPlan,
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
@@ -803,7 +804,7 @@ fn run_smart_inner(
             args.push("-c:a".into());
             args.push("libopus".into());
             args.push("-b:a".into());
-            args.push(plan.quality.audio_bitrate().into());
+            args.push(NATIVE_AUDIO_BITRATE.into());
         }
     } else {
         args.push("-map".into());

@@ -23,7 +23,8 @@ pub struct FrameIndex {
     pub has_reordering: bool,
     /// False when timestamps are missing or packet/frame mapping is doubtful.
     pub reliable: bool,
-    /// `2` when `FrameEntry::size` was filled by the indexer. Older caches load as `0`.
+    /// `3` stores keyframe flags and packet sizes in ffprobe's real column order.
+    /// Version 2 swapped those two columns, so every frame looked like a non-keyframe.
     #[serde(default)]
     pub version: u32,
 }

@@ -6,9 +6,9 @@ use egui::{
     FontId, Id, LayerId, Layout, Order, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
 };
 use media_core::{
-    ExportMode, FpsChoice, GifDither, PlaybackCommand, PlaybackState, QualityPreset,
-    RequestedExportMode, ResolutionCap, SeekMode, StepDirection, StreamAction, TrackKind,
-    VideoCodecChoice, VideoFitMode, time::format_micros_hms_ms, time::format_secs_compact,
+    GifDither, NATIVE_AUDIO_BITRATE, PlaybackCommand, PlaybackState, RequestedExportMode, SeekMode,
+    StepDirection, StreamAction, TrackKind, VideoFitMode, time::format_micros_hms_ms,
+    time::format_secs_compact,
 };
 
 // ============================================================================
@@ -293,7 +293,7 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
         out.pointer_over_controls = true;
     }
 
-    // High-contrast ArtCraft 3-mode Export Sheet (smooth open AND close animations!)
+    // Native / GIF export sheet (smooth open AND close animations!)
     if state.sheet_alpha > 0.01 {
         draw_export_sheet(ctx, state, screen);
         if state.save_sheet_open {
@@ -1603,7 +1603,9 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
 
     // Row 1 (18px): Technical mono metadata strip (mode readout removed — shown in Export Clip menu)
     let row1 = Rect::from_min_size(pos2(inner_x0, bar_rect.min.y + 12.0), vec2(inner_w, 18.0));
-    let (in_str, out_str, len_str) = if let Some(idx) = &state.current_index {
+    let (in_str, out_str, len_str) = if state.trim_handles_placed()
+        && let Some(idx) = &state.current_index
+    {
         let in_us = idx
             .timestamp(state.trim_in_idx)
             .map(|t| t.to_micros())
@@ -1620,6 +1622,20 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         (
             format_micros_hms_ms(in_us),
             format_micros_hms_ms(out_us),
+            format!("{dur_s:.2}S"),
+        )
+    } else if let Some((in_s, out_s)) = state.trim_bounds_secs() {
+        let dur_s = (out_s - in_s).max(0.0);
+        (
+            format_micros_hms_ms((in_s * 1_000_000.0).round() as i64),
+            format_micros_hms_ms((out_s * 1_000_000.0).round() as i64),
+            format!("{dur_s:.2}S"),
+        )
+    } else if state.snapshot.duration_secs > 0.05 {
+        let dur_s = state.snapshot.duration_secs;
+        (
+            format_micros_hms_ms(0),
+            format_micros_hms_ms((dur_s * 1_000_000.0).round() as i64),
             format!("{dur_s:.2}S"),
         )
     } else {
@@ -1782,8 +1798,15 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
 
     let total_frames = state.current_index.as_ref().map(|i| i.len()).unwrap_or(0);
     let max_idx = total_frames.saturating_sub(1).max(1) as f32;
-    let in_f = (state.trim_in_idx as f32 / max_idx).clamp(0.0, 1.0);
-    let out_f = (state.trim_out_idx as f32 / max_idx).clamp(in_f, 1.0);
+    // Until the index places the handles, keep them on the whole clip.
+    // Both indices start at 0, which would otherwise stack the end handle on 0:00.
+    let (in_f, out_f) = if state.trim_handles_placed() && total_frames > 1 {
+        let in_f = (state.trim_in_idx as f32 / max_idx).clamp(0.0, 1.0);
+        let out_f = (state.trim_out_idx as f32 / max_idx).clamp(in_f, 1.0);
+        (in_f, out_f)
+    } else {
+        (0.0, 1.0)
+    };
     let dur = state.snapshot.duration_secs.max(0.001);
 
     let in_x = track_rect.min.x + track_rect.width() * in_f;
@@ -1833,7 +1856,12 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         if total_frames > 0 {
             // Clamp strictly inside [trim_in_idx, trim_out_idx] so clicking left/right of trim snaps to IN/OUT!
             let raw_idx = (f * max_idx).round() as usize;
-            let idx = raw_idx.clamp(state.trim_in_idx, state.trim_out_idx);
+            let (lo, hi) = if state.trim_handles_placed() {
+                (state.trim_in_idx, state.trim_out_idx)
+            } else {
+                (0, total_frames.saturating_sub(1))
+            };
+            let idx = raw_idx.clamp(lo, hi);
             if is_drag {
                 state.seek_to_frame(idx, SeekMode::Keyframe);
             } else if let Some(ts) = state.current_index.as_ref().and_then(|i| i.timestamp(idx)) {
@@ -2442,17 +2470,27 @@ fn draw_active_popover(
                         );
                         ui.add_space(6.0);
                         let codec_info = if state.snapshot.video_width > 0 {
+                            let codec = if state.snapshot.video_codec.is_empty() {
+                                "VIDEO".to_string()
+                            } else {
+                                state.snapshot.video_codec.to_uppercase()
+                            };
                             format!(
                                 "{}×{} · {} ({})",
                                 state.snapshot.video_width,
                                 state.snapshot.video_height,
-                                state.snapshot.video_codec.to_uppercase(),
+                                codec,
                                 if state.snapshot.active_hwdec.is_empty() {
                                     "SW".to_string()
                                 } else {
                                     state.snapshot.active_hwdec.to_uppercase()
                                 }
                             )
+                        } else if state.switching_video
+                            || state.loading_from_landing
+                            || state.snapshot.state == PlaybackState::Loading
+                        {
+                            "READING…".into()
                         } else {
                             "NO VIDEO".into()
                         };
@@ -2525,8 +2563,7 @@ fn draw_active_popover(
     hovered
 }
 
-/// High-Contrast ArtCraft 3-Mode Export Sheet (`NATIVE` | `CUSTOM` | `GIF`).
-/// Exact 180px fixed-height body across all 3 tabs (zero vertical jump, zero overflow!).
+/// Native / GIF export sheet. Body height is fixed so switching modes does not jump.
 fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     let interactive = state.save_sheet_open;
     let enter_pressed =
@@ -2638,7 +2675,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
 
                 ui.add_space(S_MD);
 
-                // Primary 3-mode strip: NATIVE | CUSTOM | GIF
+                // NATIVE | GIF
                 let mut plan_dirty = false;
                 let mut mode = state.export_requested_mode;
                 if artcraft_segmented_strip(
@@ -2646,7 +2683,6 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     "export_mode_seg",
                     &[
                         (RequestedExportMode::Native, "NATIVE"),
-                        (RequestedExportMode::Custom, "CUSTOM"),
                         (RequestedExportMode::Gif, "GIF"),
                     ],
                     &mut mode,
@@ -2659,8 +2695,8 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
 
                 ui.add_space(14.0);
 
-                // EXACT 240.0px fixed-height mode body across ALL 3 tabs + smooth tab switch fade/settle!
-                const BODY_H: f32 = 240.0;
+                // GIF controls are 180px. Native's spec table fits inside the same body.
+                const BODY_H: f32 = 180.0;
                 let tab_a = state.export_tab_alpha.clamp(0.0, 1.0);
                 let tab_slide = (1.0 - tab_a) * 5.0;
                 let (body_rect, _) = ui.allocate_exact_size(vec2(sheet_w, BODY_H), Sense::hover());
@@ -2675,7 +2711,6 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
 
                     match state.export_requested_mode {
                         RequestedExportMode::Native => {
-                            // Pure native technical specs (METHOD and PRECISION omitted as implied)
                             if let Some(plan) = &state.cached_plan {
                                 let video_spec =
                                     match plan.probe.as_ref().and_then(|p| p.video.as_ref()) {
@@ -2687,238 +2722,36 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                         ),
                                         None => "SOURCE".to_string(),
                                     };
-                                let audio_spec =
-                                    match plan.probe.as_ref().and_then(|p| p.audio_streams.first())
+                                let audio_spec = match plan
+                                    .probe
+                                    .as_ref()
+                                    .and_then(|p| p.audio_streams.first())
+                                {
+                                    Some(a) => match plan
+                                        .streams
+                                        .iter()
+                                        .find(|s| s.kind == "audio")
+                                        .map(|s| &s.action)
                                     {
-                                        Some(a) => match plan
-                                            .streams
-                                            .iter()
-                                            .find(|s| s.kind == "audio")
-                                            .map(|s| &s.action)
+                                        Some(StreamAction::Copy) => {
+                                            format!("{} · COPY", a.codec_name.to_uppercase())
+                                        }
+                                        Some(StreamAction::Reencode { encoder })
+                                            if encoder.contains("opus") =>
                                         {
-                                            Some(StreamAction::Copy) => {
-                                                format!("{} · COPY", a.codec_name.to_uppercase())
-                                            }
-                                            Some(StreamAction::Reencode { encoder })
-                                                if encoder.contains("opus") =>
-                                            {
-                                                format!(
-                                                    "OPUS {}",
-                                                    plan.quality.audio_bitrate().to_uppercase()
-                                                )
-                                            }
-                                            Some(StreamAction::Reencode { .. }) => {
-                                                format!(
-                                                    "AAC {}",
-                                                    plan.quality.audio_bitrate().to_uppercase()
-                                                )
-                                            }
-                                            _ => "NONE".to_string(),
-                                        },
-                                        None => "NONE".to_string(),
-                                    };
+                                            format!("OPUS {}", NATIVE_AUDIO_BITRATE.to_uppercase())
+                                        }
+                                        _ => "NONE".to_string(),
+                                    },
+                                    None => "NONE".to_string(),
+                                };
                                 let rows = [
+                                    ("METHOD", plan.ui_label.clone()),
                                     ("FORMAT", plan.container.to_uppercase()),
                                     ("VIDEO", video_spec),
                                     ("AUDIO", audio_spec),
                                 ];
                                 draw_artcraft_spec_table(ui, sheet_w, 42.0, &rows);
-                            }
-                        }
-                        RequestedExportMode::Custom => {
-                            // 5×28 + 4×8 + 10 + 24 + 8 + 26 = exact 240px!
-                            plan_dirty |= artcraft_form_row(ui, "QUALITY", sheet_w, |ui| {
-                                artcraft_segmented_strip(
-                                    ui,
-                                    "custom_qual_seg",
-                                    &[
-                                        (QualityPreset::Native, "NATIVE"),
-                                        (QualityPreset::High, "HIGH"),
-                                        (QualityPreset::Medium, "MEDIUM"),
-                                        (QualityPreset::Low, "LOW"),
-                                    ],
-                                    &mut state.export_quality,
-                                    !state.export_running,
-                                    false,
-                                )
-                            });
-                            ui.add_space(S_SM);
-                            let codec_changed = artcraft_form_row(ui, "CODEC", sheet_w, |ui| {
-                                artcraft_segmented_strip(
-                                    ui,
-                                    "custom_codec_seg",
-                                    &[
-                                        (VideoCodecChoice::Auto, "AUTO"),
-                                        (VideoCodecChoice::H264, "H.264"),
-                                        (VideoCodecChoice::Hevc, "H.265"),
-                                        (VideoCodecChoice::Av1, "AV1"),
-                                        (VideoCodecChoice::Vp9, "VP9"),
-                                    ],
-                                    &mut state.export_codec,
-                                    !state.export_running,
-                                    false,
-                                )
-                            });
-                            if codec_changed {
-                                // Keep container compatible with explicitly chosen codec
-                                match state.export_codec {
-                                    VideoCodecChoice::H264 | VideoCodecChoice::Hevc
-                                        if state.export_container_override == "webm" =>
-                                    {
-                                        state.export_container_override = "mp4".into();
-                                    }
-                                    VideoCodecChoice::Vp9
-                                        if matches!(
-                                            state.export_container_override.as_str(),
-                                            "mp4" | "mov"
-                                        ) =>
-                                    {
-                                        state.export_container_override = "webm".into();
-                                    }
-                                    VideoCodecChoice::Av1
-                                        if state.export_container_override == "mov" =>
-                                    {
-                                        state.export_container_override = "mp4".into();
-                                    }
-                                    _ => {}
-                                }
-                                plan_dirty = true;
-                            }
-                            ui.add_space(S_SM);
-                            plan_dirty |= artcraft_form_row(ui, "SCALE", sheet_w, |ui| {
-                                artcraft_segmented_strip(
-                                    ui,
-                                    "custom_res_seg",
-                                    &[
-                                        (ResolutionCap::Original, "ORIGINAL"),
-                                        (ResolutionCap::P1080, "1080P"),
-                                        (ResolutionCap::P720, "720P"),
-                                        (ResolutionCap::P480, "480P"),
-                                    ],
-                                    &mut state.export_resolution,
-                                    !state.export_running,
-                                    false,
-                                )
-                            });
-                            ui.add_space(S_SM);
-                            plan_dirty |= artcraft_form_row(ui, "FPS", sheet_w, |ui| {
-                                artcraft_segmented_strip(
-                                    ui,
-                                    "custom_fps_seg",
-                                    &[
-                                        (FpsChoice::Source, "SOURCE"),
-                                        (FpsChoice::Fps60, "60"),
-                                        (FpsChoice::Fps30, "30"),
-                                        (FpsChoice::Fps24, "24"),
-                                    ],
-                                    &mut state.export_fps,
-                                    !state.export_running,
-                                    false,
-                                )
-                            });
-                            ui.add_space(S_SM);
-                            let fmt_changed = artcraft_form_row(ui, "FORMAT", sheet_w, |ui| {
-                                let mut fmt = state.export_container_override.clone();
-                                let changed = artcraft_segmented_strip(
-                                    ui,
-                                    "custom_fmt_seg",
-                                    &[
-                                        (String::new(), "SOURCE"),
-                                        ("mp4".to_string(), "MP4"),
-                                        ("mkv".to_string(), "MKV"),
-                                        ("mov".to_string(), "MOV"),
-                                        ("webm".to_string(), "WEBM"),
-                                    ],
-                                    &mut fmt,
-                                    !state.export_running,
-                                    false,
-                                );
-                                if changed {
-                                    state.export_container_override = fmt;
-                                }
-                                changed
-                            });
-                            if fmt_changed {
-                                // Keep codec compatible when user switches container
-                                match state.export_container_override.as_str() {
-                                    "webm"
-                                        if matches!(
-                                            state.export_codec,
-                                            VideoCodecChoice::H264 | VideoCodecChoice::Hevc
-                                        ) =>
-                                    {
-                                        state.export_codec = VideoCodecChoice::Av1;
-                                    }
-                                    "mov"
-                                        if matches!(
-                                            state.export_codec,
-                                            VideoCodecChoice::Vp9 | VideoCodecChoice::Av1
-                                        ) =>
-                                    {
-                                        state.export_codec = VideoCodecChoice::H264;
-                                    }
-                                    "mp4" if state.export_codec == VideoCodecChoice::Vp9 => {
-                                        state.export_codec = VideoCodecChoice::H264;
-                                    }
-                                    _ => {}
-                                }
-                                plan_dirty = true;
-                            }
-                            ui.add_space(10.0);
-                            if artcraft_mono_toggle_row(
-                                ui,
-                                "KEEP ORIGINAL AUDIO",
-                                sheet_w,
-                                &mut state.export_copy_audio,
-                            ) {
-                                plan_dirty = true;
-                            }
-                            ui.add_space(S_SM);
-                            if let Some(plan) = &state.cached_plan {
-                                let pipeline_txt = match plan.mode {
-                                    ExportMode::Copy => format!(
-                                        "LOSSLESS REMUX · {}",
-                                        plan.container.to_uppercase()
-                                    ),
-                                    ExportMode::Smart => {
-                                        format!("SMART RENDER · {}", plan.container.to_uppercase())
-                                    }
-                                    _ => {
-                                        let enc = plan
-                                            .video_encoder
-                                            .as_deref()
-                                            .unwrap_or("LIBX264")
-                                            .to_uppercase();
-                                        let mut parts = vec![enc];
-                                        if let Some(rate) = plan.rate_control_label() {
-                                            parts.push(rate);
-                                        }
-                                        if let Some(fps) = plan.target_fps {
-                                            parts.push(format!("{fps}FPS"));
-                                        }
-                                        let aud = if plan.container == "webm" {
-                                            format!(
-                                                "OPUS {}",
-                                                plan.quality.audio_bitrate().to_uppercase()
-                                            )
-                                        } else if state.export_copy_audio {
-                                            "AUDIO COPY".to_string()
-                                        } else {
-                                            format!(
-                                                "AAC {}",
-                                                plan.quality.audio_bitrate().to_uppercase()
-                                            )
-                                        };
-                                        parts.push(aud);
-                                        parts.join(" · ")
-                                    }
-                                };
-                                draw_artcraft_spec_table(
-                                    ui,
-                                    sheet_w,
-                                    26.0,
-                                    &[("PIPELINE", pipeline_txt)],
-                                );
                             }
                         }
                         RequestedExportMode::Gif => {

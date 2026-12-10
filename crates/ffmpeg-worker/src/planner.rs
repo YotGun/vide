@@ -1,8 +1,8 @@
 use crate::encoders::pick_encoder;
 use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportMode, ExportOptions, ExportPlan,
-    ExportSegment, FrameIndex, MediaProbeInfo, PlanWarning, QualityPreset, RequestedExportMode,
-    ResolutionCap, SegmentKind, StreamAction, StreamPlan, TrimSelection,
+    ExportSegment, FrameIndex, MediaProbeInfo, NATIVE_AUDIO_BITRATE, NATIVE_REENCODE_SIZE_FACTOR,
+    NATIVE_X264_CRF, RequestedExportMode, SegmentKind, StreamAction, StreamPlan, TrimSelection,
 };
 use std::path::{Path, PathBuf};
 
@@ -108,16 +108,6 @@ fn whole_file_average_bps(
     4_000_000.0
 }
 
-fn codec_compatible_with_container(codec: &str, container: &str) -> bool {
-    match container {
-        "webm" => matches!(codec, "vp9" | "vp8" | "av1"),
-        "mov" => matches!(codec, "h264" | "hevc" | "prores"),
-        "mp4" | "m4v" => matches!(codec, "h264" | "hevc" | "av1" | "mpeg4"),
-        "mkv" => true,
-        _ => true,
-    }
-}
-
 fn has_audio(probe: Option<&MediaProbeInfo>) -> bool {
     probe.is_none_or(|p| !p.audio_streams.is_empty())
 }
@@ -129,24 +119,19 @@ fn source_audio_bps(probe: Option<&MediaProbeInfo>) -> f64 {
         .unwrap_or(160_000) as f64
 }
 
-fn audio_bytes_for(
-    clip_secs: f64,
-    probe: Option<&MediaProbeInfo>,
-    copy_audio: bool,
-    quality: QualityPreset,
-) -> f64 {
+fn audio_bytes_for(clip_secs: f64, probe: Option<&MediaProbeInfo>, copy_audio: bool) -> f64 {
     if !has_audio(probe) {
         return 0.0;
     }
     let bps = if copy_audio {
         source_audio_bps(probe)
     } else {
-        match quality {
-            QualityPreset::Native => 256_000.0,
-            QualityPreset::High => 192_000.0,
-            QualityPreset::Medium => 160_000.0,
-            QualityPreset::Low => 128_000.0,
-        }
+        // WebM re-encode to Opus. "256k" -> bits per second.
+        NATIVE_AUDIO_BITRATE
+            .trim_end_matches('k')
+            .parse::<f64>()
+            .unwrap_or(256.0)
+            * 1000.0
     };
     bps * clip_secs.max(0.0) / 8.0
 }
@@ -192,59 +177,34 @@ fn average_slice_video_bytes(
     ((total - audio).max(200_000.0)) * clip_secs.max(0.05) / 8.0
 }
 
-/// How large a constant-quality re-encode tends to be relative to the source
-/// packets of the same frames. Native (CRF 15 / CQ 16 / QVBR 46) stays near the
-/// source slice; lower presets compress it.
-fn quality_size_factor(quality: QualityPreset) -> f64 {
-    match quality {
-        QualityPreset::Native => 1.08,
-        QualityPreset::High => 0.78,
-        QualityPreset::Medium => 0.46,
-        QualityPreset::Low => 0.26,
-    }
+/// Re-encoded bytes relative to the source packets of those same frames.
+fn reencode_size_factor() -> f64 {
+    NATIVE_REENCODE_SIZE_FACTOR
 }
 
-fn codec_efficiency(codec: &str) -> f64 {
-    match codec {
-        "av1" => 0.58,
-        "hevc" | "h265" => 0.72,
-        "vp9" => 0.75,
-        _ => 1.0,
+fn rate_label(args: &[String]) -> String {
+    let mut i = 0;
+    while i < args.len() {
+        let label = match args[i].as_str() {
+            "-crf" => args.get(i + 1).map(|v| format!("CRF {v}")),
+            "-cq" => args.get(i + 1).map(|v| format!("CQ {v}")),
+            "-global_quality" => args.get(i + 1).map(|v| format!("ICQ {v}")),
+            "-qvbr_quality_level" => args.get(i + 1).map(|v| format!("QVBR {v}")),
+            "-qp_i" => args.get(i + 1).map(|v| format!("CQP {v}")),
+            _ => None,
+        };
+        if let Some(label) = label {
+            return label;
+        }
+        i += 1;
     }
-}
-
-fn resolution_size_factor(probe: Option<&MediaProbeInfo>, resolution: ResolutionCap) -> f64 {
-    let Some(v) = probe.and_then(|p| p.video.as_ref()) else {
-        return 1.0;
-    };
-    let src_h = v.height.max(1) as f64;
-    let src_w = v.width.max(1) as f64;
-    let Some(cap) = resolution.max_height() else {
-        return 1.0;
-    };
-    if (cap as f64) >= src_h {
-        return 1.0;
+    if args.iter().any(|a| a == "-rate_control")
+        && let Some(pos) = args.iter().position(|a| a == "-quality")
+        && let Some(v) = args.get(pos + 1)
+    {
+        return format!("Q {v}");
     }
-    let scale = cap as f64 / src_h;
-    let src_px = src_w * src_h;
-    let out_px = (src_w * scale) * (cap as f64);
-    (out_px / src_px).powf(0.75).clamp(0.05, 1.0)
-}
-
-fn fps_size_factor(probe: Option<&MediaProbeInfo>, target_fps: Option<u32>) -> f64 {
-    let Some(tf) = target_fps else {
-        return 1.0;
-    };
-    let src = probe
-        .and_then(|p| p.video.as_ref())
-        .and_then(|v| v.avg_frame_rate.or(v.r_frame_rate))
-        .map(|r| r.as_f64())
-        .filter(|f| *f > 1.0 && *f < 480.0)
-        .unwrap_or(tf as f64);
-    if (tf as f64) >= src - 0.5 {
-        return 1.0;
-    }
-    (tf as f64 / src).powf(0.60).clamp(0.15, 1.0)
+    "CQ".into()
 }
 
 /// Smart-render video bytes: copied GOPs at their real packet size, re-encoded
@@ -254,7 +214,7 @@ fn smart_video_bytes(index: &FrameIndex, segments: &[ExportSegment]) -> Option<f
     for seg in segments {
         let bytes = index.packet_bytes(seg.start_frame, seg.end_frame_exclusive)? as f64;
         let mult = if seg.kind == SegmentKind::Reencode {
-            1.08
+            reencode_size_factor()
         } else {
             1.0
         };
@@ -263,7 +223,6 @@ fn smart_video_bytes(index: &FrameIndex, segments: &[ExportSegment]) -> Option<f
     Some(total)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn estimate_export_bytes(
     selection: &TrimSelection,
     index: &FrameIndex,
@@ -271,27 +230,14 @@ fn estimate_export_bytes(
     clip_secs: f64,
     segments: &[ExportSegment],
     mode: ExportMode,
-    quality: QualityPreset,
-    resolution: ResolutionCap,
-    target_fps: Option<u32>,
-    target_bitrate_kbps: Option<u32>,
-    source_codec: &str,
-    target_codec: &str,
     copy_audio: bool,
 ) -> u64 {
-    let audio = audio_bytes_for(clip_secs, probe, copy_audio, quality);
+    let audio = audio_bytes_for(clip_secs, probe, copy_audio);
     let start = segments.first().map(|s| s.start_frame).unwrap_or(0);
     let end = segments
         .last()
         .map(|s| s.end_frame_exclusive)
         .unwrap_or(start);
-
-    if mode == ExportMode::Full
-        && let Some(kbps) = target_bitrate_kbps
-    {
-        let video = (kbps as f64) * 1000.0 * clip_secs.max(0.05) / 8.0;
-        return muxed_size(video, audio);
-    }
 
     if mode == ExportMode::Copy {
         if let Some(video) = index.packet_bytes(start, end) {
@@ -311,12 +257,7 @@ fn estimate_export_bytes(
         .packet_bytes(start, end)
         .map(|b| b as f64)
         .unwrap_or_else(|| average_slice_video_bytes(selection, index, probe, clip_secs));
-    let video = base
-        * quality_size_factor(quality)
-        * (codec_efficiency(target_codec) / codec_efficiency(source_codec))
-        * resolution_size_factor(probe, resolution)
-        * fps_size_factor(probe, target_fps);
-    muxed_size(video, audio)
+    muxed_size(base * reencode_size_factor(), audio)
 }
 
 fn estimate_gif_output_bytes(
@@ -352,7 +293,7 @@ fn estimate_gif_output_bytes(
         .max(2048.0) as u64
 }
 
-/// Plan an export across the 3 simplified modes: Native, Custom, and GIF.
+/// Plan a Native or GIF export.
 pub fn plan_export(
     selection: &TrimSelection,
     index: &FrameIndex,
@@ -429,14 +370,7 @@ fn plan_export_inner(
         .map(|t| t.to_micros())
         .unwrap_or(pts_i);
 
-    let mut warnings = Vec::new();
-    if !index.reliable {
-        warnings.push(PlanWarning {
-            message: "Frame index is approximate; re-encoding for best cut accuracy.".into(),
-        });
-    }
-
-    // Mode 3: Animated GIF
+    // Animated GIF
     if options.requested_mode == RequestedExportMode::Gif {
         let seek_us = (pts_i - eps).max(0);
         let end_adj = pts_n - eps;
@@ -447,14 +381,9 @@ fn plan_export_inner(
             None => "Original".into(),
         };
         let ui_label = format!(
-            "GIF · {} fps · {} · {} colors ({clip_secs:.1} s)",
+            "GIF · {} fps · {} · {} colors",
             options.gif.fps, width_str, options.gif.max_colors
         );
-        if clip_secs > 20.0 {
-            warnings.push(PlanWarning {
-                message: "Long GIFs can produce large files — consider 480px or 12–15 fps.".into(),
-            });
-        }
         let est_bytes = estimate_gif_output_bytes(probe, clip_secs, &options.gif);
         return ExportPlan {
             mode: ExportMode::Gif,
@@ -477,76 +406,20 @@ fn plan_export_inner(
             container: "gif".into(),
             video_encoder: Some("gif".into()),
             encoder_args: Vec::new(),
-            quality: options.quality,
-            resolution: ResolutionCap::Original,
-            target_fps: Some(options.gif.fps),
-            target_bitrate_kbps: None,
             gif: options.gif.clone(),
             expected_frame_count: ((clip_secs * options.gif.fps as f64).round() as usize).max(1),
             expected_duration_us: (pts_n - pts_i).max(0),
-            reencoded_duration_us: (pts_n - pts_i).max(0),
             estimated_size_bytes: est_bytes,
-            warnings,
             ui_label,
             probe: probe.cloned(),
         };
     }
 
-    let mut container = match options.requested_mode {
-        RequestedExportMode::Native => pick_output_container(&selection.source_path, probe, None),
-        RequestedExportMode::Custom => pick_output_container(
-            &selection.source_path,
-            probe,
-            options.container_override.as_deref(),
-        ),
-        RequestedExportMode::Gif => unreachable!(),
-    };
+    let container = pick_output_container(&selection.source_path, probe, None);
+    let keep_audio = container != "webm";
 
-    // Resolve target codec for Custom mode & guarantee container/codec compatibility
-    let chosen_codec_name: String = if options.requested_mode == RequestedExportMode::Custom {
-        if let Some(explicit) = options.codec_override.codec_name() {
-            if !codec_compatible_with_container(explicit, &container) {
-                container = match explicit {
-                    "vp9" => "webm".to_string(),
-                    "av1" => "mkv".to_string(),
-                    _ => "mp4".to_string(),
-                };
-            }
-            explicit.to_string()
-        } else if container == "webm" {
-            if video_codec == "av1" || video_codec == "vp9" {
-                video_codec.clone()
-            } else {
-                "vp9".to_string()
-            }
-        } else {
-            video_codec.clone()
-        }
-    } else {
-        video_codec.clone()
-    };
-
-    let target_fps = if options.requested_mode == RequestedExportMode::Custom {
-        options.fps.fps()
-    } else {
-        None
-    };
-
-    let build_full = |quality: QualityPreset,
-                      resolution: ResolutionCap,
-                      target_codec: &str,
-                      is_native_fallback: bool|
-     -> ExportPlan {
-        let eff_fps = if is_native_fallback { None } else { target_fps };
-        // Auto (and every Native fallback) is constant quality. A numbered
-        // bitrate choice is the only path that still targets a rate.
-        let eff_br = if is_native_fallback {
-            None
-        } else {
-            options.bitrate.kbps()
-        };
-        let (enc, enc_args) =
-            pick_encoder(encoders, target_codec, available_hw, quality, eff_br, false);
+    let build_full = |reason: &str| -> ExportPlan {
+        let (enc, enc_args) = pick_encoder(encoders, &video_codec, available_hw, false);
         let seek_us = (pts_i - eps).max(0);
         let end_adj = pts_n - eps;
         let dur_us = (end_adj - seek_us).max(1);
@@ -559,39 +432,19 @@ fn plan_export_inner(
                 encoder: enc.clone(),
             },
         }];
-        if probe.is_none_or(|p| !p.audio_streams.is_empty()) {
+        if has_audio(probe) {
             streams.push(StreamPlan {
                 map_spec: "0:a?".into(),
                 kind: "audio".into(),
-                action: if options.copy_audio && container != "webm" {
+                action: if keep_audio {
                     StreamAction::Copy
                 } else {
                     StreamAction::Reencode {
-                        encoder: if container == "webm" {
-                            "libopus"
-                        } else {
-                            "aac"
-                        }
-                        .into(),
+                        encoder: "libopus".into(),
                     }
                 },
             });
         }
-
-        let ui_label = if is_native_fallback {
-            format!("Native · Exact cut ({clip_secs:.1} s · {enc})")
-        } else {
-            format!(
-                "Custom · {} · {} ({enc})",
-                quality.label(),
-                resolution.label()
-            )
-        };
-
-        let expected_frames = match eff_fps {
-            Some(fps) => ((clip_secs * fps as f64).round() as usize).max(1),
-            None => (out_idx + 1).saturating_sub(in_idx),
-        };
 
         let segments = vec![ExportSegment {
             kind: SegmentKind::Reencode,
@@ -609,58 +462,29 @@ fn plan_export_inner(
             clip_secs,
             &segments,
             ExportMode::Full,
-            quality,
-            resolution,
-            eff_fps,
-            eff_br,
-            &video_codec,
-            target_codec,
-            options.copy_audio && container != "webm",
+            keep_audio,
         );
         ExportPlan {
             mode: ExportMode::Full,
             segments,
             streams,
             container: container.clone(),
-            video_encoder: Some(enc),
-            encoder_args: enc_args,
-            quality,
-            resolution,
-            target_fps: eff_fps,
-            target_bitrate_kbps: eff_br,
+            video_encoder: Some(enc.clone()),
+            encoder_args: enc_args.clone(),
             gif: options.gif.clone(),
-            expected_frame_count: expected_frames,
+            expected_frame_count: (out_idx + 1).saturating_sub(in_idx),
             expected_duration_us: (pts_n - pts_i).max(0),
-            reencoded_duration_us: (pts_n - pts_i).max(0),
             estimated_size_bytes: est_bytes,
-            warnings: warnings.clone(),
-            ui_label,
+            ui_label: format!("CONSTANT QUALITY · {} · {reason}", rate_label(&enc_args)),
             probe: probe.cloned(),
         }
     };
 
-    // Custom mode with non-Native quality, scaling, FPS override, or codec transcode -> direct Full encode
-    let custom_can_lossless_remux = !force_full
-        && options.requested_mode == RequestedExportMode::Custom
-        && options.quality == QualityPreset::Native
-        && options.resolution == ResolutionCap::Original
-        && target_fps.is_none()
-        && options.bitrate.kbps().is_none()
-        && chosen_codec_name == video_codec
-        && codec_compatible_with_container(&video_codec, &container);
-
-    if force_full
-        || (options.requested_mode == RequestedExportMode::Custom && !custom_can_lossless_remux)
-    {
-        return build_full(
-            options.quality,
-            options.resolution,
-            &chosen_codec_name,
-            force_full,
-        );
+    if force_full {
+        return build_full("EXACT CUT");
     }
 
-    // Native (or Custom Native lossless remux into compatible container): Copy -> Smart -> Native Full
+    // Copy when both ends are packet-aligned, otherwise smart-render H.264, otherwise full encode.
     let copy_eligible = index.reliable
         && can_copy_codec
         && index.is_copy_eligible_start(in_idx, trust_kf)
@@ -701,12 +525,6 @@ fn plan_export_inner(
             clip_secs,
             &segments,
             ExportMode::Copy,
-            QualityPreset::Native,
-            ResolutionCap::Original,
-            None,
-            None,
-            &video_codec,
-            &video_codec,
             true,
         );
         return ExportPlan {
@@ -716,24 +534,19 @@ fn plan_export_inner(
             container,
             video_encoder: None,
             encoder_args: Vec::new(),
-            quality: QualityPreset::Native,
-            resolution: ResolutionCap::Original,
-            target_fps: None,
-            target_bitrate_kbps: None,
             gif: options.gif.clone(),
             expected_frame_count: (out_idx + 1).saturating_sub(in_idx),
             expected_duration_us: (pts_n - pts_i).max(0),
-            reencoded_duration_us: 0,
             estimated_size_bytes: est_bytes,
-            warnings,
-            ui_label: "Native · Lossless stream copy".into(),
+            ui_label: "LOSSLESS STREAM COPY".into(),
             probe: probe.cloned(),
         };
     }
 
-    // Try Smart Render (re-encode partial ends only, copy middle GOPs untouched)
-    if index.reliable
-        && can_smart_codec
+    // Re-encode the open GOP ends and copy the middle. A single odd timestamp
+    // must not force the whole selection through a full re-encode; pure copy
+    // still requires a reliable index because it slices original packets.
+    if can_smart_codec
         && let Some(k1) = index.first_keyframe_at_or_after(in_idx)
     {
         let out_excl = out_idx + 1;
@@ -750,7 +563,6 @@ fn plan_export_inner(
             && (k2 - k1) >= 10
         {
             let mut segments = Vec::new();
-            let mut reencoded_us = 0i64;
 
             if k1 > in_idx
                 && let Some(head_end) = index.timestamp(k1)
@@ -758,7 +570,6 @@ fn plan_export_inner(
                 let head_end_us = head_end.to_micros();
                 let s = (pts_i - eps).max(0);
                 let e = head_end_us - eps;
-                reencoded_us += (head_end_us - pts_i).max(0);
                 segments.push(ExportSegment {
                     kind: SegmentKind::Reencode,
                     start_frame: in_idx,
@@ -800,7 +611,6 @@ fn plan_export_inner(
                 let tail_start_us = tail_start.to_micros();
                 let s = (tail_start_us - eps).max(0);
                 let e = pts_n - eps;
-                reencoded_us += (pts_n - tail_start_us).max(0);
                 segments.push(ExportSegment {
                     kind: SegmentKind::Reencode,
                     start_frame: k2,
@@ -812,15 +622,7 @@ fn plan_export_inner(
                 });
             }
 
-            let (enc, enc_args) = pick_encoder(
-                encoders,
-                &video_codec,
-                available_hw,
-                QualityPreset::Native,
-                None,
-                true,
-            );
-            let reenc_secs = reencoded_us as f64 / 1_000_000.0;
+            let (enc, enc_args) = pick_encoder(encoders, &video_codec, available_hw, true);
             let mut streams = vec![StreamPlan {
                 map_spec: "0:v:0".into(),
                 kind: "video".into(),
@@ -850,12 +652,6 @@ fn plan_export_inner(
                 clip_secs,
                 &segments,
                 ExportMode::Smart,
-                QualityPreset::Native,
-                ResolutionCap::Original,
-                None,
-                None,
-                &video_codec,
-                &video_codec,
                 container != "webm",
             );
             return ExportPlan {
@@ -865,38 +661,43 @@ fn plan_export_inner(
                 container,
                 video_encoder: Some(enc),
                 encoder_args: enc_args,
-                quality: QualityPreset::Native,
-                resolution: ResolutionCap::Original,
-                target_fps: None,
-                target_bitrate_kbps: None,
                 gif: options.gif.clone(),
                 expected_frame_count: out_excl - in_idx,
                 expected_duration_us: (pts_n - pts_i).max(0),
-                reencoded_duration_us: reencoded_us,
                 estimated_size_bytes: est_bytes,
-                warnings,
-                ui_label: format!("Native · Smart render (~{reenc_secs:.1} s ends)"),
+                ui_label: format!("SMART RENDER · CRF {NATIVE_X264_CRF} EDGES · COPY MIDDLE"),
                 probe: probe.cloned(),
             };
         }
     }
 
-    // Native fallback when cut is inside a single GOP or codec isn't smart-render enabled
-    build_full(
-        QualityPreset::Native,
-        ResolutionCap::Original,
-        &chosen_codec_name,
-        options.requested_mode == RequestedExportMode::Native,
-    )
+    let reason = if !can_smart_codec {
+        codec_label(&video_codec)
+    } else if index.first_keyframe_at_or_after(0).is_none() {
+        "NO KEYFRAMES"
+    } else {
+        "INSIDE ONE GOP"
+    };
+    build_full(reason)
+}
+
+fn codec_label(codec: &str) -> &'static str {
+    match codec.to_ascii_lowercase().as_str() {
+        "h264" | "avc" | "avc1" => "H.264",
+        "hevc" | "h265" | "hvc1" | "hev1" => "H.265",
+        "av1" | "av01" => "AV1",
+        "vp9" | "vp09" => "VP9",
+        "prores" => "PRORES",
+        _ => "THIS CODEC",
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use media_core::{
-        BitrateChoice, CodecCapabilityTable, EncoderProfileTable, ExportOptions, FileFingerprint,
-        FpsChoice, FrameEntry, FrameRef, GifSettings, MediaProbeInfo, Rational, TrimSelection,
-        VideoCodecChoice, VideoStreamInfo,
+        CodecCapabilityTable, EncoderProfileTable, ExportOptions, FileFingerprint, FrameEntry,
+        FrameRef, GifSettings, MediaProbeInfo, Rational, TrimSelection, VideoStreamInfo,
     };
     use std::path::PathBuf;
 
@@ -984,20 +785,9 @@ mod tests {
         }
     }
 
-    fn options(
-        mode: RequestedExportMode,
-        quality: QualityPreset,
-        bitrate: BitrateChoice,
-    ) -> ExportOptions {
+    fn options(mode: RequestedExportMode) -> ExportOptions {
         ExportOptions {
             requested_mode: mode,
-            quality,
-            codec_override: VideoCodecChoice::Auto,
-            resolution: ResolutionCap::Original,
-            fps: FpsChoice::Source,
-            bitrate,
-            container_override: None,
-            copy_audio: false,
             gif: GifSettings::default(),
             output_path: PathBuf::from("out.mp4"),
         }
@@ -1008,14 +798,12 @@ mod tests {
         start: usize,
         end_inclusive: usize,
         mode: RequestedExportMode,
-        quality: QualityPreset,
-        bitrate: BitrateChoice,
     ) -> ExportPlan {
         plan_export(
             &selection(index, start, end_inclusive),
             index,
             Some(&probe()),
-            &options(mode, quality, bitrate),
+            &options(mode),
             &CodecCapabilityTable::default(),
             &EncoderProfileTable::default(),
             &[],
@@ -1025,14 +813,7 @@ mod tests {
     #[test]
     fn copy_estimate_follows_the_selected_packets_not_the_file_average() {
         let index = index_from(&sizes_30(), |_| true, false, true);
-        let quiet = plan(
-            &index,
-            0,
-            4,
-            RequestedExportMode::Native,
-            QualityPreset::Native,
-            BitrateChoice::Auto,
-        );
+        let quiet = plan(&index, 0, 4, RequestedExportMode::Native);
         assert_eq!(quiet.mode, ExportMode::Copy);
         assert!(
             quiet.estimated_size_bytes < 20_000,
@@ -1040,14 +821,7 @@ mod tests {
             quiet.estimated_size_bytes
         );
 
-        let busy = plan(
-            &index,
-            10,
-            19,
-            RequestedExportMode::Native,
-            QualityPreset::Native,
-            BitrateChoice::Auto,
-        );
+        let busy = plan(&index, 10, 19, RequestedExportMode::Native);
         assert_eq!(busy.mode, ExportMode::Copy);
         assert!(
             (190_000..230_000).contains(&busy.estimated_size_bytes),
@@ -1059,16 +833,14 @@ mod tests {
     #[test]
     fn smart_estimate_keeps_copied_gop_bytes() {
         let index = index_from(&sizes_30(), |i| i % 10 == 0, true, true);
-        let plan = plan(
-            &index,
-            5,
-            24,
-            RequestedExportMode::Native,
-            QualityPreset::Native,
-            BitrateChoice::Auto,
-        );
+        let plan = plan(&index, 5, 24, RequestedExportMode::Native);
         assert_eq!(plan.mode, ExportMode::Smart);
         assert!(plan.encoder_args.iter().any(|a| a == "stitchable=1"));
+        assert!(
+            plan.encoder_args
+                .windows(2)
+                .any(|w| w[0] == "-crf" && w[1] == "15")
+        );
         assert!(
             (190_000..250_000).contains(&plan.estimated_size_bytes),
             "smart estimate {}",
@@ -1077,72 +849,30 @@ mod tests {
     }
 
     #[test]
-    fn auto_reencode_is_constant_quality_and_scales_with_the_slice() {
-        let index = index_from(&sizes_30(), |_| true, false, true);
-        let high = plan(
-            &index,
-            10,
-            19,
-            RequestedExportMode::Custom,
-            QualityPreset::High,
-            BitrateChoice::Auto,
-        );
-        assert_eq!(high.mode, ExportMode::Full);
-        assert!(high.target_bitrate_kbps.is_none());
-        assert!(
-            high.encoder_args
-                .windows(2)
-                .any(|w| w[0] == "-crf" && w[1] == "19")
-        );
-        assert!(
-            (140_000..190_000).contains(&high.estimated_size_bytes),
-            "quality estimate {}",
-            high.estimated_size_bytes
-        );
-
-        let native = {
-            let mut unreliable = index.clone();
-            unreliable.reliable = false;
-            plan(
-                &unreliable,
-                10,
-                19,
-                RequestedExportMode::Native,
-                QualityPreset::Native,
-                BitrateChoice::Auto,
-            )
-        };
+    fn full_native_is_constant_quality_of_the_slice() {
+        let index = index_from(&sizes_30(), |i| i == 0, false, true);
+        let native = plan(&index, 10, 19, RequestedExportMode::Native);
         assert_eq!(native.mode, ExportMode::Full);
-        assert!(native.target_bitrate_kbps.is_none());
+        assert!(native.ui_label.contains("INSIDE ONE GOP"));
         assert!(
             native
                 .encoder_args
                 .windows(2)
                 .any(|w| w[0] == "-crf" && w[1] == "15")
         );
+        assert!(!native.encoder_args.iter().any(|a| a == "-b:v"));
+        assert!(
+            (200_000..250_000).contains(&native.estimated_size_bytes),
+            "quality estimate {}",
+            native.estimated_size_bytes
+        );
     }
 
     #[test]
-    fn explicit_bitrate_still_targets_that_rate() {
-        let index = index_from(&sizes_30(), |_| true, false, true);
-        let plan = plan(
-            &index,
-            10,
-            19,
-            RequestedExportMode::Custom,
-            QualityPreset::High,
-            BitrateChoice::Mbps8,
-        );
-        assert_eq!(plan.target_bitrate_kbps, Some(8_000));
-        assert!(
-            plan.encoder_args
-                .windows(2)
-                .any(|w| w[0] == "-b:v" && w[1] == "8000k")
-        );
-        assert!(
-            (300_000..400_000).contains(&plan.estimated_size_bytes),
-            "bitrate estimate {}",
-            plan.estimated_size_bytes
-        );
+    fn odd_timestamps_still_smart_render_when_keyframes_span_the_cut() {
+        let mut index = index_from(&sizes_30(), |i| i % 10 == 0, true, true);
+        index.reliable = false;
+        let plan = plan(&index, 5, 24, RequestedExportMode::Native);
+        assert_eq!(plan.mode, ExportMode::Smart);
     }
 }

@@ -4,11 +4,10 @@ use ffmpeg_worker::{
     discover_tools, execute_export, plan_export,
 };
 use media_core::{
-    BitrateChoice, CodecCapabilityTable, EncoderProfileTable, ExportOptions, ExportPlan,
-    FileFingerprint, FpsChoice, FrameIndex, FrameRef, GifSettings, MediaProbeInfo, PlaybackBackend,
-    PlaybackCommand, PlaybackEvent, PlaybackSnapshot, PlaybackState, QualityPreset,
-    RequestedExportMode, ResolutionCap, SeekMode, StepDirection, TrimSelection, VideoCodecChoice,
-    VideoFitMode,
+    CodecCapabilityTable, EncoderProfileTable, ExportOptions, ExportPlan, FileFingerprint,
+    FrameIndex, FrameRef, GifSettings, MediaProbeInfo, PlaybackBackend, PlaybackCommand,
+    PlaybackEvent, PlaybackSnapshot, PlaybackState, RequestedExportMode, SeekMode, StepDirection,
+    TrimSelection, VideoFitMode,
 };
 use media_index::{build_frame_index, probe_media};
 use media_library::{AppSettings, MediaLibrary, RecentItem, SavedPlaybackPosition};
@@ -108,20 +107,15 @@ pub struct AppState {
     pub trim_mode: bool,
     pub trim_in_idx: usize,
     pub trim_out_idx: usize,
+    /// False until the frame index has placed the handles. Drawing treats this as the whole clip.
+    trim_bounds_set: bool,
     pub cached_plan: Option<ExportPlan>,
     plan_dirty_while_dragging: bool,
     last_plan_recompute: Instant,
 
-    // Save sheet & 3-mode export job (Native / Custom / GIF)
+    // Save sheet & 2-mode export job (Native / GIF)
     pub save_sheet_open: bool,
     pub export_requested_mode: RequestedExportMode,
-    pub export_quality: QualityPreset,
-    pub export_codec: VideoCodecChoice,
-    pub export_resolution: ResolutionCap,
-    pub export_fps: FpsChoice,
-    pub export_bitrate: BitrateChoice,
-    pub export_container_override: String,
-    pub export_copy_audio: bool,
     pub export_gif: GifSettings,
     pub export_output_path: PathBuf,
     pub export_path_custom: bool,
@@ -300,18 +294,12 @@ impl AppState {
             trim_mode: false,
             trim_in_idx: 0,
             trim_out_idx: 0,
+            trim_bounds_set: false,
             cached_plan: None,
             plan_dirty_while_dragging: false,
             last_plan_recompute: now,
             save_sheet_open: false,
             export_requested_mode: RequestedExportMode::Native,
-            export_quality: QualityPreset::High,
-            export_codec: VideoCodecChoice::Auto,
-            export_resolution: ResolutionCap::Original,
-            export_fps: FpsChoice::Source,
-            export_bitrate: BitrateChoice::Auto,
-            export_container_override: String::new(),
-            export_copy_audio: false,
             export_gif: GifSettings::default(),
             export_output_path: PathBuf::new(),
             export_path_custom: false,
@@ -458,6 +446,7 @@ impl AppState {
         self.trim_mode = false;
         self.trim_in_idx = 0;
         self.trim_out_idx = 0;
+        self.trim_bounds_set = false;
         self.cached_plan = None;
         self.save_sheet_open = false;
         self.active_popover = ActivePopover::None;
@@ -828,11 +817,20 @@ impl AppState {
         }
     }
 
+    /// True once the frame index has assigned the in and out handles.
+    pub fn trim_handles_placed(&self) -> bool {
+        self.trim_bounds_set
+    }
+
     /// Returns the active trim range `(in_secs, out_secs)` when indexed.
     pub fn trim_bounds_secs(&self) -> Option<(f64, f64)> {
         let idx = self.current_index.as_ref()?;
         if idx.is_empty() {
             return None;
+        }
+        if !self.trim_bounds_set {
+            let end = idx.exclusive_end(idx.len() - 1)?.to_secs_f64();
+            return Some((idx.timestamp(0)?.to_secs_f64(), end));
         }
         let in_i = self.trim_in_idx.min(idx.len() - 1);
         let out_i = self.trim_out_idx.clamp(in_i, idx.len() - 1);
@@ -1064,11 +1062,20 @@ impl AppState {
     }
 
     pub fn reset_trim_bounds(&mut self) {
-        self.trim_in_idx = 0;
-        self.trim_out_idx = self
+        let last = self
             .current_index
             .as_ref()
-            .map_or(0, |idx| idx.len().saturating_sub(1));
+            .filter(|idx| !idx.is_empty())
+            .map(|idx| idx.len() - 1);
+        let Some(last) = last else {
+            self.trim_in_idx = 0;
+            self.trim_out_idx = 0;
+            self.trim_bounds_set = false;
+            return;
+        };
+        self.trim_in_idx = 0;
+        self.trim_out_idx = last;
+        self.trim_bounds_set = true;
     }
 
     pub fn toggle_trim_mode(&mut self) {
@@ -1103,6 +1110,7 @@ impl AppState {
         if self.trim_out_idx < self.trim_in_idx {
             self.trim_out_idx = self.trim_in_idx;
         }
+        self.trim_bounds_set = true;
         self.recompute_export_plan();
     }
 
@@ -1120,6 +1128,7 @@ impl AppState {
         if self.trim_in_idx > self.trim_out_idx {
             self.trim_in_idx = self.trim_out_idx;
         }
+        self.trim_bounds_set = true;
         self.recompute_export_plan();
     }
 
@@ -1134,6 +1143,7 @@ impl AppState {
         if clamped == self.trim_in_idx {
             return;
         }
+        self.trim_bounds_set = true;
         self.trim_in_idx = clamped;
         self.plan_dirty_while_dragging = true;
         if let Some(ts) = idx.timestamp(clamped) {
@@ -1156,6 +1166,7 @@ impl AppState {
         if clamped == self.trim_out_idx {
             return;
         }
+        self.trim_bounds_set = true;
         self.trim_out_idx = clamped;
         self.plan_dirty_while_dragging = true;
         if let Some(ts) = idx.timestamp(clamped) {
@@ -1199,13 +1210,6 @@ impl AppState {
         }
         if self.export_requested_mode == RequestedExportMode::Gif {
             return "gif".to_string();
-        }
-        if !self.export_container_override.trim().is_empty() {
-            return self
-                .export_container_override
-                .trim()
-                .trim_start_matches('.')
-                .to_ascii_lowercase();
         }
         self.snapshot
             .path
@@ -1365,20 +1369,6 @@ impl AppState {
     fn current_export_options(&self) -> ExportOptions {
         ExportOptions {
             requested_mode: self.export_requested_mode,
-            quality: self.export_quality,
-            codec_override: self.export_codec,
-            resolution: self.export_resolution,
-            fps: self.export_fps,
-            bitrate: self.export_bitrate,
-            container_override: if self.export_container_override.is_empty() {
-                None
-            } else {
-                Some(self.export_container_override.clone())
-            },
-            // Native keeps the original audio. Custom follows the sheet toggle.
-            // WebM still re-encodes to Opus because it cannot hold AAC.
-            copy_audio: self.export_copy_audio
-                || self.export_requested_mode == RequestedExportMode::Native,
             gif: self.export_gif.clone(),
             output_path: self.export_output_path.clone(),
         }
@@ -1408,12 +1398,13 @@ impl AppState {
     fn ensure_valid_trim_bounds(&mut self) {
         if let Some(idx) = &self.current_index
             && !idx.is_empty()
-            && (self.trim_out_idx == 0
+            && (!self.trim_bounds_set
                 || self.trim_out_idx >= idx.len()
                 || self.trim_in_idx > self.trim_out_idx)
         {
             self.trim_in_idx = 0;
             self.trim_out_idx = idx.len() - 1;
+            self.trim_bounds_set = true;
         }
     }
 
@@ -1607,7 +1598,11 @@ impl AppState {
                                 let _ = lib.cache_frame_index(&path, fingerprint, &idx);
                             }
                             self.current_index = Some(idx);
-                            self.reset_trim_bounds();
+                            if !self.trim_bounds_set {
+                                self.reset_trim_bounds();
+                            } else {
+                                self.ensure_valid_trim_bounds();
+                            }
                             self.recompute_export_plan();
                         } else if let Some(err) = error {
                             tracing::warn!("Frame indexing failed: {err}");
@@ -1814,7 +1809,7 @@ impl AppState {
         self.sheet_t = move_linear(self.sheet_t, sheet_target, dt_secs / sheet_dur);
         self.sheet_alpha = smoothstep(self.sheet_t);
 
-        // Export mode tab switch (NATIVE | CUSTOM | GIF) smooth 140 ms content fade/settle
+        // Export mode tab switch (NATIVE | GIF) smooth 140 ms content fade/settle
         if self.export_requested_mode != self.last_export_mode {
             self.last_export_mode = self.export_requested_mode;
             self.export_tab_t = 0.0;

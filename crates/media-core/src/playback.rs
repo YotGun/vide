@@ -38,13 +38,23 @@ pub enum VideoFitMode {
 
 #[derive(Debug, Clone)]
 pub enum PlaybackCommand {
-    Open { path: PathBuf, start_paused: bool, start_secs: Option<f64> },
+    Open {
+        path: PathBuf,
+        start_paused: bool,
+        start_secs: Option<f64>,
+    },
     Play,
     Pause,
     TogglePause,
     Stop,
-    Seek { target_secs: f64, mode: SeekMode },
-    SeekRelative { delta_secs: f64, mode: SeekMode },
+    Seek {
+        target_secs: f64,
+        mode: SeekMode,
+    },
+    SeekRelative {
+        delta_secs: f64,
+        mode: SeekMode,
+    },
     StepFrame(StepDirection),
     SetVolume(f64), // 0.0..=150.0
     SetMute(bool),
@@ -61,17 +71,29 @@ pub enum PlaybackCommand {
 
 #[derive(Debug, Clone)]
 pub enum PlaybackEvent {
-    Opened { path: PathBuf, title: String },
+    Opened {
+        path: PathBuf,
+        title: String,
+    },
     Position(f64),
     Duration(f64),
     StateChanged(PlaybackState),
     Buffering(bool),
     TracksChanged(Vec<TrackInfo>),
     ChaptersChanged(Vec<ChapterInfo>),
-    VideoDimensions { width: u32, height: u32 },
+    VideoDimensions {
+        width: u32,
+        height: u32,
+    },
     /// Emitted when a decoded frame is presented (ties on-screen frame to FrameIndex).
-    FrameDisplayed { pts_secs: f64 },
-    ActiveDecoder { hwdec: String, video_codec: String, audio_codec: String },
+    FrameDisplayed {
+        pts_secs: f64,
+    },
+    ActiveDecoder {
+        hwdec: String,
+        video_codec: String,
+        audio_codec: String,
+    },
     EndOfStream,
     Warning(String),
     Error(String),

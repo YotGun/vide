@@ -9,7 +9,8 @@ fn main() {
             res.set("ProductName", "vide");
             res.set("FileDescription", "vide");
             res.set("OriginalFilename", "vide.exe");
-            res.compile().expect("failed to compile Windows icon resource");
+            res.compile()
+                .expect("failed to compile Windows icon resource");
         }
     }
 }

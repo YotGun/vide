@@ -43,218 +43,34 @@ pub enum ExportMode {
     Gif,
 }
 
-/// User-facing 3-mode export selector: Native, Custom, or GIF.
+/// User-facing export selector: Native or GIF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RequestedExportMode {
-    /// Exact frame-accurate cut preserving original quality/format (Copy -> Smart -> Near-Native match).
+    /// Exact frame cut. Stream-copy, smart-render, or a full constant-quality re-encode.
     #[default]
     Native,
-    /// Custom re-encode with quality preset, container, resolution, and audio options.
-    Custom,
-    /// High-quality palette-optimized animated GIF export.
+    /// Palette-optimized animated GIF.
     Gif,
 }
 
-/// Quality presets inside Custom mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum QualityPreset {
-    Native,
-    #[default]
-    High,
-    Medium,
-    Low,
-}
-
-impl QualityPreset {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Native => "Native",
-            Self::High => "High",
-            Self::Medium => "Medium",
-            Self::Low => "Low",
-        }
-    }
-
-    /// CRF value for libx264 (lower = higher quality).
-    pub fn x264_crf(self) -> u8 {
-        match self {
-            Self::Native => 15,
-            Self::High => 19,
-            Self::Medium => 23,
-            Self::Low => 28,
-        }
-    }
-
-    /// Constant quality value for NVENC CQ, Intel ICQ, and AMF CQP.
-    /// Lower is higher quality.
-    pub fn hw_cq(self) -> u8 {
-        match self {
-            Self::Native => 16,
-            Self::High => 20,
-            Self::Medium => 25,
-            Self::Low => 30,
-        }
-    }
-
-    /// AMF QVBR quality level. Higher is higher quality (1 worst, 51 best).
-    /// 23 is AMD's "barely visible artifacts" default; Native sits well above that.
-    pub fn amf_qvbr_level(self) -> u8 {
-        match self {
-            Self::Native => 46,
-            Self::High => 38,
-            Self::Medium => 28,
-            Self::Low => 20,
-        }
-    }
-
-    /// AMF AV1 CQP index on the 0–255 scale (AVC/HEVC CQP uses [`Self::hw_cq`]).
-    pub fn amf_av1_cqp(self) -> u8 {
-        match self {
-            Self::Native => 64,
-            Self::High => 88,
-            Self::Medium => 120,
-            Self::Low => 156,
-        }
-    }
-
-    pub fn audio_bitrate(self) -> &'static str {
-        match self {
-            Self::Native => "256k",
-            Self::High => "192k",
-            Self::Medium => "160k",
-            Self::Low => "128k",
-        }
-    }
-}
-
-/// Target video codec selector for Custom exports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum VideoCodecChoice {
-    #[default]
-    Auto,
-    H264,
-    Hevc,
-    Av1,
-    Vp9,
-}
-
-impl VideoCodecChoice {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "AUTO",
-            Self::H264 => "H.264",
-            Self::Hevc => "H.265",
-            Self::Av1 => "AV1",
-            Self::Vp9 => "VP9",
-        }
-    }
-
-    pub fn codec_name(self) -> Option<&'static str> {
-        match self {
-            Self::Auto => None,
-            Self::H264 => Some("h264"),
-            Self::Hevc => Some("hevc"),
-            Self::Av1 => Some("av1"),
-            Self::Vp9 => Some("vp9"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum ResolutionCap {
-    #[default]
-    Original,
-    P1080,
-    P720,
-    P480,
-}
-
-impl ResolutionCap {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Original => "Original",
-            Self::P1080 => "1080p",
-            Self::P720 => "720p",
-            Self::P480 => "480p",
-        }
-    }
-
-    pub fn max_height(self) -> Option<u32> {
-        match self {
-            Self::Original => None,
-            Self::P1080 => Some(1080),
-            Self::P720 => Some(720),
-            Self::P480 => Some(480),
-        }
-    }
-}
-
-/// Target frame rate selector for Custom exports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum FpsChoice {
-    #[default]
-    Source,
-    Fps60,
-    Fps30,
-    Fps24,
-}
-
-impl FpsChoice {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Source => "SOURCE",
-            Self::Fps60 => "60",
-            Self::Fps30 => "30",
-            Self::Fps24 => "24",
-        }
-    }
-
-    pub fn fps(self) -> Option<u32> {
-        match self {
-            Self::Source => None,
-            Self::Fps60 => Some(60),
-            Self::Fps30 => Some(30),
-            Self::Fps24 => Some(24),
-        }
-    }
-}
-
-/// Target video bitrate selector for Custom exports.
-/// `Auto` leaves rate control to the encoder's constant-quality mode (CRF, CQ, QVBR, ICQ).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum BitrateChoice {
-    #[default]
-    Auto,
-    Mbps25,
-    Mbps15,
-    Mbps8,
-    Mbps4,
-    Mbps2,
-}
-
-impl BitrateChoice {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "AUTO",
-            Self::Mbps25 => "25M",
-            Self::Mbps15 => "15M",
-            Self::Mbps8 => "8M",
-            Self::Mbps4 => "4M",
-            Self::Mbps2 => "2M",
-        }
-    }
-
-    pub fn kbps(self) -> Option<u32> {
-        match self {
-            Self::Auto => None,
-            Self::Mbps25 => Some(25_000),
-            Self::Mbps15 => Some(15_000),
-            Self::Mbps8 => Some(8_000),
-            Self::Mbps4 => Some(4_000),
-            Self::Mbps2 => Some(2_000),
-        }
-    }
-}
+/// x264 CRF for re-encoded GOP edges and full fallbacks. Lower is higher quality.
+pub const NATIVE_X264_CRF: u8 = 15;
+/// x265 sits a couple of CRF points higher than x264 for similar visual quality.
+pub const NATIVE_X265_CRF: u8 = 17;
+pub const NATIVE_VP9_CRF: u8 = 19;
+/// SVT-AV1 CRF. Preset 8 is the speed/quality balance used for full encodes.
+pub const NATIVE_SVT_CRF: u8 = 18;
+/// NVENC CQ, Intel ICQ, and AMF CQP. Lower is higher quality.
+pub const NATIVE_HW_CQ: u8 = 16;
+/// AMF QVBR level. Higher is higher quality (1 worst, 51 best).
+pub const NATIVE_AMF_QVBR: u8 = 46;
+/// AMF AV1 CQP on the 0–255 scale.
+pub const NATIVE_AMF_AV1_CQP: u8 = 64;
+pub const NATIVE_MF_QUALITY: &str = "92";
+/// Opus bitrate used only when the container cannot keep the original audio (WebM).
+pub const NATIVE_AUDIO_BITRATE: &str = "256k";
+/// Re-encoded bytes relative to the source packets of those same frames.
+pub const NATIVE_REENCODE_SIZE_FACTOR: f64 = 1.08;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GifDither {
@@ -310,16 +126,6 @@ impl Default for GifSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub requested_mode: RequestedExportMode,
-    pub quality: QualityPreset,
-    #[serde(default)]
-    pub codec_override: VideoCodecChoice,
-    pub resolution: ResolutionCap,
-    #[serde(default)]
-    pub fps: FpsChoice,
-    #[serde(default)]
-    pub bitrate: BitrateChoice,
-    pub container_override: Option<String>,
-    pub copy_audio: bool,
     pub gif: GifSettings,
     pub output_path: PathBuf,
 }
@@ -362,11 +168,6 @@ pub struct StreamPlan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlanWarning {
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportPlan {
     pub mode: ExportMode,
     pub segments: Vec<ExportSegment>,
@@ -374,58 +175,17 @@ pub struct ExportPlan {
     pub container: String,
     pub video_encoder: Option<String>,
     pub encoder_args: Vec<String>,
-    pub quality: QualityPreset,
-    pub resolution: ResolutionCap,
-    #[serde(default)]
-    pub target_fps: Option<u32>,
-    #[serde(default)]
-    pub target_bitrate_kbps: Option<u32>,
     pub gif: GifSettings,
     pub expected_frame_count: usize,
     pub expected_duration_us: i64,
-    pub reencoded_duration_us: i64,
     pub estimated_size_bytes: u64,
-    pub warnings: Vec<PlanWarning>,
     pub ui_label: String,
     pub probe: Option<MediaProbeInfo>,
 }
 
 impl ExportPlan {
-    pub fn is_exact(&self) -> bool {
-        true
-    }
-
     pub fn formatted_estimated_size(&self) -> String {
         format_bytes_human(self.estimated_size_bytes)
-    }
-
-    /// Short rate-control token for the export sheet (`CRF 15`, `CQ 16`, `QVBR 46`, `8.0M`).
-    pub fn rate_control_label(&self) -> Option<String> {
-        if let Some(kbps) = self.target_bitrate_kbps {
-            return Some(format!("{:.1}M", kbps as f64 / 1000.0));
-        }
-        let args = &self.encoder_args;
-        let mut i = 0;
-        while i < args.len() {
-            let label = match args[i].as_str() {
-                "-crf" => args.get(i + 1).map(|v| format!("CRF {v}")),
-                "-cq" => args.get(i + 1).map(|v| format!("CQ {v}")),
-                "-global_quality" => args.get(i + 1).map(|v| format!("ICQ {v}")),
-                "-qvbr_quality_level" => args.get(i + 1).map(|v| format!("QVBR {v}")),
-                "-qp_i" => args.get(i + 1).map(|v| format!("CQP {v}")),
-                _ => None,
-            };
-            if label.is_some() {
-                return label;
-            }
-            i += 1;
-        }
-        if args.iter().any(|a| a == "-rate_control")
-            && let Some(pos) = args.iter().position(|a| a == "-quality")
-        {
-            return args.get(pos + 1).map(|v| format!("Q {v}"));
-        }
-        None
     }
 }
 

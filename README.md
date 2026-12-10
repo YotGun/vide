@@ -40,9 +40,8 @@ Prebuilt Windows binaries are published on the [GitHub Releases](https://github.
 - **Tactile Editorial HUD** — Sharp monochrome surfaces, crisp cobalt accents, ArtCraft white-hover button inversions, subtle delayed (750 ms) monospace tooltips, smooth enter/exit animations across overlays, and click-anywhere-to-hide playback controls that fade back in on mouse movement.
 - **Effortless Folder Navigation** — Opening any video automatically indexes sibling media files in natural Windows Explorer order (`clip2.mp4` before `clip10.mp4`) with live folder watching. Side navigation arrows stay hidden until opening/switching files or approaching the screen edges.
 - **Frame-Exact Inline Trimming** — Press `T` (or click the scissors icon) to morph smoothly into the precision Trim timeline with single-frame stepping (`,` / `.`), `SET IN` / `SET OUT` markers (`I` / `O`), live handle timestamp readouts, and per-file session trim memory.
-- **3-Mode Export Sheet (`NATIVE` | `CUSTOM` | `GIF`)**
-  - **Native**: Exact frame cut. Lossless stream copy when the cut lands on keyframe boundaries, smart-render for H.264 (re-encode only the open GOP ends, copy the middle), otherwise a constant-quality re-encode (x264/x265 CRF, NVENC CQ, AMD QVBR, Intel ICQ) with software fallback. Original audio is kept when the container can hold it. The size estimate uses the packets in the selection, not the whole file's average bitrate.
-  - **Custom**: Constant-quality `NATIVE`, `HIGH`, `MEDIUM`, and `LOW` presets (not a bitrate target); explicit codec selection (`AUTO`, `H.264`, `H.265`, `AV1`, `VP9`) with hardware acceleration (`NVENC`, `QSV`, `AMF`, `MediaFoundation`) + software fallbacks; resolution caps (`Original`, `1080p`, `720p`, `480p`); container formats (`Source`, `MP4`, `MKV`, `MOV`, `WEBM`); optional original audio passthrough; and a live size estimate.
+- **2-Mode Export Sheet (`NATIVE` | `GIF`)**
+  - **Native**: Exact frame cut of the original codec. Lossless stream copy when the cut lands on keyframe boundaries. Smart render for H.264 only: the open GOP ends are re-encoded at x264 CRF 15 and the middle is copied. Every other cut is a full constant-quality re-encode of the same codec (x264 CRF 15, x265 CRF 17, VP9 CRF 19, NVENC CQ 16, AMD QVBR 46, Intel ICQ 16) with software fallback. Original audio is copied unless the container is WebM, which uses Opus. The size estimate uses the packets in the selection.
   - **GIF**: Two-pass `palettegen` + `paletteuse` export with customizable FPS, width, palette color count, dithering (`Floyd`, `Sierra`, `Bayer`, `None`), and looping.
 - **Inline Video Renaming & Persistence** — Click any playing video's title in the HUD to smoothly reveal an inline rename field that safely renames the file on disk (releasing and restoring the Windows `libmpv` handle automatically). Resume positions, recent files, cached frame indexes, and hardware encoder probes persist in a local SQLite database.
 
@@ -59,7 +58,7 @@ Prebuilt Windows binaries are published on the [GitHub Releases](https://github.
 ### Frame-Exact Trim Timeline
 ![vide trim mode](docs/screenshots/trim-mode.png)
 
-### 3-Mode Export Sheet (`NATIVE` | `CUSTOM` | `GIF`)
+### Native / GIF Export Sheet
 ![vide export sheet](docs/screenshots/export-sheet.png)
 
 ---
@@ -149,7 +148,7 @@ cargo packager -c Packager.toml
 cargo test --workspace
 ```
 
-The workspace test suite covers rational timestamp arithmetic, keyframe/index lookup, natural folder sorting & wrapping, `libmpv` dynamic loading (`mpv_smoke`), and an end-to-end FFmpeg frame-identity round-trip test (`frame_identity`) verifying Native Copy, Smart Render, Custom Re-encode, and GIF output.
+The workspace test suite covers rational timestamp arithmetic, keyframe/index lookup, natural folder sorting & wrapping, `libmpv` dynamic loading (`mpv_smoke`), and an end-to-end FFmpeg frame-identity round-trip test (`frame_identity`) verifying Native copy, smart render, full re-encode, and GIF output.
 
 ---
 
@@ -163,7 +162,7 @@ crates/
 ├── media-index     # Streaming cancellable ffprobe packet indexer & stream prober
 ├── navigation      # Implicit folder playlist, Explorer natural sort, debounced notify folder watcher
 ├── media-library   # Bundled SQLite store (resume positions, recents, cached frame indexes, settings, HW encoders)
-├── ffmpeg-worker   # Tool discovery, HW encoder probing, 3-mode export planner, atomic Copy/Smart/Full/GIF executor
+├── ffmpeg-worker   # Tool discovery, HW encoder probing, Native/GIF export planner, atomic Copy/Smart/Full/GIF executor
 ├── playback-mpv    # Dynamic libmpv-2.dll loader, lock-free position reads, coalesced seeking, OpenGL FBO renderer
 └── vide            # Desktop GUI shell (winit + glutin + glow + egui), Win32 DWM/aspect-lock, ArtCraft HUD
 ```

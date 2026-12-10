@@ -17,8 +17,16 @@ pub struct ToolPaths {
 /// Discover bundled runtime binaries relative to the app first, then workspace `runtime/`,
 /// then system PATH (Design Doc Section 14).
 pub fn discover_tools() -> ToolPaths {
-    let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    let ffprobe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+    let ffmpeg_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let ffprobe_name = if cfg!(windows) {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
     let libmpv_names: &[&str] = if cfg!(windows) {
         &["libmpv-2.dll", "mpv-2.dll", "mpv-1.dll"]
     } else if cfg!(target_os = "macos") {

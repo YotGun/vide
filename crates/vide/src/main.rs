@@ -340,7 +340,9 @@ impl VideApp {
 
     fn render_frame(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last_frame_time).as_secs_f32().clamp(0.001, 0.08);
+        let dt = (now - self.last_frame_time)
+            .as_secs_f32()
+            .clamp(0.001, 0.08);
         self.last_frame_time = now;
 
         if !self.dropped_batch.is_empty()
@@ -454,10 +456,8 @@ impl VideApp {
         }
         // Keep OpenGL swapchain surface strictly synced to actual physical pixels (guards maximize/FS transitions!)
         if self.surface_size != (phys.width, phys.height)
-            && let (Some(nw), Some(nh)) = (
-                NonZeroU32::new(phys.width),
-                NonZeroU32::new(phys.height),
-            )
+            && let (Some(nw), Some(nh)) =
+                (NonZeroU32::new(phys.width), NonZeroU32::new(phys.height))
         {
             rt.gl_surface.resize(&rt.gl_context, nw, nh);
             self.surface_size = (phys.width, phys.height);
@@ -487,8 +487,7 @@ impl VideApp {
                 rt.video_fbo.valid = true;
                 rendered_new_video = mpv_updated;
             }
-            if rendered_new_video
-                && (self.state.loading_from_landing || self.state.switching_video)
+            if rendered_new_video && (self.state.loading_from_landing || self.state.switching_video)
             {
                 self.state.notify_video_frame_rendered();
                 if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
@@ -573,9 +572,7 @@ impl VideApp {
         );
 
         let _ = rt.gl_surface.swap_buffers(&rt.gl_context);
-        if rendered_new_video
-            && let Some(backend) = &self.state.backend
-        {
+        if rendered_new_video && let Some(backend) = &self.state.backend {
             backend.report_swap();
         }
 
@@ -933,17 +930,16 @@ impl ApplicationHandler<UserEvent> for VideApp {
 
         // Determine the shortest requested wait interval from app animations, egui transitions,
         // drag-drop batching, or active playback — sleeping completely (`Wait`) when idle!
-        let mut wait_dur: Option<Duration> = if self.fs_phase != FsPhase::Idle
-            || self.state.req_toggle_fullscreen
-        {
-            Some(Duration::from_millis(8))
-        } else {
-            match self.state.repaint_hint() {
-                RepaintHint::HighRefresh => Some(Duration::from_millis(8)),
-                RepaintHint::Timed(d) => Some(d),
-                RepaintHint::Idle => None,
-            }
-        };
+        let mut wait_dur: Option<Duration> =
+            if self.fs_phase != FsPhase::Idle || self.state.req_toggle_fullscreen {
+                Some(Duration::from_millis(8))
+            } else {
+                match self.state.repaint_hint() {
+                    RepaintHint::HighRefresh => Some(Duration::from_millis(8)),
+                    RepaintHint::Timed(d) => Some(d),
+                    RepaintHint::Idle => None,
+                }
+            };
 
         if !self.dropped_batch.is_empty() {
             let d = Duration::from_millis(20);
@@ -961,9 +957,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 if elapsed >= dur {
                     rt.window.request_redraw();
                 } else {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(
-                        self.last_frame_time + dur,
-                    ));
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_frame_time + dur));
                 }
             }
             None => {
@@ -980,8 +974,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 

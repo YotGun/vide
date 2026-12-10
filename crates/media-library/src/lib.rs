@@ -342,8 +342,8 @@ impl MediaLibrary {
             return Ok(None);
         }
         let parsed: FrameIndex = serde_json::from_str(&json)?;
-        // Version 2 stores per-frame packet sizes used for export size estimates.
-        if parsed.version < 2 {
+        // Version 3 corrects keyframe flags. Version 2 stored the packet size in that column.
+        if parsed.version < 3 {
             return Ok(None);
         }
         Ok(Some(parsed))

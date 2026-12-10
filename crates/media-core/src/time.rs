@@ -144,7 +144,8 @@ impl MediaTimestamp {
 impl PartialEq for MediaTimestamp {
     fn eq(&self, other: &Self) -> bool {
         let lhs = (self.pts as i128) * (self.time_base.num as i128) * (other.time_base.den as i128);
-        let rhs = (other.pts as i128) * (other.time_base.num as i128) * (self.time_base.den as i128);
+        let rhs =
+            (other.pts as i128) * (other.time_base.num as i128) * (self.time_base.den as i128);
         lhs == rhs
     }
 }
@@ -160,7 +161,8 @@ impl PartialOrd for MediaTimestamp {
 impl Ord for MediaTimestamp {
     fn cmp(&self, other: &Self) -> Ordering {
         let lhs = (self.pts as i128) * (self.time_base.num as i128) * (other.time_base.den as i128);
-        let rhs = (other.pts as i128) * (other.time_base.num as i128) * (self.time_base.den as i128);
+        let rhs =
+            (other.pts as i128) * (other.time_base.num as i128) * (self.time_base.den as i128);
         lhs.cmp(&rhs)
     }
 }

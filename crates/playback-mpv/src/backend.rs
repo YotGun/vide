@@ -463,6 +463,9 @@ impl PlaybackBackend for MpvBackend {
                     snap.duration_secs = 0.0;
                     snap.video_width = 0;
                     snap.video_height = 0;
+                    snap.video_codec.clear();
+                    snap.audio_codec.clear();
+                    snap.active_hwdec.clear();
                     snap.tracks.clear();
                     snap.chapters.clear();
                 }
@@ -675,6 +678,49 @@ fn set_opt(api: &MpvApi, handle: *mut mpv_handle, k: &str, v: &str) {
     }
 }
 
+fn refresh_displayed_video(
+    api: &MpvApi,
+    handle: *mut mpv_handle,
+    snapshot: &RwLock<PlaybackSnapshot>,
+    snapshot_version: &AtomicU64,
+    event_tx: &Sender<PlaybackEvent>,
+) {
+    let width = get_prop_string(api, handle, "dwidth").and_then(|s| s.parse::<u32>().ok());
+    let height = get_prop_string(api, handle, "dheight").and_then(|s| s.parse::<u32>().ok());
+    let codec = get_prop_string(api, handle, "video-codec").unwrap_or_default();
+    let audio = get_prop_string(api, handle, "audio-codec-name").unwrap_or_default();
+    let hwdec = get_prop_string(api, handle, "hwdec-current").unwrap_or_default();
+
+    let mut snap = snapshot.write();
+    if let Some(w) = width.filter(|w| *w > 0) {
+        snap.video_width = w;
+    }
+    if let Some(h) = height.filter(|h| *h > 0) {
+        snap.video_height = h;
+    }
+    if !codec.is_empty() {
+        snap.video_codec = codec;
+    }
+    if !audio.is_empty() {
+        snap.audio_codec = audio;
+    }
+    if !hwdec.is_empty() {
+        snap.active_hwdec = hwdec;
+    }
+    let (w, h) = (snap.video_width, snap.video_height);
+    let ev = PlaybackEvent::ActiveDecoder {
+        hwdec: snap.active_hwdec.clone(),
+        video_codec: snap.video_codec.clone(),
+        audio_codec: snap.audio_codec.clone(),
+    };
+    drop(snap);
+    snapshot_version.fetch_add(1, Ordering::Release);
+    if w > 0 && h > 0 {
+        let _ = event_tx.try_send(PlaybackEvent::VideoDimensions { width: w, height: h });
+    }
+    let _ = event_tx.try_send(ev);
+}
+
 fn observe(api: &MpvApi, handle: *mut mpv_handle, id: u64, name: &str, fmt: c_int) {
     let cn = CString::new(name).unwrap();
     unsafe {
@@ -768,6 +814,7 @@ fn run_event_loop(
             MPV_EVENT_FILE_LOADED => {
                 refresh_tracks(&api, handle.0, &snapshot, &snapshot_version, &event_tx);
                 refresh_chapters(&api, handle.0, &snapshot, &snapshot_version, &event_tx);
+                refresh_displayed_video(&api, handle.0, &snapshot, &snapshot_version, &event_tx);
                 let paused = get_prop_string(&api, handle.0, "pause")
                     .as_deref()
                     .is_some_and(|s| s == "yes");
@@ -786,6 +833,7 @@ fn run_event_loop(
             }
             MPV_EVENT_PLAYBACK_RESTART => {
                 flush_pending(&api);
+                refresh_displayed_video(&api, handle.0, &snapshot, &snapshot_version, &event_tx);
                 let paused = get_prop_string(&api, handle.0, "pause")
                     .as_deref()
                     .is_some_and(|s| s == "yes");
@@ -814,15 +862,7 @@ fn run_event_loop(
                 }
             }
             MPV_EVENT_VIDEO_RECONFIG => {
-                let snap = snapshot.read();
-                let (w, h) = (snap.video_width, snap.video_height);
-                drop(snap);
-                if w > 0 && h > 0 {
-                    let _ = event_tx.try_send(PlaybackEvent::VideoDimensions {
-                        width: w,
-                        height: h,
-                    });
-                }
+                refresh_displayed_video(&api, handle.0, &snapshot, &snapshot_version, &event_tx);
             }
             MPV_EVENT_PROPERTY_CHANGE => {
                 if ev.data.is_null() {

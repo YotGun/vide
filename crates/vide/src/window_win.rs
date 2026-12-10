@@ -95,7 +95,8 @@ pub fn configure_borderless_window(window: &Window) {
                 // Apply embedded vide.ico resource (#1 from winresource) to taskbar & Alt+Tab switcher
                 let hinst = GetModuleHandleW(std::ptr::null());
                 let res_id = std::ptr::without_provenance::<u16>(1);
-                let big_icon = LoadImageW(hinst, res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+                let big_icon =
+                    LoadImageW(hinst, res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
                 if !big_icon.is_null() {
                     SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big_icon as isize);
                 }

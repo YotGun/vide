@@ -44,6 +44,74 @@ pub fn safe_input_arg(path: &Path) -> std::ffi::OsString {
     s.to_os_string()
 }
 
+struct ParsedPacket {
+    entry: FrameEntry,
+    pts_missing: bool,
+    dts_differs: bool,
+}
+
+/// ffprobe keeps its usual packet field order and ignores the order in
+/// `-show_entries`. That order is `pts,dts,duration,size,flags`.
+fn parse_packet_csv(rest: &str) -> Option<ParsedPacket> {
+    let mut cols = rest.split(',');
+    let pts_s = cols.next().unwrap_or("").trim();
+    let dts_s = cols.next().unwrap_or("").trim();
+    let dur_s = cols.next().unwrap_or("").trim();
+    let fourth = cols.next().unwrap_or("").trim();
+    let fifth = cols.next().unwrap_or("").trim();
+    let (size_s, flags_s) = if is_packet_flags(fourth) && !is_packet_flags(fifth) {
+        (fifth, fourth)
+    } else {
+        (fourth, fifth)
+    };
+
+    let pts = parse_i64_field(pts_s);
+    let dts = parse_i64_field(dts_s);
+    let pts_missing = pts.is_none();
+    let Some(pts) = pts.or(dts) else {
+        return None;
+    };
+    Some(ParsedPacket {
+        entry: FrameEntry {
+            pts,
+            duration: parse_i64_field(dur_s).filter(|&d| d > 0),
+            keyframe: flags_s.contains('K'),
+            size: parse_size_field(size_s),
+        },
+        pts_missing,
+        dts_differs: dts.is_some_and(|d| d != pts),
+    })
+}
+
+fn is_packet_flags(value: &str) -> bool {
+    let value = value.trim_matches('"');
+    !value.is_empty()
+        && value.len() <= 8
+        && value.chars().all(|c| matches!(c, 'K' | 'D' | 'C' | '_'))
+        && value.contains('_')
+}
+
+fn parse_i64_field(value: &str) -> Option<i64> {
+    let value = value.trim_matches('"');
+    if value.is_empty() || value.eq_ignore_ascii_case("N/A") {
+        None
+    } else {
+        value.parse().ok()
+    }
+}
+
+fn parse_size_field(value: &str) -> u32 {
+    let value = value.trim().trim_matches('"');
+    if let Ok(n) = value.parse::<u32>() {
+        return n;
+    }
+    let digits: String = value
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().unwrap_or(0)
+}
+
 /// Stream-parse all video packet timestamps using `ffprobe` (Design Doc Section 5.2).
 /// Never loads the full stdout into memory and supports cooperative cancellation.
 pub fn build_frame_index(
@@ -101,44 +169,16 @@ pub fn build_frame_index(
         }
         if let Some(rest) = trimmed.strip_prefix("packet,") {
             total_packets += 1;
-            let mut cols = rest.split(',');
-            let pts_s = cols.next().unwrap_or("");
-            let dts_s = cols.next().unwrap_or("");
-            let dur_s = cols.next().unwrap_or("");
-            let flags_s = cols.next().unwrap_or("");
-            let size_s = cols.next().unwrap_or("");
-
-            let pts = pts_s.trim().parse::<i64>().ok();
-            let dts = dts_s.trim().parse::<i64>().ok();
-            let duration = dur_s.trim().parse::<i64>().ok().filter(|&d| d > 0);
-            let keyframe = flags_s.contains('K');
-            let size = size_s.trim().parse::<u32>().unwrap_or(0);
-
-            match pts {
-                Some(p) => {
-                    if let Some(d) = dts
-                        && d != p
-                    {
-                        has_reordering = true;
-                    }
-                    entries.push(FrameEntry {
-                        pts: p,
-                        duration,
-                        keyframe,
-                        size,
-                    });
-                }
-                None => {
+            if let Some(parsed) = parse_packet_csv(rest) {
+                if parsed.pts_missing {
                     missing_pts_count += 1;
-                    if let Some(d) = dts {
-                        entries.push(FrameEntry {
-                            pts: d,
-                            duration,
-                            keyframe,
-                            size,
-                        });
-                    }
                 }
+                if parsed.dts_differs {
+                    has_reordering = true;
+                }
+                entries.push(parsed.entry);
+            } else {
+                missing_pts_count += 1;
             }
         } else if let Some(rest) = trimmed.strip_prefix("stream,") {
             let mut cols = rest.split(',');
@@ -180,7 +220,7 @@ pub fn build_frame_index(
         entries,
         has_reordering,
         reliable,
-        version: 2,
+        version: 3,
     })
 }
 
@@ -446,4 +486,30 @@ struct RawTags {
 #[derive(Deserialize)]
 struct RawSideData {
     rotation: Option<i32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_csv_reads_size_then_flags() {
+        let parsed = parse_packet_csv("0,0,512,1000,K__").expect("packet");
+        assert!(parsed.entry.keyframe);
+        assert_eq!(parsed.entry.size, 1000);
+        assert_eq!(parsed.entry.pts, 0);
+        assert!(!parsed.pts_missing);
+
+        let delta = parse_packet_csv("3600,0,512,800,_").expect("delta");
+        assert!(!delta.entry.keyframe);
+        assert_eq!(delta.entry.size, 800);
+        assert!(delta.dts_differs);
+    }
+
+    #[test]
+    fn packet_csv_still_reads_flags_before_size() {
+        let parsed = parse_packet_csv("0,0,512,K_,2048").expect("packet");
+        assert!(parsed.entry.keyframe);
+        assert_eq!(parsed.entry.size, 2048);
+    }
 }

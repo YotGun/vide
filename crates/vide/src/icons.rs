@@ -22,8 +22,14 @@ pub fn paint_pause(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let w = (size * 0.23).round().max(2.5);
     let h = (size * 0.86).round();
     let gap = (size * 0.16).round().max(2.0);
-    let left = Rect::from_center_size(pos2(snap(center.x - gap - w * 0.5), snap(center.y)), vec2(w, h));
-    let right = Rect::from_center_size(pos2(snap(center.x + gap + w * 0.5), snap(center.y)), vec2(w, h));
+    let left = Rect::from_center_size(
+        pos2(snap(center.x - gap - w * 0.5), snap(center.y)),
+        vec2(w, h),
+    );
+    let right = Rect::from_center_size(
+        pos2(snap(center.x + gap + w * 0.5), snap(center.y)),
+        vec2(w, h),
+    );
     painter.rect_filled(left, 0.0, color);
     painter.rect_filled(right, 0.0, color);
 }
@@ -138,8 +144,16 @@ pub fn paint_volume(
 pub fn paint_scissors(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let s = size * 0.45;
     let stroke = Stroke::new(1.5, color);
-    painter.circle_stroke(pos2(center.x - s * 0.58, center.y - s * 0.48), s * 0.27, stroke);
-    painter.circle_stroke(pos2(center.x - s * 0.58, center.y + s * 0.48), s * 0.27, stroke);
+    painter.circle_stroke(
+        pos2(center.x - s * 0.58, center.y - s * 0.48),
+        s * 0.27,
+        stroke,
+    );
+    painter.circle_stroke(
+        pos2(center.x - s * 0.58, center.y + s * 0.48),
+        s * 0.27,
+        stroke,
+    );
     painter.line_segment(
         [
             pos2(center.x - s * 0.32, center.y - s * 0.35),
@@ -167,20 +181,44 @@ pub fn paint_fullscreen(painter: &Painter, center: Pos2, size: f32, is_fs: bool,
         let tr = pos2(cx + s, cy - s);
         let bl = pos2(cx - s, cy + s);
         let br = pos2(cx + s, cy + s);
-        painter.add(Shape::line(vec![tl + vec2(0.0, arm), tl, tl + vec2(arm, 0.0)], stroke));
-        painter.add(Shape::line(vec![tr + vec2(-arm, 0.0), tr, tr + vec2(0.0, arm)], stroke));
-        painter.add(Shape::line(vec![bl + vec2(0.0, -arm), bl, bl + vec2(arm, 0.0)], stroke));
-        painter.add(Shape::line(vec![br + vec2(-arm, 0.0), br, br + vec2(0.0, -arm)], stroke));
+        painter.add(Shape::line(
+            vec![tl + vec2(0.0, arm), tl, tl + vec2(arm, 0.0)],
+            stroke,
+        ));
+        painter.add(Shape::line(
+            vec![tr + vec2(-arm, 0.0), tr, tr + vec2(0.0, arm)],
+            stroke,
+        ));
+        painter.add(Shape::line(
+            vec![bl + vec2(0.0, -arm), bl, bl + vec2(arm, 0.0)],
+            stroke,
+        ));
+        painter.add(Shape::line(
+            vec![br + vec2(-arm, 0.0), br, br + vec2(0.0, -arm)],
+            stroke,
+        ));
     } else {
         let d = (s * 0.42).round();
         let tl = pos2(cx - d, cy - d);
         let tr = pos2(cx + d, cy - d);
         let bl = pos2(cx - d, cy + d);
         let br = pos2(cx + d, cy + d);
-        painter.add(Shape::line(vec![tl + vec2(-arm, 0.0), tl, tl + vec2(0.0, -arm)], stroke));
-        painter.add(Shape::line(vec![tr + vec2(arm, 0.0), tr, tr + vec2(0.0, -arm)], stroke));
-        painter.add(Shape::line(vec![bl + vec2(-arm, 0.0), bl, bl + vec2(0.0, arm)], stroke));
-        painter.add(Shape::line(vec![br + vec2(arm, 0.0), br, br + vec2(0.0, arm)], stroke));
+        painter.add(Shape::line(
+            vec![tl + vec2(-arm, 0.0), tl, tl + vec2(0.0, -arm)],
+            stroke,
+        ));
+        painter.add(Shape::line(
+            vec![tr + vec2(arm, 0.0), tr, tr + vec2(0.0, -arm)],
+            stroke,
+        ));
+        painter.add(Shape::line(
+            vec![bl + vec2(-arm, 0.0), bl, bl + vec2(0.0, arm)],
+            stroke,
+        ));
+        painter.add(Shape::line(
+            vec![br + vec2(arm, 0.0), br, br + vec2(0.0, arm)],
+            stroke,
+        ));
     }
 }
 
@@ -195,11 +233,17 @@ pub fn paint_subtitles(painter: &Painter, center: Pos2, size: f32, color: Color3
     let y1 = snap(center.y + size * 0.04);
     let y2 = snap(center.y + size * 0.19);
     painter.line_segment(
-        [pos2(snap(center.x - size * 0.27), y1), pos2(snap(center.x + size * 0.27), y1)],
+        [
+            pos2(snap(center.x - size * 0.27), y1),
+            pos2(snap(center.x + size * 0.27), y1),
+        ],
         Stroke::new(1.3, color),
     );
     painter.line_segment(
-        [pos2(snap(center.x - size * 0.27), y2), pos2(snap(center.x + size * 0.10), y2)],
+        [
+            pos2(snap(center.x - size * 0.27), y2),
+            pos2(snap(center.x + size * 0.10), y2),
+        ],
         Stroke::new(1.3, color),
     );
 }
@@ -213,14 +257,21 @@ pub fn paint_sliders(painter: &Painter, center: Pos2, size: f32, color: Color32)
         let y = cy + dy;
         painter.line_segment([pos2(cx - s, y), pos2(cx + s, y)], stroke);
         // Sharp 3x3 architectural tick knob instead of soft dot
-        painter.rect_filled(Rect::from_center_size(pos2(cx + knob_x, y), vec2(3.5, 3.5)), 0.0, color);
+        painter.rect_filled(
+            Rect::from_center_size(pos2(cx + knob_x, y), vec2(3.5, 3.5)),
+            0.0,
+            color,
+        );
     }
 }
 
 pub fn paint_win_minimize(painter: &Painter, center: Pos2, color: Color32) {
     let cx = snap(center.x);
     let cy = snap(center.y) + 0.5;
-    painter.line_segment([pos2(cx - 5.0, cy), pos2(cx + 5.0, cy)], Stroke::new(1.25, color));
+    painter.line_segment(
+        [pos2(cx - 5.0, cy), pos2(cx + 5.0, cy)],
+        Stroke::new(1.25, color),
+    );
 }
 
 pub fn paint_win_maximize(painter: &Painter, center: Pos2, maximized: bool, color: Color32) {
@@ -253,7 +304,10 @@ pub fn paint_win_close(painter: &Painter, center: Pos2, color: Color32) {
 pub fn paint_step_back(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size * 0.38;
     painter.rect_filled(
-        Rect::from_center_size(pos2(snap(center.x - r * 0.68), snap(center.y)), vec2(2.0, (r * 1.48).round())),
+        Rect::from_center_size(
+            pos2(snap(center.x - r * 0.68), snap(center.y)),
+            vec2(2.0, (r * 1.48).round()),
+        ),
         0.0,
         color,
     );
@@ -268,7 +322,10 @@ pub fn paint_step_back(painter: &Painter, center: Pos2, size: f32, color: Color3
 pub fn paint_step_forward(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size * 0.38;
     painter.rect_filled(
-        Rect::from_center_size(pos2(snap(center.x + r * 0.68), snap(center.y)), vec2(2.0, (r * 1.48).round())),
+        Rect::from_center_size(
+            pos2(snap(center.x + r * 0.68), snap(center.y)),
+            vec2(2.0, (r * 1.48).round()),
+        ),
         0.0,
         color,
     );
@@ -383,7 +440,11 @@ pub fn paint_vide_logo(
     // Vertical spine
     painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x + t, y1)), 0.0, ink);
     // Top bar
-    painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x + ew, y0 + t)), 0.0, ink);
+    painter.rect_filled(
+        Rect::from_min_max(pos2(x, y0), pos2(x + ew, y0 + t)),
+        0.0,
+        ink,
+    );
     // Middle bar (slightly recessed for Swiss editorial tension)
     painter.rect_filled(
         Rect::from_min_max(pos2(x, mid_y), pos2(x + (ew * 0.80).round(), mid_y + t)),
@@ -391,7 +452,11 @@ pub fn paint_vide_logo(
         ink,
     );
     // Bottom bar
-    painter.rect_filled(Rect::from_min_max(pos2(x, y1 - t), pos2(x + ew, y1)), 0.0, ink);
+    painter.rect_filled(
+        Rect::from_min_max(pos2(x, y1 - t), pos2(x + ew, y1)),
+        0.0,
+        ink,
+    );
     x += ew;
 
     // --- Cobalt geometric signature mark (baseline square) ---
@@ -412,7 +477,10 @@ fn paint_arc(painter: &Painter, center: Pos2, radius: f32, a0: f32, a1: f32, str
     for i in 0..=STEPS {
         let t = i as f32 / STEPS as f32;
         let a = a0 + (a1 - a0) * t;
-        pts.push(pos2(center.x + a.cos() * radius, center.y + a.sin() * radius));
+        pts.push(pos2(
+            center.x + a.cos() * radius,
+            center.y + a.sin() * radius,
+        ));
     }
     painter.add(Shape::line(pts, stroke));
 }

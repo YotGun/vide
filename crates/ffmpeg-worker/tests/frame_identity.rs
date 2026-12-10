@@ -1,8 +1,7 @@
 use ffmpeg_worker::{discover_tools, execute_export, plan_export, verify_frame_identity};
 use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportMode, ExportOptions, FileFingerprint,
-    FrameRef, GifDither, GifSettings, QualityPreset, RequestedExportMode, ResolutionCap,
-    TrimSelection, VideoCodecChoice,
+    FrameRef, GifDither, GifSettings, RequestedExportMode, TrimSelection,
 };
 use media_index::{build_frame_index, probe_media};
 use std::path::{Path, PathBuf};
@@ -76,20 +75,13 @@ fn make_selection(
 fn base_options(mode: RequestedExportMode, out: PathBuf) -> ExportOptions {
     ExportOptions {
         requested_mode: mode,
-        quality: QualityPreset::High,
-        codec_override: VideoCodecChoice::Auto,
-        resolution: ResolutionCap::Original,
-        fps: media_core::FpsChoice::Source,
-        bitrate: media_core::BitrateChoice::Auto,
-        container_override: None,
-        copy_audio: false,
         gif: GifSettings::default(),
         output_path: out,
     }
 }
 
 #[test]
-fn frame_identity_round_trip_native_custom_and_gif() {
+fn frame_identity_round_trip_native_and_gif() {
     let tools = discover_tools();
     let ffmpeg = tools
         .ffmpeg
@@ -98,10 +90,8 @@ fn frame_identity_round_trip_native_custom_and_gif() {
         .ffprobe
         .expect("ffprobe binary must be present in runtime/ or PATH");
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "vide_frame_identity_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("vide_frame_identity_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -122,7 +112,15 @@ fn frame_identity_round_trip_native_custom_and_gif() {
     let sel_copy = make_selection(&src, &index, 30, 89);
     let out_copy = tmp_dir.join("out_copy.mp4");
     let opts_copy = base_options(RequestedExportMode::Native, out_copy.clone());
-    let plan_copy = plan_export(&sel_copy, &index, Some(&probe), &opts_copy, &caps, &encs, &hw);
+    let plan_copy = plan_export(
+        &sel_copy,
+        &index,
+        Some(&probe),
+        &opts_copy,
+        &caps,
+        &encs,
+        &hw,
+    );
     assert_eq!(plan_copy.mode, ExportMode::Copy);
     let res_copy = execute_export(
         &ffmpeg,
@@ -147,7 +145,15 @@ fn frame_identity_round_trip_native_custom_and_gif() {
     let sel_smart = make_selection(&src, &index, 17, 104);
     let out_smart = tmp_dir.join("out_smart.mp4");
     let opts_smart = base_options(RequestedExportMode::Native, out_smart.clone());
-    let plan_smart = plan_export(&sel_smart, &index, Some(&probe), &opts_smart, &caps, &encs, &hw);
+    let plan_smart = plan_export(
+        &sel_smart,
+        &index,
+        Some(&probe),
+        &opts_smart,
+        &caps,
+        &encs,
+        &hw,
+    );
     assert_eq!(plan_smart.mode, ExportMode::Smart);
     let res_smart = execute_export(
         &ffmpeg,
@@ -166,34 +172,49 @@ fn frame_identity_round_trip_native_custom_and_gif() {
     assert_eq!(res_smart.frame_count, 88);
     let rep_smart = verify_frame_identity(&ffmpeg, &ffprobe, &src, &out_smart, &index, 17, 104)
         .expect("verify smart failed");
-    assert!(rep_smart.passed, "Smart frame identity failed: {rep_smart:?}");
+    assert!(
+        rep_smart.passed,
+        "Smart frame identity failed: {rep_smart:?}"
+    );
 
-    // 3. Custom mode (Medium preset, exact frame count) on [42, 57]
-    let sel_custom = make_selection(&src, &index, 42, 57);
-    let out_custom = tmp_dir.join("out_custom.mp4");
-    let mut opts_custom = base_options(RequestedExportMode::Custom, out_custom.clone());
-    opts_custom.quality = QualityPreset::Medium;
-    let plan_custom =
-        plan_export(&sel_custom, &index, Some(&probe), &opts_custom, &caps, &encs, &hw);
-    assert_eq!(plan_custom.mode, ExportMode::Full);
-    let res_custom = execute_export(
-        &ffmpeg,
-        &ffprobe,
-        &sel_custom,
+    // 3. Native full re-encode when the cut sits inside one GOP [42, 57]
+    let sel_full = make_selection(&src, &index, 42, 57);
+    let out_full = tmp_dir.join("out_full.mp4");
+    let opts_full = base_options(RequestedExportMode::Native, out_full.clone());
+    let plan_full = plan_export(
+        &sel_full,
         &index,
         Some(&probe),
-        &opts_custom,
+        &opts_full,
+        &caps,
+        &encs,
+        &hw,
+    );
+    assert_eq!(plan_full.mode, ExportMode::Full);
+    assert!(
+        plan_full
+            .encoder_args
+            .windows(2)
+            .any(|w| w[0] == "-crf" && w[1] == "15")
+    );
+    let res_full = execute_export(
+        &ffmpeg,
+        &ffprobe,
+        &sel_full,
+        &index,
+        Some(&probe),
+        &opts_full,
         &caps,
         &encs,
         &hw,
         None,
         &cancel,
     )
-    .expect("custom export failed");
-    assert_eq!(res_custom.frame_count, 16);
-    let rep_custom = verify_frame_identity(&ffmpeg, &ffprobe, &src, &out_custom, &index, 42, 57)
-        .expect("verify custom failed");
-    assert!(rep_custom.passed, "Custom frame identity failed: {rep_custom:?}");
+    .expect("full export failed");
+    assert_eq!(res_full.frame_count, 16);
+    let rep_full = verify_frame_identity(&ffmpeg, &ffprobe, &src, &out_full, &index, 42, 57)
+        .expect("verify full failed");
+    assert!(rep_full.passed, "Full frame identity failed: {rep_full:?}");
 
     // 4. GIF mode with custom settings (15 fps, 240px width, 128 colors, Bayer dither) on [30, 59] (1.0s)
     let sel_gif = make_selection(&src, &index, 30, 59);
@@ -225,8 +246,14 @@ fn frame_identity_round_trip_native_custom_and_gif() {
     .expect("gif export failed");
     assert_eq!(res_gif.actual_mode, ExportMode::Gif);
     let bytes = std::fs::read(&out_gif).expect("read exported gif");
-    assert!(bytes.starts_with(b"GIF89a"), "exported file must have GIF89a header");
-    assert!(bytes.len() > 1000, "exported gif should have real image frames");
+    assert!(
+        bytes.starts_with(b"GIF89a"),
+        "exported file must have GIF89a header"
+    );
+    assert!(
+        bytes.len() > 1000,
+        "exported gif should have real image frames"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
