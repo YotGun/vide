@@ -13,7 +13,6 @@ use media_index::{build_frame_index, probe_media};
 use media_library::{AppSettings, MediaLibrary, RecentItem, SavedPlaybackPosition};
 use navigation::FolderContext;
 use playback_mpv::MpvBackend;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,11 +103,10 @@ pub struct AppState {
     last_fitted_dims: (u32, u32),
     pub pending_aspect_fit: Option<(u32, u32)>,
 
-    // Trim mode state (persisted per-file in memory for the session)
+    // Trim mode state (always resets from start to finish on new file or re-entering Trim)
     pub trim_mode: bool,
     pub trim_in_idx: usize,
     pub trim_out_idx: usize,
-    saved_trims: HashMap<PathBuf, (usize, usize)>,
     pub cached_plan: Option<ExportPlan>,
     plan_dirty_while_dragging: bool,
     last_plan_recompute: Instant,
@@ -229,6 +227,7 @@ impl AppState {
             Some(path) => match MpvBackend::new(path) {
                 Ok(b) => {
                     let _ = b.send(PlaybackCommand::SetVolume(settings.volume));
+                    let _ = b.send(PlaybackCommand::SetMute(settings.muted));
                     let _ = b.send(PlaybackCommand::SetHardwareDecode(settings.hardware_decode));
                     (Some(b), None)
                 }
@@ -256,7 +255,10 @@ impl AppState {
             });
         }
 
-        let snapshot = backend.as_ref().map(|b| b.snapshot()).unwrap_or_default();
+        let mut snapshot = backend.as_ref().map(|b| b.snapshot()).unwrap_or_default();
+        snapshot.volume = settings.volume;
+        snapshot.muted = settings.muted;
+        snapshot.hwdec_enabled = settings.hardware_decode;
         let title_upper = snapshot.title.to_uppercase();
         let last_snapshot_version = backend
             .as_ref()
@@ -295,7 +297,6 @@ impl AppState {
             trim_mode: false,
             trim_in_idx: 0,
             trim_out_idx: 0,
-            saved_trims: HashMap::new(),
             cached_plan: None,
             plan_dirty_while_dragging: false,
             last_plan_recompute: now,
@@ -413,29 +414,13 @@ impl AppState {
         }
     }
 
-    pub fn open_single_file(&mut self, path: PathBuf, via_arrow: bool, update_folder: bool) {
+    pub fn open_single_file(&mut self, path: PathBuf, _via_arrow: bool, update_folder: bool) {
         let path = ffmpeg_worker::clean_display_path(&path);
         self.save_current_state_before_switch();
 
         if update_folder {
             self.folder.open_file(path.clone());
         }
-
-        let allow_resume = !via_arrow || self.settings.resume_on_arrow_nav;
-        let saved_pos = if allow_resume {
-            self.library
-                .as_ref()
-                .and_then(|l| l.load_position(&path).ok().flatten())
-        } else {
-            None
-        };
-        let start_secs = saved_pos.as_ref().and_then(|p| {
-            if p.position_secs > 2.0 {
-                Some(p.position_secs)
-            } else {
-                None
-            }
-        });
 
         if let Some(lib) = &self.library {
             let _ = lib.record_recent(&path);
@@ -450,7 +435,14 @@ impl AppState {
         self.current_probe = None;
         self.current_index = None;
         self.current_fingerprint = FileFingerprint::from_path(&path).ok();
+        self.snapshot.position_secs = 0.0;
+        self.scrub_preview_secs = 0.0;
+        self.last_scrub_target = 0.0;
+        self.scrub_refine_at = None;
+        self.scrubbing_seek = false;
+        self.dragging_trim_handle = false;
         self.current_frame_idx = 0;
+        self.trim_mode = false;
         self.trim_in_idx = 0;
         self.trim_out_idx = 0;
         self.cached_plan = None;
@@ -486,7 +478,7 @@ impl AppState {
             && let Err(e) = b.send(PlaybackCommand::Open {
                 path: path.clone(),
                 start_paused: false,
-                start_secs,
+                start_secs: None,
             })
         {
             self.loading_from_landing = false;
@@ -671,9 +663,6 @@ impl AppState {
         self.snapshot.path = Some(new_path.clone());
         self.snapshot.title = new_filename.clone();
         self.title_upper = new_filename.to_uppercase();
-        if let Some(trim) = self.saved_trims.remove(&old_path) {
-            self.saved_trims.insert(new_path.clone(), trim);
-        }
         self.folder.open_file(new_path.clone());
         let _ = self.folder.refresh_now();
         self.sync_folder_cache();
@@ -792,10 +781,26 @@ impl AppState {
     }
 
     pub fn send_cmd(&mut self, cmd: PlaybackCommand) {
+        let mut persist_audio = false;
+        match &cmd {
+            PlaybackCommand::SetMute(m) => {
+                self.snapshot.muted = *m;
+                self.settings.muted = *m;
+                persist_audio = true;
+            }
+            PlaybackCommand::SetVolume(v) => {
+                self.snapshot.volume = *v;
+                self.settings.volume = *v;
+            }
+            _ => {}
+        }
         if let Some(b) = &self.backend
             && let Err(e) = b.send(cmd)
         {
             self.show_toast(e.to_string(), true, None);
+        }
+        if persist_audio {
+            self.save_settings();
         }
     }
 
@@ -892,7 +897,6 @@ impl AppState {
         self.dragging_trim_handle = false;
         if self.plan_dirty_while_dragging {
             self.plan_dirty_while_dragging = false;
-            self.persist_session_trim();
             self.recompute_export_plan();
         }
         if self.scrub_was_playing {
@@ -966,6 +970,14 @@ impl AppState {
         self.send_cmd(PlaybackCommand::StepFrame(dir));
     }
 
+    pub fn reset_trim_bounds(&mut self) {
+        self.trim_in_idx = 0;
+        self.trim_out_idx = self
+            .current_index
+            .as_ref()
+            .map_or(0, |idx| idx.len().saturating_sub(1));
+    }
+
     pub fn toggle_trim_mode(&mut self) {
         if self.snapshot.path.is_none() {
             return;
@@ -975,10 +987,11 @@ impl AppState {
         self.hide_click_pos = None;
         if self.trim_mode {
             self.active_popover = ActivePopover::None;
-            self.ensure_valid_trim_bounds();
+            self.reset_trim_bounds();
             self.recompute_export_plan();
         } else {
             self.save_sheet_open = false;
+            self.reset_trim_bounds();
         }
         self.poke_hud();
     }
@@ -997,7 +1010,6 @@ impl AppState {
         if self.trim_out_idx < self.trim_in_idx {
             self.trim_out_idx = self.trim_in_idx;
         }
-        self.persist_session_trim();
         self.recompute_export_plan();
     }
 
@@ -1015,7 +1027,6 @@ impl AppState {
         if self.trim_in_idx > self.trim_out_idx {
             self.trim_in_idx = self.trim_out_idx;
         }
-        self.persist_session_trim();
         self.recompute_export_plan();
     }
 
@@ -1068,10 +1079,15 @@ impl AppState {
             self.show_toast("Preparing exact frame index…".into(), false, None);
             return;
         }
+        let entering_trim = !self.trim_mode;
         self.trim_mode = true;
         self.ui_manually_hidden = false;
         self.hide_click_pos = None;
-        self.ensure_valid_trim_bounds();
+        if entering_trim {
+            self.reset_trim_bounds();
+        } else {
+            self.ensure_valid_trim_bounds();
+        }
         self.recompute_export_plan();
         self.refresh_default_output_path();
         self.save_sheet_open = true;
@@ -1251,24 +1267,10 @@ impl AppState {
         if let Some(idx) = &self.current_index
             && !idx.is_empty()
         {
-            if let Some(p) = &self.snapshot.path
-                && let Some(&(si, so)) = self.saved_trims.get(p)
-            {
-                self.trim_in_idx = si.min(idx.len() - 1);
-                self.trim_out_idx = so.clamp(self.trim_in_idx, idx.len() - 1);
-                return;
-            }
-            if self.trim_out_idx == 0 || self.trim_out_idx >= idx.len() {
+            if self.trim_out_idx == 0 || self.trim_out_idx >= idx.len() || self.trim_in_idx > self.trim_out_idx {
                 self.trim_in_idx = 0;
                 self.trim_out_idx = idx.len() - 1;
             }
-        }
-    }
-
-    fn persist_session_trim(&mut self) {
-        if let Some(p) = self.snapshot.path.clone() {
-            self.saved_trims
-                .insert(p, (self.trim_in_idx, self.trim_out_idx));
         }
     }
 
@@ -1432,7 +1434,7 @@ impl AppState {
                                 let _ = lib.cache_frame_index(&path, fingerprint, &idx);
                             }
                             self.current_index = Some(idx);
-                            self.ensure_valid_trim_bounds();
+                            self.reset_trim_bounds();
                             self.recompute_export_plan();
                         } else if let Some(err) = error {
                             tracing::warn!("Frame indexing failed: {err}");
@@ -1749,8 +1751,16 @@ impl AppState {
         });
     }
 
+    pub fn clear_recent_files(&mut self) {
+        if let Some(lib) = &self.library {
+            let _ = lib.clear_recent_files();
+        }
+        self.recent_files.clear();
+    }
+
     pub fn save_settings(&mut self) {
         self.settings.volume = self.snapshot.volume;
+        self.settings.muted = self.snapshot.muted;
         self.settings.hardware_decode = self.snapshot.hwdec_enabled;
         if let Some(lib) = &self.library {
             let _ = lib.save_settings(&self.settings);
@@ -1794,9 +1804,6 @@ impl AppState {
 
     pub fn save_current_state_before_switch(&mut self) {
         self.save_current_position();
-        if self.trim_mode {
-            self.persist_session_trim();
-        }
         self.save_settings();
     }
 

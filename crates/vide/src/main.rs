@@ -662,7 +662,6 @@ impl VideApp {
                         mode: SeekMode::Accurate,
                     });
                     self.state.poke_hud();
-                    self.state.flash_osd(format!("-{secs}S"));
                 }
             }
             PhysicalKey::Code(KeyCode::ArrowRight) => {
@@ -676,7 +675,6 @@ impl VideApp {
                         mode: SeekMode::Accurate,
                     });
                     self.state.poke_hud();
-                    self.state.flash_osd(format!("+{secs}S"));
                 }
             }
             PhysicalKey::Code(KeyCode::Comma) => {
@@ -694,19 +692,16 @@ impl VideApp {
                 }
                 self.state.send_cmd(PlaybackCommand::SetVolume(v));
                 self.state.poke_hud();
-                self.state.flash_osd(format!("VOL  {:.0}%", v.round()));
             }
             PhysicalKey::Code(KeyCode::ArrowDown) => {
                 let v = (self.state.snapshot.volume - 5.0).max(0.0);
                 self.state.send_cmd(PlaybackCommand::SetVolume(v));
                 self.state.poke_hud();
-                self.state.flash_osd(format!("VOL  {:.0}%", v.round()));
             }
             PhysicalKey::Code(KeyCode::KeyM) => {
                 let next = !self.state.snapshot.muted;
                 self.state.send_cmd(PlaybackCommand::SetMute(next));
                 self.state.poke_hud();
-                self.state.flash_osd(if next { "MUTED" } else { "UNMUTED" });
             }
             PhysicalKey::Code(KeyCode::KeyF) => {
                 self.state.req_toggle_fullscreen = true;
@@ -725,14 +720,12 @@ impl VideApp {
                     self.state.toggle_trim_mode();
                 }
                 self.state.set_trim_in_to_current();
-                self.state.flash_osd("IN POINT SET");
             }
             PhysicalKey::Code(KeyCode::KeyO) => {
                 if !self.state.trim_mode {
                     self.state.toggle_trim_mode();
                 }
                 self.state.set_trim_out_to_current();
-                self.state.flash_osd("OUT POINT SET");
             }
             PhysicalKey::Code(KeyCode::PageDown) | PhysicalKey::Code(KeyCode::MediaTrackNext) => {
                 self.state.navigate_next();
@@ -887,7 +880,6 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     }
                     self.state.send_cmd(PlaybackCommand::SetVolume(next));
                     self.state.poke_hud();
-                    self.state.flash_osd(format!("VOL  {:.0}%", next.round()));
                     if let Some(rt) = &self.gl_rt {
                         rt.window.request_redraw();
                     }

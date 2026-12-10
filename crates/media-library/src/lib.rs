@@ -41,6 +41,8 @@ pub struct AppSettings {
     pub resume_on_arrow_nav: bool,
     pub hardware_decode: bool,
     pub volume: f64,
+    #[serde(default)]
+    pub muted: bool,
     #[serde(default = "default_skip_interval")]
     pub skip_interval_secs: u32,
 }
@@ -53,6 +55,7 @@ impl Default for AppSettings {
             resume_on_arrow_nav: true,
             hardware_decode: true,
             volume: 100.0,
+            muted: false,
             skip_interval_secs: default_skip_interval(),
         }
     }
@@ -215,6 +218,11 @@ impl MediaLibrary {
             }
         }
         Ok(out)
+    }
+
+    pub fn clear_recent_files(&self) -> Result<(), LibraryError> {
+        self.conn.execute("DELETE FROM recent_items", [])?;
+        Ok(())
     }
 
     pub fn save_position(

@@ -451,12 +451,44 @@ fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     ui.add_space(28.0);
                     draw_hairline(ui, content_w);
                     ui.add_space(S_LG);
-                    ui.label(
-                        egui::RichText::new("02 / RECENT")
-                            .size(T_LABEL)
-                            .family(FontFamily::Monospace)
-                            .color(INK_FAINT),
+                    let (hdr_row, _) = ui.allocate_exact_size(vec2(content_w, 16.0), Sense::hover());
+                    ui.painter().text(
+                        pos2(hdr_row.min.x, hdr_row.center().y),
+                        Align2::LEFT_CENTER,
+                        "02 / RECENT",
+                        mono(T_LABEL),
+                        INK_FAINT,
                     );
+                    let clr_rect = Rect::from_min_size(
+                        pos2(hdr_row.max.x - 52.0, hdr_row.center().y - 9.0),
+                        vec2(52.0, 18.0),
+                    );
+                    let clr_resp = ui
+                        .interact(clr_rect, Id::new("landing_clear_recents"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let clr_ht = ease_hover(ui.ctx().animate_bool_with_time(
+                        Id::new("landing_clear_recents_h"),
+                        clr_resp.hovered() && !state.loading_from_landing,
+                        HOVER_ANIM_SECS,
+                    ));
+                    if clr_ht > 0.01 {
+                        ui.painter()
+                            .rect_filled(clr_rect, 0.0, with_alpha(INVERT_BG, clr_ht));
+                    }
+                    ui.painter().rect_stroke(
+                        clr_rect,
+                        0.0,
+                        Stroke::new(1.0, lerp_color(LINE_SOLID, INVERT_BG, clr_ht)),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        clr_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "CLEAR",
+                        mono(10.0),
+                        lerp_color(INK_MUTED, INVERT_FG, clr_ht),
+                    );
+                    let clear_clicked = !state.loading_from_landing && clr_resp.clicked();
                     ui.add_space(10.0);
 
                     let mut open_recent = None;
@@ -477,7 +509,9 @@ fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                             open_recent = Some(item.path.clone());
                         }
                     }
-                    if let Some(p) = open_recent {
+                    if clear_clicked {
+                        state.clear_recent_files();
+                    } else if let Some(p) = open_recent {
                         state.open_single_file(p, false, true);
                     }
                 }
@@ -2134,13 +2168,6 @@ fn draw_active_popover(
                             "AUTO-PLAY NEXT IN FOLDER",
                             pop_w,
                             &mut state.settings.auto_advance_folder,
-                        );
-                        ui.add_space(6.0);
-                        changed |= artcraft_mono_toggle_row(
-                            ui,
-                            "RESUME ON ARROW NAV",
-                            pop_w,
-                            &mut state.settings.resume_on_arrow_nav,
                         );
                         ui.add_space(6.0);
                         let mut hw = state.snapshot.hwdec_enabled;
