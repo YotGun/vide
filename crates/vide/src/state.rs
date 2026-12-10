@@ -4,10 +4,11 @@ use ffmpeg_worker::{
     discover_tools, execute_export, plan_export,
 };
 use media_core::{
-    CodecCapabilityTable, EncoderProfileTable, ExportOptions, ExportPlan, FileFingerprint,
-    FrameIndex, FrameRef, GifSettings, MediaProbeInfo, PlaybackBackend, PlaybackCommand,
-    PlaybackEvent, PlaybackSnapshot, PlaybackState, QualityPreset, RequestedExportMode,
-    ResolutionCap, SeekMode, StepDirection, TrimSelection, VideoCodecChoice, VideoFitMode,
+    BitrateChoice, CodecCapabilityTable, EncoderProfileTable, ExportOptions, ExportPlan,
+    FileFingerprint, FpsChoice, FrameIndex, FrameRef, GifSettings, MediaProbeInfo,
+    PlaybackBackend, PlaybackCommand, PlaybackEvent, PlaybackSnapshot, PlaybackState,
+    QualityPreset, RequestedExportMode, ResolutionCap, SeekMode, StepDirection, TrimSelection,
+    VideoCodecChoice, VideoFitMode,
 };
 use media_index::{build_frame_index, probe_media};
 use media_library::{AppSettings, MediaLibrary, RecentItem, SavedPlaybackPosition};
@@ -117,10 +118,13 @@ pub struct AppState {
     pub export_quality: QualityPreset,
     pub export_codec: VideoCodecChoice,
     pub export_resolution: ResolutionCap,
+    pub export_fps: FpsChoice,
+    pub export_bitrate: BitrateChoice,
     pub export_container_override: String,
     pub export_copy_audio: bool,
     pub export_gif: GifSettings,
     pub export_output_path: PathBuf,
+    pub export_path_custom: bool,
     pub export_running: bool,
     pub export_progress: Option<ExportProgress>,
     export_cancel: Arc<AtomicBool>,
@@ -188,6 +192,8 @@ pub struct AppState {
     last_scrub_target: f64,
     last_scrub_instant: Instant,
     pub scrub_refine_at: Option<Instant>,
+    /// Holds displayed playhead steady at target while mpv completes an async seek (eliminates 1-frame jumps!).
+    pub seek_display_lock: Option<(f64, Instant)>,
     scrub_was_playing: bool,
     last_position_save: Instant,
 
@@ -305,10 +311,13 @@ impl AppState {
             export_quality: QualityPreset::High,
             export_codec: VideoCodecChoice::Auto,
             export_resolution: ResolutionCap::Original,
+            export_fps: FpsChoice::Source,
+            export_bitrate: BitrateChoice::Auto,
             export_container_override: String::new(),
             export_copy_audio: false,
             export_gif: GifSettings::default(),
             export_output_path: PathBuf::new(),
+            export_path_custom: false,
             export_running: false,
             export_progress: None,
             export_cancel: Arc::new(AtomicBool::new(false)),
@@ -362,6 +371,7 @@ impl AppState {
             last_scrub_target: -1.0,
             last_scrub_instant: now,
             scrub_refine_at: None,
+            seek_display_lock: None,
             scrub_was_playing: false,
             last_position_save: now,
             req_minimize: false,
@@ -439,8 +449,10 @@ impl AppState {
         self.scrub_preview_secs = 0.0;
         self.last_scrub_target = 0.0;
         self.scrub_refine_at = None;
+        self.seek_display_lock = None;
         self.scrubbing_seek = false;
         self.dragging_trim_handle = false;
+        self.export_path_custom = false;
         self.current_frame_idx = 0;
         self.trim_mode = false;
         self.trim_in_idx = 0;
@@ -792,6 +804,12 @@ impl AppState {
                 self.snapshot.volume = *v;
                 self.settings.volume = *v;
             }
+            PlaybackCommand::SeekRelative { delta_secs, .. } => {
+                let dur = self.snapshot.duration_secs.max(0.0);
+                let target = (self.display_position_secs() + *delta_secs).clamp(0.0, dur);
+                self.seek_display_lock = Some((target, Instant::now()));
+                self.scrub_preview_secs = target;
+            }
             _ => {}
         }
         if let Some(b) = &self.backend
@@ -804,7 +822,36 @@ impl AppState {
         }
     }
 
+    /// Returns the active trim range `(in_secs, out_secs)` when indexed.
+    pub fn trim_bounds_secs(&self) -> Option<(f64, f64)> {
+        let idx = self.current_index.as_ref()?;
+        if idx.is_empty() {
+            return None;
+        }
+        let in_i = self.trim_in_idx.min(idx.len() - 1);
+        let out_i = self.trim_out_idx.clamp(in_i, idx.len() - 1);
+        let in_s = idx.timestamp(in_i)?.to_secs_f64();
+        let out_s = idx.timestamp(out_i)?.to_secs_f64();
+        Some((in_s, out_s))
+    }
+
     pub fn toggle_play_pause(&mut self) {
+        let starting_play = self.snapshot.state != PlaybackState::Playing;
+        if self.trim_mode
+            && starting_play
+            && let Some((in_s, out_s)) = self.trim_bounds_secs()
+        {
+            let cur = self.display_position_secs();
+            if cur < in_s - 0.03 || cur >= out_s - 0.04 {
+                self.seek_to(in_s, SeekMode::Accurate);
+                if let Some(b) = &self.backend {
+                    b.flush_pending_seek();
+                }
+            }
+            self.send_cmd(PlaybackCommand::Play);
+            self.poke_hud();
+            return;
+        }
         self.send_cmd(PlaybackCommand::TogglePause);
         self.poke_hud();
     }
@@ -843,6 +890,19 @@ impl AppState {
         }
     }
 
+    /// Smooth, jitter-free playhead position used by BOTH Playback seekbar and Trim timeline.
+    /// Keeps the playhead locked to the user's click/scrub target until mpv finishes seeking,
+    /// eliminating 1-frame snap-backs to stale timestamps or intermediate keyframes!
+    pub fn display_position_secs(&self) -> f64 {
+        if self.scrubbing_seek || self.dragging_trim_handle {
+            self.scrub_preview_secs
+        } else if let Some((target, _)) = self.seek_display_lock {
+            target
+        } else {
+            self.snapshot.position_secs
+        }
+    }
+
     pub fn begin_scrub(&mut self) {
         if !self.scrubbing_seek && !self.dragging_trim_handle {
             self.scrub_was_playing = self.snapshot.state == PlaybackState::Playing;
@@ -852,15 +912,15 @@ impl AppState {
             if let Some(b) = &self.backend {
                 b.set_scrubbing_fast_mode(true);
             }
-            self.last_scrub_target = self.snapshot.position_secs;
+            self.last_scrub_target = self.display_position_secs();
             self.last_scrub_instant = Instant::now();
             self.scrub_refine_at = None;
         }
     }
 
     /// Velocity-aware adaptive dual-speed scrub:
-    /// - Fast/continuous drag (short or long media) -> `SeekMode::Keyframe` (~10 ms) + 48 ms exact refine
-    /// - Slow precision drag -> `SeekMode::Accurate` for exact frame-by-frame inspection
+    /// - Active dragging -> fast `SeekMode::Keyframe` (~9 ms, 100+ FPS!) + 90 ms stillness exact refine
+    /// - Slow precision crawl near a keyframe (<= 60 frames) -> `SeekMode::Accurate` for exact inspection
     pub fn scrub_to_adaptive(&mut self, target_secs: f64) {
         let dur = self.snapshot.duration_secs.max(0.0);
         let clamped = target_secs.clamp(0.0, dur);
@@ -870,19 +930,33 @@ impl AppState {
             .clamp(0.004, 0.25);
         let delta = (clamped - self.last_scrub_target).abs();
         let vel_secs = delta / dt;
-        let vel_frac = (delta / dur.max(1.0)) / dt;
         self.scrub_preview_secs = clamped;
+        self.seek_display_lock = Some((clamped, now));
 
-        let mode = if vel_frac > 0.08 || vel_secs > 1.4 || delta > 0.20 {
-            self.scrub_refine_at = Some(now + Duration::from_millis(48));
-            SeekMode::Keyframe
-        } else {
+        // Only run Accurate mid-drag when crawling very slowly AND close to a keyframe (avoid GOP stalls!)
+        let near_keyframe = self.current_index.as_ref().is_some_and(|idx| {
+            let Some(f) = idx.nearest_index_for_micros((clamped * 1_000_000.0).round() as i64)
+            else {
+                return false;
+            };
+            let prev_kf = idx.last_keyframe_at_or_before(f).unwrap_or(0);
+            f.saturating_sub(prev_kf) <= 60
+        });
+        let slow_crawl = vel_secs <= 0.65 && delta < 0.08 && near_keyframe;
+
+        let mode = if slow_crawl {
             self.scrub_refine_at = None;
             SeekMode::Accurate
+        } else {
+            self.scrub_refine_at = Some(now + Duration::from_millis(90));
+            SeekMode::Keyframe
         };
         self.last_scrub_target = clamped;
         self.last_scrub_instant = now;
         self.seek_to(clamped, mode);
+        if let Some(b) = &self.backend {
+            b.flush_pending_seek();
+        }
     }
 
     pub fn end_scrub(&mut self, final_target_secs: Option<f64>) {
@@ -890,37 +964,48 @@ impl AppState {
         if let Some(b) = &self.backend {
             b.set_scrubbing_fast_mode(false);
         }
-        if let Some(t) = final_target_secs {
-            self.seek_to(t, SeekMode::Accurate);
-        }
+        let was_playing = self.scrub_was_playing;
+        self.scrub_was_playing = false;
         self.scrubbing_seek = false;
         self.dragging_trim_handle = false;
+
+        if let Some(t) = final_target_secs {
+            let clamped = t.clamp(0.0, self.snapshot.duration_secs.max(0.0));
+            self.scrub_preview_secs = clamped;
+            self.seek_display_lock = Some((clamped, Instant::now()));
+            self.seek_to(clamped, SeekMode::Accurate);
+            if let Some(b) = &self.backend {
+                b.flush_pending_seek();
+            }
+        }
         if self.plan_dirty_while_dragging {
             self.plan_dirty_while_dragging = false;
             self.recompute_export_plan();
         }
-        if self.scrub_was_playing {
-            self.scrub_was_playing = false;
+        if was_playing {
             self.send_cmd(PlaybackCommand::Play);
         }
     }
 
-    /// Instant click-to-seek: jumps immediately via fast ~10 ms keyframe seek so preview updates
-    /// just as fast as scrubbing, then automatically refines to exact frame 35 ms later!
-    pub fn instant_seek_with_refine(&mut self, target_secs: f64) {
+    /// Direct exact click-to-seek on Playback or Trim timeline (triggered immediately on mouse-down!):
+    /// Dispatches ONE single `SeekMode::Accurate` seek — zero keyframe snap-back, zero preview double-jump!
+    pub fn click_seek_timeline(&mut self, target_secs: f64) {
         let clamped = target_secs.clamp(0.0, self.snapshot.duration_secs.max(0.0));
+        let now = Instant::now();
         self.scrub_preview_secs = clamped;
         self.last_scrub_target = clamped;
-        self.last_scrub_instant = Instant::now();
-        self.seek_to(clamped, SeekMode::Keyframe);
+        self.last_scrub_instant = now;
+        self.scrub_refine_at = None;
+        self.seek_display_lock = Some((clamped, now));
+        self.seek_to(clamped, SeekMode::Accurate);
         if let Some(b) = &self.backend {
             b.flush_pending_seek();
         }
-        self.scrub_refine_at = Some(Instant::now() + Duration::from_millis(35));
     }
 
     pub fn seek_to(&mut self, target_secs: f64, mode: SeekMode) {
         let clamped = target_secs.clamp(0.0, self.snapshot.duration_secs.max(0.0));
+        self.seek_display_lock = Some((clamped, Instant::now()));
         self.send_cmd(PlaybackCommand::Seek {
             target_secs: clamped,
             mode,
@@ -1088,20 +1173,55 @@ impl AppState {
         } else {
             self.ensure_valid_trim_bounds();
         }
+        self.export_path_custom = false;
         self.recompute_export_plan();
         self.refresh_default_output_path();
         self.save_sheet_open = true;
         self.active_popover = ActivePopover::None;
     }
 
+    /// Active expected container extension for the current export options/plan (e.g. `"mp4"`, `"gif"`).
+    pub fn active_export_extension(&self) -> String {
+        if let Some(plan) = &self.cached_plan {
+            return plan.container.trim().trim_start_matches('.').to_ascii_lowercase();
+        }
+        if self.export_requested_mode == RequestedExportMode::Gif {
+            return "gif".to_string();
+        }
+        if !self.export_container_override.trim().is_empty() {
+            return self
+                .export_container_override
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+        }
+        self.snapshot
+            .path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "mp4".to_string())
+    }
+
+    /// Silently force `export_output_path` to carry the active container extension whenever
+    /// it is missing (e.g. `b` -> `b.mp4`) or mismatched (e.g. `b.mov` -> `b.mp4`).
+    pub fn enforce_export_output_extension(&mut self) {
+        if self.export_output_path.as_os_str().is_empty() {
+            return;
+        }
+        let ext = self.active_export_extension();
+        self.export_output_path = enforce_extension_for_container(&self.export_output_path, &ext);
+    }
+
     pub fn refresh_default_output_path(&mut self) {
+        if self.export_path_custom && !self.export_output_path.as_os_str().is_empty() {
+            self.enforce_export_output_extension();
+            return;
+        }
         if let Some(src) = &self.snapshot.path {
-            let ext = self
-                .cached_plan
-                .as_ref()
-                .map(|p| p.container.as_str())
-                .unwrap_or("mp4");
-            self.export_output_path = default_clip_output_path(src, ext);
+            let ext = self.active_export_extension();
+            self.export_output_path = default_clip_output_path(src, &ext);
         }
     }
 
@@ -1112,6 +1232,9 @@ impl AppState {
             return;
         }
         self.dialog_open = true;
+        self.enforce_export_output_extension();
+        let ext = self.active_export_extension();
+        let filter_label = format!("{} File", ext.to_uppercase());
         let parent = self
             .export_output_path
             .parent()
@@ -1122,11 +1245,12 @@ impl AppState {
             .export_output_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "clip.mp4".into());
+            .unwrap_or_else(|| format!("clip.{ext}"));
         let tx = self.bg_tx.clone();
         let wake = self.wakeup.clone();
         std::thread::spawn(move || {
             let chosen = rfd::FileDialog::new()
+                .add_filter(&filter_label, &[ext.as_str()])
                 .set_directory(&parent)
                 .set_file_name(&file_name)
                 .save_file();
@@ -1139,6 +1263,7 @@ impl AppState {
         if self.export_running {
             return;
         }
+        self.enforce_export_output_extension();
         let (Some(ffmpeg), Some(ffprobe)) = (self.tools.ffmpeg.clone(), self.tools.ffprobe.clone())
         else {
             self.show_toast("FFmpeg / ffprobe not found.".into(), true, None);
@@ -1231,6 +1356,8 @@ impl AppState {
             quality: self.export_quality,
             codec_override: self.export_codec,
             resolution: self.export_resolution,
+            fps: self.export_fps,
+            bitrate: self.export_bitrate,
             container_override: if self.export_container_override.is_empty() {
                 None
             } else {
@@ -1266,16 +1393,34 @@ impl AppState {
     fn ensure_valid_trim_bounds(&mut self) {
         if let Some(idx) = &self.current_index
             && !idx.is_empty()
+            && (self.trim_out_idx == 0
+                || self.trim_out_idx >= idx.len()
+                || self.trim_in_idx > self.trim_out_idx)
         {
-            if self.trim_out_idx == 0 || self.trim_out_idx >= idx.len() || self.trim_in_idx > self.trim_out_idx {
-                self.trim_in_idx = 0;
-                self.trim_out_idx = idx.len() - 1;
-            }
+            self.trim_in_idx = 0;
+            self.trim_out_idx = idx.len() - 1;
         }
     }
 
     pub fn poll(&mut self) {
-        // Fire deferred exact-frame scrub refine if user paused pointer for ~48ms while dragging
+        // Release playhead display lock once mpv finishes seeking and catches up (or safety timeout)
+        if let Some((target, since)) = self.seek_display_lock {
+            let elapsed = since.elapsed();
+            let mpv_seeking = self
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.is_seek_in_flight())
+                || self.snapshot.state == PlaybackState::Seeking
+                || self.scrub_refine_at.is_some();
+            let caught_up = !mpv_seeking
+                && elapsed >= Duration::from_millis(35)
+                && (self.snapshot.position_secs - target).abs() < 0.35;
+            if caught_up || elapsed >= Duration::from_millis(450) {
+                self.seek_display_lock = None;
+            }
+        }
+
+        // Fire deferred exact-frame scrub refine if user steadied pointer
         if let Some(at) = self.scrub_refine_at
             && Instant::now() >= at
         {
@@ -1285,7 +1430,7 @@ impl AppState {
         }
 
         // Immediately flush any coalesced scrub seek as soon as previous frame finished decoding
-        if (self.scrubbing_seek || self.dragging_trim_handle)
+        if (self.scrubbing_seek || self.dragging_trim_handle || self.seek_display_lock.is_some())
             && let Some(b) = &self.backend
         {
             b.flush_pending_seek();
@@ -1338,6 +1483,22 @@ impl AppState {
             {
                 self.last_fitted_dims = dims;
                 self.pending_aspect_fit = Some(dims);
+            }
+        }
+
+        // Enforce Trim-bounded playback preview: stop cleanly at OUT when playing inside Trim mode!
+        if self.trim_mode
+            && self.snapshot.state == PlaybackState::Playing
+            && !self.scrubbing_seek
+            && !self.dragging_trim_handle
+            && self.seek_display_lock.is_none()
+            && let Some((in_s, out_s)) = self.trim_bounds_secs()
+        {
+            if self.snapshot.position_secs >= out_s - 0.015 {
+                self.send_cmd(PlaybackCommand::Pause);
+                self.seek_to(out_s, SeekMode::Accurate);
+            } else if self.snapshot.position_secs < in_s - 0.08 {
+                self.seek_to(in_s, SeekMode::Accurate);
             }
         }
 
@@ -1499,7 +1660,9 @@ impl AppState {
                 BgMessage::ExportPathPicked(chosen) => {
                     self.dialog_open = false;
                     if let Some(p) = chosen {
-                        self.export_output_path = ffmpeg_worker::clean_display_path(&p);
+                        self.export_path_custom = true;
+                        let ext = self.active_export_extension();
+                        self.export_output_path = enforce_extension_for_container(&p, &ext);
                     }
                 }
             }
@@ -1678,6 +1841,7 @@ impl AppState {
             || self.scrubbing_seek
             || self.dragging_trim_handle
             || self.scrub_refine_at.is_some()
+            || self.seek_display_lock.is_some()
             || self.osd_flash.is_some();
 
         if animating {
@@ -1697,6 +1861,10 @@ impl AppState {
         }
 
         if self.snapshot.state == PlaybackState::Playing {
+            if self.trim_mode {
+                // Tight 16ms polling while previewing a trim so playback stops dead-on at OUT!
+                return RepaintHint::Timed(Duration::from_millis(16));
+            }
             // Video frames are paced directly by `UserEvent::MpvFrameReady`!
             // Keep a gentle 120ms timer purely for HUD auto-hide timeout, folder watch, and position saves.
             return RepaintHint::Timed(Duration::from_millis(120));
@@ -1897,4 +2065,35 @@ fn move_linear(cur: f32, target: f32, max_delta: f32) -> f32 {
 fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Silently ensures `path` ends with `.expected_ext`:
+/// - Missing extension (`b` -> `b.mp4`) or non-media dot (`clip v1.2` -> `clip v1.2.mp4`) appends `.expected_ext`.
+/// - Mismatched media extension (`b.mov` when `mp4` is selected -> `b.mp4`) replaces it cleanly.
+fn enforce_extension_for_container(path: &Path, expected_ext: &str) -> PathBuf {
+    let clean = ffmpeg_worker::clean_display_path(path);
+    let expected = expected_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if expected.is_empty() || clean.as_os_str().is_empty() {
+        return clean;
+    }
+
+    const MEDIA_EXTS: &[&str] = &[
+        "mp4", "m4v", "mov", "mkv", "webm", "gif", "ts", "m2ts", "avi", "flv", "wmv", "mpg",
+        "mpeg", "ogv", "mp3", "m4a", "wav", "flac", "opus", "ogg", "aac",
+    ];
+
+    if let Some(cur) = clean.extension().and_then(|e| e.to_str()) {
+        let lower = cur.to_ascii_lowercase();
+        if lower == expected {
+            return clean;
+        }
+        if MEDIA_EXTS.contains(&lower.as_str()) {
+            return clean.with_extension(&expected);
+        }
+    }
+
+    let mut os = clean.into_os_string();
+    os.push(".");
+    os.push(&expected);
+    PathBuf::from(os)
 }

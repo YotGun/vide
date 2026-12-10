@@ -768,18 +768,30 @@ impl ApplicationHandler<UserEvent> for VideApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        if let UserEvent::ExternalOpen(paths) = event {
-            if !paths.is_empty() {
-                self.state.open_paths(paths);
+        match event {
+            UserEvent::ExternalOpen(paths) => {
+                if !paths.is_empty() {
+                    self.state.open_paths(paths);
+                }
+                if let Some(rt) = &self.gl_rt {
+                    window_win::bring_to_foreground(&rt.window);
+                    rt.window.request_redraw();
+                }
             }
-            if let Some(rt) = &self.gl_rt {
-                window_win::bring_to_foreground(&rt.window);
-                rt.window.request_redraw();
+            UserEvent::MpvFrameReady => {
+                // Immediately dispatch any coalesced scrub seek at <1 ms latency (outside mpv callback!)
+                if let Some(b) = &self.state.backend {
+                    b.flush_pending_seek();
+                }
+                if let Some(rt) = &self.gl_rt {
+                    rt.window.request_redraw();
+                }
             }
-            return;
-        }
-        if let Some(rt) = &self.gl_rt {
-            rt.window.request_redraw();
+            UserEvent::BgWake => {
+                if let Some(rt) = &self.gl_rt {
+                    rt.window.request_redraw();
+                }
+            }
         }
     }
 

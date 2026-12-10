@@ -79,6 +79,8 @@ fn base_options(mode: RequestedExportMode, out: PathBuf) -> ExportOptions {
         quality: QualityPreset::High,
         codec_override: VideoCodecChoice::Auto,
         resolution: ResolutionCap::Original,
+        fps: media_core::FpsChoice::Source,
+        bitrate: media_core::BitrateChoice::Auto,
         container_override: None,
         copy_audio: false,
         gif: GifSettings::default(),

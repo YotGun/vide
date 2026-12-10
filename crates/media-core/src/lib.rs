@@ -17,7 +17,7 @@ pub use playback::{
 };
 pub use time::{MediaTimestamp, Rational};
 pub use trim::{
-    ExportMode, ExportOptions, ExportPlan, ExportSegment, FrameRef, GifDither, GifSettings,
-    PlanWarning, QualityPreset, RequestedExportMode, ResolutionCap, SegmentKind, StreamAction,
-    StreamPlan, TrimSelection, VideoCodecChoice,
+    BitrateChoice, ExportMode, ExportOptions, ExportPlan, ExportSegment, FpsChoice, FrameRef,
+    GifDither, GifSettings, PlanWarning, QualityPreset, RequestedExportMode, ResolutionCap,
+    SegmentKind, StreamAction, StreamPlan, TrimSelection, VideoCodecChoice,
 };

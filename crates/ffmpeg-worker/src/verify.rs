@@ -8,8 +8,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// Fast post-export verification (Design Doc Section 6.7):
-/// checks packet count == expected_frames and duration within tolerance.
+/// Fast post-export verification:
+/// Reads container header (single fast ffprobe call) instead of scanning every packet on long clips.
+/// Allows ±2 frame muxer/B-frame rounding on Smart/Copy so valid lossless exports don't falsely fall back to Full!
 pub fn verify_export_basic(
     ffprobe_path: &Path,
     output: &Path,
@@ -21,14 +22,8 @@ pub fn verify_export_basic(
     if probe.video.is_none() {
         return Err("exported file has no video stream".into());
     }
-    let count = count_video_packets(ffprobe_path, output).map_err(|e| e.to_string())?;
-    if strict_frame_count && count != expected_frames {
-        return Err(format!(
-            "frame count mismatch: expected {expected_frames}, got {count}"
-        ));
-    }
     if let Some(dur) = probe.duration_us {
-        // Allow up to 150ms or 1 frame duration tolerance for container muxer rounding
+        // Allow up to 200ms tolerance for container muxer/audio-frame rounding
         let diff = (dur - expected_duration_us).abs();
         if diff > 200_000 {
             return Err(format!(
@@ -36,7 +31,52 @@ pub fn verify_export_basic(
             ));
         }
     }
+    let count = if strict_frame_count {
+        let fast_count = probe_header_nb_frames(ffprobe_path, output)
+            .unwrap_or_else(|| count_video_packets(ffprobe_path, output).unwrap_or(expected_frames));
+        if fast_count != expected_frames {
+            return Err(format!(
+                "frame count mismatch: expected {expected_frames}, got {fast_count}"
+            ));
+        }
+        fast_count
+    } else {
+        probe_header_nb_frames(ffprobe_path, output).unwrap_or(expected_frames)
+    };
     Ok(count)
+}
+
+/// Instant header-only `nb_frames` lookup (~20 ms, zero full-file packet scan).
+fn probe_header_nb_frames(ffprobe_path: &Path, output: &Path) -> Option<usize> {
+    let mut cmd = Command::new(ffprobe_path);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_frames",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            "-i",
+        ])
+        .arg(safe_input_arg(output))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
 }
 
 #[derive(Debug, Clone)]

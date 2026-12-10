@@ -167,6 +167,72 @@ impl ResolutionCap {
     }
 }
 
+/// Target frame rate selector for Custom exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FpsChoice {
+    #[default]
+    Source,
+    Fps60,
+    Fps30,
+    Fps24,
+}
+
+impl FpsChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "SOURCE",
+            Self::Fps60 => "60",
+            Self::Fps30 => "30",
+            Self::Fps24 => "24",
+        }
+    }
+
+    pub fn fps(self) -> Option<u32> {
+        match self {
+            Self::Source => None,
+            Self::Fps60 => Some(60),
+            Self::Fps30 => Some(30),
+            Self::Fps24 => Some(24),
+        }
+    }
+}
+
+/// Target video bitrate selector for Custom exports (`Auto` uses Quality CRF/CQ).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BitrateChoice {
+    #[default]
+    Auto,
+    Mbps25,
+    Mbps15,
+    Mbps8,
+    Mbps4,
+    Mbps2,
+}
+
+impl BitrateChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Mbps25 => "25M",
+            Self::Mbps15 => "15M",
+            Self::Mbps8 => "8M",
+            Self::Mbps4 => "4M",
+            Self::Mbps2 => "2M",
+        }
+    }
+
+    pub fn kbps(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Mbps25 => Some(25_000),
+            Self::Mbps15 => Some(15_000),
+            Self::Mbps8 => Some(8_000),
+            Self::Mbps4 => Some(4_000),
+            Self::Mbps2 => Some(2_000),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GifDither {
     #[default]
@@ -225,6 +291,10 @@ pub struct ExportOptions {
     #[serde(default)]
     pub codec_override: VideoCodecChoice,
     pub resolution: ResolutionCap,
+    #[serde(default)]
+    pub fps: FpsChoice,
+    #[serde(default)]
+    pub bitrate: BitrateChoice,
     pub container_override: Option<String>,
     pub copy_audio: bool,
     pub gif: GifSettings,
@@ -283,6 +353,10 @@ pub struct ExportPlan {
     pub encoder_args: Vec<String>,
     pub quality: QualityPreset,
     pub resolution: ResolutionCap,
+    #[serde(default)]
+    pub target_fps: Option<u32>,
+    #[serde(default)]
+    pub target_bitrate_kbps: Option<u32>,
     pub gif: GifSettings,
     pub expected_frame_count: usize,
     pub expected_duration_us: i64,

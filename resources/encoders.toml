@@ -2,7 +2,7 @@
 # Hardware encoders are tested with a one-frame probe and cached per machine.
 
 [h264]
-hardware_priority = ["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"]
+hardware_priority = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"]
 software_fallback = "libx264"
 
 [h264.profiles.h264_nvenc]
@@ -31,7 +31,7 @@ high_quality_args = ["-preset", "slow", "-crf", "15"]
 smart_args = ["-preset", "fast", "-crf", "17", "-x264-params", "stitchable=1"]
 
 [hevc]
-hardware_priority = ["hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf"]
+hardware_priority = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf"]
 software_fallback = "libx265"
 
 [hevc.profiles.hevc_nvenc]
@@ -69,7 +69,7 @@ high_quality_args = ["-crf", "18", "-b:v", "0", "-deadline", "good", "-cpu-used"
 smart_args = ["-crf", "24", "-b:v", "0"]
 
 [av1]
-hardware_priority = ["av1_nvenc", "av1_qsv", "av1_amf"]
+hardware_priority = ["av1_nvenc", "av1_amf", "av1_qsv"]
 software_fallback = "libsvtav1"
 
 [av1.profiles.av1_nvenc]

@@ -43,7 +43,8 @@ unsafe extern "C" fn on_mpv_render_update(cb_ctx: *mut c_void) {
     }
     let state = unsafe { &*(cb_ctx as *const UpdateCallbackState) };
     state.frame_dirty.store(true, Ordering::Release);
-    // Frame decoded & ready for presentation — allow next coalesced scrub seek immediately!
+    // Per libmpv render.h: NEVER call mpv API inside this callback (risk of deadlock).
+    // Clear in-flight flag and immediately wake the event loop so `flush_pending_seek()` runs at <1ms!
     state.seek_in_flight.store(false, Ordering::Release);
     (state.wakeup)();
 }
@@ -112,7 +113,7 @@ impl MpvBackend {
         // Tuned for ultra-fast seek & scrub responsiveness while keeping smooth 4K playback
         let opts = [
             ("vo", vo),
-            ("hwdec", "auto-copy"),
+            ("hwdec", "auto-safe"),
             ("vd-lavc-threads", "0"),
             ("vd-lavc-fast", "yes"),
             ("keep-open", "yes"),
@@ -120,9 +121,10 @@ impl MpvBackend {
             ("hr-seek-framedrop", "yes"),
             ("hr-seek-demuxer-offset", "0"),
             ("demuxer-seekable-cache", "yes"),
-            ("demuxer-max-bytes", "150MiB"),
-            ("demuxer-max-back-bytes", "75MiB"),
+            ("demuxer-max-bytes", "200MiB"),
+            ("demuxer-max-back-bytes", "100MiB"),
             ("cache", "yes"),
+            ("audio-wait-open", "0"),
             ("sws-fast", "yes"),
             ("osc", "no"),
             ("osd-level", "0"),
@@ -229,20 +231,24 @@ impl MpvBackend {
         self.snapshot_version.load(Ordering::Acquire)
     }
 
-    /// Enable fast-decode optimizations while actively scrubbing (skips non-ref deblocking
-    /// for snappier GOP decode).
+    /// True while a seek is currently in flight or queued.
+    pub fn is_seek_in_flight(&self) -> bool {
+        self.seek_in_flight.load(Ordering::Acquire) || self.pending_seek.lock().is_some()
+    }
+
+    /// Enable fast-decode optimizations while actively scrubbing (non-blocking async commands!).
+    /// Skips non-reference B-frames & deblocking for 2-3x snappier GOP decode during drags.
     pub fn set_scrubbing_fast_mode(&self, active: bool) {
-        let _ = self.set_prop_str(
-            "vd-lavc-skiploopfilter",
-            if active { "nonref" } else { "default" },
-        );
+        let mode = if active { "nonref" } else { "default" };
+        let _ = self.set_prop_async("vd-lavc-skiploopfilter", mode);
+        let _ = self.set_prop_async("vd-lavc-skipframe", mode);
     }
 
     /// Immediately dispatch any coalesced scrub seek once the previous frame finishes decoding,
-    /// eliminating up to 5–40 ms wait latency on the mpv event thread.
+    /// eliminating wait latency on the mpv event thread.
     pub fn flush_pending_seek(&self) {
         if self.seek_in_flight.load(Ordering::Acquire)
-            && self.last_seek_sent.lock().elapsed() < Duration::from_millis(36)
+            && self.last_seek_sent.lock().elapsed() < Duration::from_millis(22)
         {
             return;
         }
@@ -414,47 +420,22 @@ impl MpvBackend {
         Ok(())
     }
 
-    fn set_prop_str(&self, name: &str, val: &str) -> Result<(), PlaybackError> {
-        let cn = CString::new(name).unwrap();
-        let cv = CString::new(val).unwrap();
-        let rc = unsafe { (self.api.set_property_string)(self.handle.0, cn.as_ptr(), cv.as_ptr()) };
-        if rc < 0 {
-            return Err(PlaybackError::CommandFailed(self.api.err_str(rc)));
-        }
-        Ok(())
+    /// Non-blocking property setter via `mpv_command_async("set", name, val)` so the UI thread
+    /// NEVER blocks waiting for mpv's decoder thread during scrubbing or seeking!
+    fn set_prop_async(&self, name: &str, val: &str) -> Result<(), PlaybackError> {
+        self.run_cmd(&["set", name, val])
     }
 
-    fn set_prop_f64(&self, name: &str, mut val: f64) -> Result<(), PlaybackError> {
-        let cn = CString::new(name).unwrap();
-        let rc = unsafe {
-            (self.api.set_property)(
-                self.handle.0,
-                cn.as_ptr(),
-                MPV_FORMAT_DOUBLE,
-                (&mut val as *mut f64).cast(),
-            )
-        };
-        if rc < 0 {
-            return Err(PlaybackError::CommandFailed(self.api.err_str(rc)));
-        }
-        Ok(())
+    fn set_prop_str(&self, name: &str, val: &str) -> Result<(), PlaybackError> {
+        self.set_prop_async(name, val)
+    }
+
+    fn set_prop_f64(&self, name: &str, val: f64) -> Result<(), PlaybackError> {
+        self.set_prop_async(name, &format!("{val:.6}"))
     }
 
     fn set_prop_flag(&self, name: &str, val: bool) -> Result<(), PlaybackError> {
-        let cn = CString::new(name).unwrap();
-        let mut flag: c_int = if val { 1 } else { 0 };
-        let rc = unsafe {
-            (self.api.set_property)(
-                self.handle.0,
-                cn.as_ptr(),
-                MPV_FORMAT_FLAG,
-                (&mut flag as *mut c_int).cast(),
-            )
-        };
-        if rc < 0 {
-            return Err(PlaybackError::CommandFailed(self.api.err_str(rc)));
-        }
-        Ok(())
+        self.set_prop_async(name, if val { "yes" } else { "no" })
     }
 }
 
@@ -534,8 +515,9 @@ impl PlaybackBackend for MpvBackend {
             PlaybackCommand::Seek { target_secs, mode } => {
                 let target = target_secs.max(0.0);
                 let in_flight = self.seek_in_flight.load(Ordering::Acquire);
+                let timeout_ms = if mode == SeekMode::Keyframe { 24 } else { 40 };
                 let timed_out =
-                    self.last_seek_sent.lock().elapsed() >= Duration::from_millis(45);
+                    self.last_seek_sent.lock().elapsed() >= Duration::from_millis(timeout_ms);
                 if !in_flight || timed_out {
                     *self.pending_seek.lock() = None;
                     self.seek_in_flight.store(true, Ordering::Release);
@@ -551,6 +533,9 @@ impl PlaybackBackend for MpvBackend {
                     SeekMode::Keyframe => "relative+keyframes",
                     SeekMode::Accurate => "relative+exact",
                 };
+                *self.pending_seek.lock() = None;
+                self.seek_in_flight.store(true, Ordering::Release);
+                *self.last_seek_sent.lock() = Instant::now();
                 self.run_cmd(&["seek", &delta, flag])?;
             }
             PlaybackCommand::StepFrame(dir) => match dir {
@@ -645,7 +630,7 @@ impl PlaybackBackend for MpvBackend {
                 self.bump_version();
             }
             PlaybackCommand::SetHardwareDecode(enable) => {
-                self.set_prop_str("hwdec", if enable { "auto-copy" } else { "no" })?;
+                self.set_prop_str("hwdec", if enable { "auto-safe" } else { "no" })?;
                 self.snapshot.write().hwdec_enabled = enable;
                 self.bump_version();
             }
@@ -768,7 +753,7 @@ fn run_event_loop(
         match ev.event_id {
             MPV_EVENT_NONE => {
                 let can_flush = !seek_in_flight.load(Ordering::Acquire)
-                    || last_seek_sent.lock().elapsed() >= Duration::from_millis(40);
+                    || last_seek_sent.lock().elapsed() >= Duration::from_millis(24);
                 if can_flush && pending_seek.lock().is_some() {
                     flush_pending(&api);
                 }

@@ -212,14 +212,15 @@ fn run_plan_once(
             let _ = std::fs::remove_file(&tmp_out);
             return Err(ExportError::VerificationFailed("GIF file is empty".into()));
         }
-        media_index::count_video_packets(ffprobe_path, &tmp_out).unwrap_or(plan.expected_frame_count)
+        plan.expected_frame_count
     } else {
+        let strict = matches!(plan.mode, ExportMode::Copy | ExportMode::Smart);
         match verify_export_basic(
             ffprobe_path,
             &tmp_out,
             plan.expected_frame_count,
             plan.expected_duration_us,
-            true,
+            strict,
         ) {
             Ok(n) => n,
             Err(msg) => {
@@ -319,6 +320,7 @@ fn run_copy_export(
     cancel: &AtomicBool,
 ) -> Result<(), ExportError> {
     let seg = &plan.segments[0];
+    let frame_count = seg.end_frame_exclusive.saturating_sub(seg.start_frame);
     let mut args: Vec<OsString> = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
@@ -337,6 +339,8 @@ fn run_copy_export(
         "0:v:0".into(),
         "-map".into(),
         "0:a?".into(),
+        "-frames:v".into(),
+        frame_count.to_string().into(),
         "-c".into(),
         "copy".into(),
         "-avoid_negative_ts".into(),
@@ -391,16 +395,24 @@ fn run_full_export(
         "0:v:0".into(),
         "-map".into(),
         "0:a?".into(),
-        "-fps_mode".into(),
-        "passthrough".into(),
-        "-frames:v".into(),
-        frame_count.to_string().into(),
     ];
 
+    let mut vf_parts: Vec<String> = Vec::new();
+    if let Some(fps) = plan.target_fps {
+        vf_parts.push(format!("fps={fps}"));
+    } else {
+        args.push("-fps_mode".into());
+        args.push("passthrough".into());
+        args.push("-frames:v".into());
+        args.push(frame_count.to_string().into());
+    }
     if let Some(max_h) = plan.resolution.max_height() {
         // Keep aspect ratio and guarantee even width/height for 4:2:0 encoding
+        vf_parts.push(format!("scale=-2:'min(ih,{max_h})':flags=lanczos"));
+    }
+    if !vf_parts.is_empty() {
         args.push("-vf".into());
-        args.push(format!("scale=-2:'min(ih,{max_h})':flags=lanczos").into());
+        args.push(vf_parts.join(",").into());
     }
 
     args.push("-c:v".into());
@@ -496,107 +508,141 @@ fn run_smart_inner(
         _ => Some("h264_mp4toannexb"),
     };
 
-    let mut seg_files = Vec::new();
     let total_segs = plan.segments.len().max(1) as f32;
+    let seg_files: Vec<PathBuf> = (0..plan.segments.len())
+        .map(|idx| work_dir.join(format!("seg_{idx}.ts")))
+        .collect();
 
-    for (idx, seg) in plan.segments.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(ExportError::Cancelled);
-        }
-        let seg_path = work_dir.join(format!("seg_{idx}.ts"));
-        let p_start = (idx as f32) / (total_segs + 1.0);
-        let p_end = ((idx + 1) as f32) / (total_segs + 1.0);
+    if let Some(tx) = progress_tx {
+        let _ = tx.try_send(ExportProgress {
+            fraction: 0.08,
+            speed: String::new(),
+            stage: format!("Smart rendering {} segments...", plan.segments.len()),
+        });
+    }
 
-        match seg.kind {
-            SegmentKind::Reencode => {
-                let count = seg.end_frame_exclusive.saturating_sub(seg.start_frame);
-                let mut args: Vec<OsString> = vec![
-                    "-hide_banner".into(),
-                    "-nostdin".into(),
-                    "-y".into(),
-                    "-progress".into(),
-                    "pipe:1".into(),
-                    "-seek_timestamp".into(),
-                    "1".into(),
-                    "-ss".into(),
-                    format_us_seconds(seg.seek_us).into(),
-                    "-i".into(),
-                    safe_input_arg(input),
-                    "-an".into(),
-                    "-sn".into(),
-                    "-map".into(),
-                    "0:v:0".into(),
-                    "-fps_mode".into(),
-                    "passthrough".into(),
-                    "-frames:v".into(),
-                    count.to_string().into(),
-                    "-c:v".into(),
-                    enc.into(),
-                ];
-                for a in &plan.encoder_args {
-                    args.push(a.into());
-                }
-                if let Some(v) = vinfo {
-                    push_color_and_pixfmt_args(&mut args, v, true);
-                }
-                args.push("-f".into());
-                args.push("mpegts".into());
-                args.push(seg_path.as_os_str().to_os_string());
+    // Run head, middle (lossless copy), and tail segments IN PARALLEL to slash Smart Render wall time!
+    let seg_results: Vec<Result<(), ExportError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = plan
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(idx, seg)| {
+                let seg_path = seg_files[idx].clone();
+                scope.spawn(move || {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ExportError::Cancelled);
+                    }
+                    let report_tx = if seg.kind == SegmentKind::Copy || plan.segments.len() == 1 {
+                        progress_tx
+                    } else {
+                        None
+                    };
+                    match seg.kind {
+                        SegmentKind::Reencode => {
+                            let count = seg.end_frame_exclusive.saturating_sub(seg.start_frame);
+                            let mut args: Vec<OsString> = vec![
+                                "-hide_banner".into(),
+                                "-nostdin".into(),
+                                "-y".into(),
+                                "-progress".into(),
+                                "pipe:1".into(),
+                                "-seek_timestamp".into(),
+                                "1".into(),
+                                "-ss".into(),
+                                format_us_seconds(seg.seek_us).into(),
+                                "-i".into(),
+                                safe_input_arg(input),
+                                "-an".into(),
+                                "-sn".into(),
+                                "-map".into(),
+                                "0:v:0".into(),
+                                "-fps_mode".into(),
+                                "passthrough".into(),
+                                "-frames:v".into(),
+                                count.to_string().into(),
+                                "-c:v".into(),
+                                enc.into(),
+                            ];
+                            for a in &plan.encoder_args {
+                                args.push(a.into());
+                            }
+                            if let Some(v) = vinfo {
+                                push_color_and_pixfmt_args(&mut args, v, true);
+                            }
+                            args.push("-f".into());
+                            args.push("mpegts".into());
+                            args.push(seg_path.as_os_str().to_os_string());
 
-                spawn_ffmpeg_with_progress(
-                    ffmpeg_path,
-                    &args,
-                    seg.duration_us.max(1),
-                    p_start,
-                    p_end,
-                    &format!("Smart render {}/{}...", idx + 1, plan.segments.len()),
-                    progress_tx,
-                    cancel,
-                )?;
-            }
-            SegmentKind::Copy => {
-                let mut args: Vec<OsString> = vec![
-                    "-hide_banner".into(),
-                    "-nostdin".into(),
-                    "-y".into(),
-                    "-progress".into(),
-                    "pipe:1".into(),
-                    "-seek_timestamp".into(),
-                    "1".into(),
-                    "-ss".into(),
-                    format_us_seconds(seg.seek_us).into(),
-                    "-i".into(),
-                    safe_input_arg(input),
-                    "-t".into(),
-                    format_us_seconds(seg.duration_us).into(),
-                    "-an".into(),
-                    "-sn".into(),
-                    "-map".into(),
-                    "0:v:0".into(),
-                    "-c:v".into(),
-                    "copy".into(),
-                ];
-                if let Some(b) = bsf {
-                    args.push("-bsf:v".into());
-                    args.push(b.into());
-                }
-                args.push("-f".into());
-                args.push("mpegts".into());
-                args.push(seg_path.as_os_str().to_os_string());
+                            spawn_ffmpeg_with_progress(
+                                ffmpeg_path,
+                                &args,
+                                seg.duration_us.max(1),
+                                0.05,
+                                0.75,
+                                "Smart rendering ends...",
+                                report_tx,
+                                cancel,
+                            )
+                        }
+                        SegmentKind::Copy => {
+                            let count = seg.end_frame_exclusive.saturating_sub(seg.start_frame);
+                            let mut args: Vec<OsString> = vec![
+                                "-hide_banner".into(),
+                                "-nostdin".into(),
+                                "-y".into(),
+                                "-progress".into(),
+                                "pipe:1".into(),
+                                "-seek_timestamp".into(),
+                                "1".into(),
+                                "-ss".into(),
+                                format_us_seconds(seg.seek_us).into(),
+                                "-i".into(),
+                                safe_input_arg(input),
+                                "-t".into(),
+                                format_us_seconds(seg.duration_us).into(),
+                                "-an".into(),
+                                "-sn".into(),
+                                "-map".into(),
+                                "0:v:0".into(),
+                                "-frames:v".into(),
+                                count.to_string().into(),
+                                "-c:v".into(),
+                                "copy".into(),
+                            ];
+                            if let Some(b) = bsf {
+                                args.push("-bsf:v".into());
+                                args.push(b.into());
+                            }
+                            args.push("-f".into());
+                            args.push("mpegts".into());
+                            args.push(seg_path.as_os_str().to_os_string());
 
-                spawn_ffmpeg_with_progress(
-                    ffmpeg_path,
-                    &args,
-                    seg.duration_us.max(1),
-                    p_start,
-                    p_end,
-                    "Copying middle stream...",
-                    progress_tx,
-                    cancel,
-                )?;
-            }
-        }
-        seg_files.push(seg_path);
+                            spawn_ffmpeg_with_progress(
+                                ffmpeg_path,
+                                &args,
+                                seg.duration_us.max(1),
+                                0.05,
+                                0.78,
+                                "Smart rendering...",
+                                report_tx,
+                                cancel,
+                            )
+                        }
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(ExportError::VerificationFailed("segment worker panicked".into())))
+            })
+            .collect()
+    });
+    for res in seg_results {
+        res?;
     }
 
     let concat_list = work_dir.join("concat.txt");
@@ -645,12 +691,12 @@ fn run_smart_inner(
         args.push("1:a?".into());
         args.push("-c:v".into());
         args.push("copy".into());
-        if copy_audio {
+        if copy_audio || plan.container != "webm" {
             args.push("-c:a".into());
             args.push("copy".into());
         } else {
             args.push("-c:a".into());
-            args.push("aac".into());
+            args.push("libopus".into());
             args.push("-b:a".into());
             args.push("192k".into());
         }

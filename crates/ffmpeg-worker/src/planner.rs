@@ -110,6 +110,84 @@ fn codec_compatible_with_container(codec: &str, container: &str) -> bool {
     }
 }
 
+/// Deterministic target video bitrate (kbps) for Native / High / Medium / Low presets:
+/// - `Native` (when Full re-encode is required): targets ~1.05x the source video's actual bitrate
+///   so CQP/CQ never bloats a 10 Mbps source into a 60 Mbps file!
+/// - `High` / `Medium` / `Low`: scaled cleanly by output height, codec efficiency, and FPS.
+fn target_video_bitrate_kbps(
+    quality: QualityPreset,
+    selection: &TrimSelection,
+    index: &FrameIndex,
+    probe: Option<&MediaProbeInfo>,
+    resolution: ResolutionCap,
+    target_fps: Option<u32>,
+    target_codec: &str,
+) -> Option<u32> {
+    if quality == QualityPreset::Native {
+        let src_total_bps = estimate_source_total_bps(selection, index, probe);
+        let src_audio_bps = probe
+            .and_then(|p| p.audio_streams.first())
+            .and_then(|a| a.bit_rate)
+            .unwrap_or(160_000) as f64;
+        let has_audio = probe.is_none_or(|p| !p.audio_streams.is_empty());
+        let src_video_bps =
+            (src_total_bps - if has_audio { src_audio_bps } else { 0.0 }).max(500_000.0);
+        let kbps = ((src_video_bps * 1.05) / 1000.0)
+            .round()
+            .clamp(800.0, 80_000.0) as u32;
+        return Some(((kbps + 50) / 100) * 100);
+    }
+
+    let base_1080p_kbps: f64 = match quality {
+        QualityPreset::Native => unreachable!(),
+        QualityPreset::High => 16_000.0,
+        QualityPreset::Medium => 8_000.0,
+        QualityPreset::Low => 3_500.0,
+    };
+
+    let src_h = probe
+        .and_then(|p| p.video.as_ref())
+        .map(|v| v.height.max(1))
+        .unwrap_or(1080);
+    let eff_h = match resolution.max_height() {
+        Some(cap) => src_h.min(cap),
+        None => src_h,
+    };
+    let res_mult = if eff_h >= 2160 {
+        2.0
+    } else if eff_h >= 1440 {
+        1.45
+    } else if eff_h >= 1080 {
+        1.0
+    } else if eff_h >= 720 {
+        0.55
+    } else {
+        0.30
+    };
+
+    let codec_mult = match target_codec {
+        "av1" => 0.65,
+        "hevc" | "vp9" => 0.75,
+        _ => 1.0,
+    };
+
+    let eff_fps = target_fps.map(|f| f as f64).unwrap_or_else(|| {
+        probe
+            .and_then(|p| p.video.as_ref())
+            .and_then(|v| v.avg_frame_rate.or(v.r_frame_rate))
+            .map(|r| r.as_f64())
+            .filter(|f| *f > 1.0 && *f < 480.0)
+            .unwrap_or(60.0)
+    });
+    let fps_mult = if eff_fps <= 32.0 { 0.75 } else { 1.0 };
+
+    let kbps = (base_1080p_kbps * res_mult * codec_mult * fps_mult)
+        .round()
+        .clamp(600.0, 60_000.0) as u32;
+    // Round to clean 100 kbps increments
+    Some(((kbps + 50) / 100) * 100)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn estimate_video_output_bytes(
     selection: &TrimSelection,
@@ -119,6 +197,8 @@ fn estimate_video_output_bytes(
     mode: ExportMode,
     quality: QualityPreset,
     resolution: ResolutionCap,
+    target_fps: Option<u32>,
+    target_bitrate_kbps: Option<u32>,
     target_codec: &str,
     copy_audio: bool,
 ) -> u64 {
@@ -132,29 +212,43 @@ fn estimate_video_output_bytes(
     let out_bps = match mode {
         ExportMode::Copy | ExportMode::Smart => src_total_bps,
         ExportMode::Full => {
-            let src_video_bps = (src_total_bps - if has_audio { src_audio_bps } else { 0.0 })
-                .max(300_000.0);
-            let src_h = probe
-                .and_then(|p| p.video.as_ref())
-                .map(|v| v.height.max(1))
-                .unwrap_or(1080) as f64;
-            let res_scale = match resolution.max_height() {
-                Some(cap_h) if (cap_h as f64) < src_h => (cap_h as f64 / src_h).powf(1.75),
-                _ => 1.0,
+            let video_bps = if let Some(kbps) = target_bitrate_kbps {
+                (kbps as f64) * 1000.0
+            } else {
+                let src_video_bps = (src_total_bps - if has_audio { src_audio_bps } else { 0.0 })
+                    .max(300_000.0);
+                let src_h = probe
+                    .and_then(|p| p.video.as_ref())
+                    .map(|v| v.height.max(1))
+                    .unwrap_or(1080) as f64;
+                let res_scale = match resolution.max_height() {
+                    Some(cap_h) if (cap_h as f64) < src_h => (cap_h as f64 / src_h).powf(1.75),
+                    _ => 1.0,
+                };
+                let src_fps = probe
+                    .and_then(|p| p.video.as_ref())
+                    .and_then(|v| v.avg_frame_rate.or(v.r_frame_rate))
+                    .map(|r| r.as_f64())
+                    .filter(|f| *f > 1.0 && *f < 480.0)
+                    .unwrap_or(60.0);
+                let fps_scale = match target_fps {
+                    Some(tf) if (tf as f64) < src_fps => (tf as f64 / src_fps).powf(0.55),
+                    _ => 1.0,
+                };
+                let qual_mult = match quality {
+                    QualityPreset::Native => 0.96,
+                    QualityPreset::High => 0.62,
+                    QualityPreset::Medium => 0.36,
+                    QualityPreset::Low => 0.18,
+                };
+                let codec_mult = match target_codec {
+                    "av1" => 0.58,
+                    "hevc" => 0.72,
+                    "vp9" => 0.74,
+                    _ => 1.0,
+                };
+                (src_video_bps * res_scale * fps_scale * qual_mult * codec_mult).max(100_000.0)
             };
-            let qual_mult = match quality {
-                QualityPreset::Native => 0.96,
-                QualityPreset::High => 0.62,
-                QualityPreset::Medium => 0.36,
-                QualityPreset::Low => 0.18,
-            };
-            let codec_mult = match target_codec {
-                "av1" => 0.58,
-                "hevc" => 0.72,
-                "vp9" => 0.74,
-                _ => 1.0,
-            };
-            let video_bps = (src_video_bps * res_scale * qual_mult * codec_mult).max(100_000.0);
             let audio_bps = if !has_audio {
                 0.0
             } else if copy_audio {
@@ -335,6 +429,8 @@ fn plan_export_inner(
             encoder_args: Vec::new(),
             quality: options.quality,
             resolution: ResolutionCap::Original,
+            target_fps: Some(options.gif.fps),
+            target_bitrate_kbps: None,
             gif: options.gif.clone(),
             expected_frame_count: ((clip_secs * options.gif.fps as f64).round() as usize).max(1),
             expected_duration_us: (pts_n - pts_i).max(0),
@@ -380,13 +476,49 @@ fn plan_export_inner(
         video_codec.clone()
     };
 
+    let target_fps = if options.requested_mode == RequestedExportMode::Custom {
+        options.fps.fps()
+    } else {
+        None
+    };
+
     let build_full = |quality: QualityPreset,
                       resolution: ResolutionCap,
                       target_codec: &str,
                       is_native_fallback: bool|
      -> ExportPlan {
-        let (enc, enc_args) =
-            pick_encoder(encoders, target_codec, available_hw, quality, false);
+        let eff_fps = if is_native_fallback { None } else { target_fps };
+        let eff_br = if is_native_fallback {
+            target_video_bitrate_kbps(
+                QualityPreset::Native,
+                selection,
+                index,
+                probe,
+                ResolutionCap::Original,
+                None,
+                target_codec,
+            )
+        } else {
+            options.bitrate.kbps().or_else(|| {
+                target_video_bitrate_kbps(
+                    quality,
+                    selection,
+                    index,
+                    probe,
+                    resolution,
+                    eff_fps,
+                    target_codec,
+                )
+            })
+        };
+        let (enc, enc_args) = pick_encoder(
+            encoders,
+            target_codec,
+            available_hw,
+            quality,
+            eff_br,
+            false,
+        );
         let seek_us = (pts_i - eps).max(0);
         let end_adj = pts_n - eps;
         let dur_us = (end_adj - seek_us).max(1);
@@ -423,6 +555,11 @@ fn plan_export_inner(
             )
         };
 
+        let expected_frames = match eff_fps {
+            Some(fps) => ((clip_secs * fps as f64).round() as usize).max(1),
+            None => (out_idx + 1).saturating_sub(in_idx),
+        };
+
         let est_bytes = estimate_video_output_bytes(
             selection,
             index,
@@ -431,6 +568,8 @@ fn plan_export_inner(
             ExportMode::Full,
             quality,
             resolution,
+            eff_fps,
+            eff_br,
             target_codec,
             options.copy_audio,
         );
@@ -451,8 +590,10 @@ fn plan_export_inner(
             encoder_args: enc_args,
             quality,
             resolution,
+            target_fps: eff_fps,
+            target_bitrate_kbps: eff_br,
             gif: options.gif.clone(),
-            expected_frame_count: (out_idx + 1).saturating_sub(in_idx),
+            expected_frame_count: expected_frames,
             expected_duration_us: (pts_n - pts_i).max(0),
             reencoded_duration_us: (pts_n - pts_i).max(0),
             estimated_size_bytes: est_bytes,
@@ -462,11 +603,13 @@ fn plan_export_inner(
         }
     };
 
-    // Custom mode with non-Native quality, scaling, or codec transcode (or forced fallback) -> direct Full encode
+    // Custom mode with non-Native quality, scaling, FPS override, or codec transcode -> direct Full encode
     let custom_can_lossless_remux = !force_full
         && options.requested_mode == RequestedExportMode::Custom
         && options.quality == QualityPreset::Native
         && options.resolution == ResolutionCap::Original
+        && target_fps.is_none()
+        && options.bitrate.kbps().is_none()
         && chosen_codec_name == video_codec
         && codec_compatible_with_container(&video_codec, &container);
 
@@ -507,6 +650,8 @@ fn plan_export_inner(
             ExportMode::Copy,
             QualityPreset::Native,
             ResolutionCap::Original,
+            None,
+            None,
             &video_codec,
             true,
         );
@@ -527,6 +672,8 @@ fn plan_export_inner(
             encoder_args: Vec::new(),
             quality: QualityPreset::Native,
             resolution: ResolutionCap::Original,
+            target_fps: None,
+            target_bitrate_kbps: None,
             gif: options.gif.clone(),
             expected_frame_count: (out_idx + 1).saturating_sub(in_idx),
             expected_duration_us: (pts_n - pts_i).max(0),
@@ -622,6 +769,7 @@ fn plan_export_inner(
                 &video_codec,
                 available_hw,
                 QualityPreset::Native,
+                None,
                 true,
             );
             let reenc_secs = reencoded_us as f64 / 1_000_000.0;
@@ -636,8 +784,12 @@ fn plan_export_inner(
                 streams.push(StreamPlan {
                     map_spec: "0:a?".into(),
                     kind: "audio".into(),
-                    action: StreamAction::Reencode {
-                        encoder: "aac".into(),
+                    action: if container != "webm" {
+                        StreamAction::Copy
+                    } else {
+                        StreamAction::Reencode {
+                            encoder: "libopus".into(),
+                        }
                     },
                 });
             }
@@ -651,8 +803,10 @@ fn plan_export_inner(
                 ExportMode::Smart,
                 QualityPreset::Native,
                 ResolutionCap::Original,
+                None,
+                None,
                 &video_codec,
-                false,
+                true,
             );
             return ExportPlan {
                 mode: ExportMode::Smart,
@@ -663,6 +817,8 @@ fn plan_export_inner(
                 encoder_args: enc_args,
                 quality: QualityPreset::Native,
                 resolution: ResolutionCap::Original,
+                target_fps: None,
+                target_bitrate_kbps: None,
                 gif: options.gif.clone(),
                 expected_frame_count: out_excl - in_idx,
                 expected_duration_us: (pts_n - pts_i).max(0),

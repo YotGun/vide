@@ -6,9 +6,9 @@ use egui::{
     FontId, Id, LayerId, Layout, Order, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
 };
 use media_core::{
-    ExportMode, GifDither, PlaybackCommand, PlaybackState, QualityPreset, RequestedExportMode,
-    ResolutionCap, SeekMode, StepDirection, TrackKind, VideoCodecChoice, VideoFitMode,
-    time::format_micros_hms_ms, time::format_secs_compact,
+    ExportMode, FpsChoice, GifDither, PlaybackCommand, PlaybackState, QualityPreset,
+    RequestedExportMode, ResolutionCap, SeekMode, StepDirection, TrackKind, VideoCodecChoice,
+    VideoFitMode, time::format_micros_hms_ms, time::format_secs_compact,
 };
 
 // ============================================================================
@@ -1325,26 +1325,67 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
 fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: f32) {
     let ctx = ui.ctx().clone();
     let dur = state.snapshot.duration_secs.max(0.001);
-    let pos = if state.scrubbing_seek || state.scrub_refine_at.is_some() {
-        state.scrub_preview_secs
-    } else {
-        state.snapshot.position_secs
-    };
-    let frac = (pos / dur).clamp(0.0, 1.0) as f32;
 
-    // Compact dynamic time column width so timestamps hug the seek track cleanly (no excess void!)
+    // Fixed time column width (always reserves space for leading `-`) so toggling remaining time
+    // NEVER shifts the seekbar width or cursor position!
     let has_hours = dur >= 3600.0;
     let left_w = if has_hours { 56.0 } else { 40.0 };
-    let right_w = if has_hours {
-        if state.show_remaining_time { 62.0 } else { 56.0 }
-    } else if state.show_remaining_time {
-        48.0
-    } else {
-        40.0
-    };
+    let right_w = if has_hours { 62.0 } else { 48.0 };
     let time_gap = 10.0;
 
     let cy = rect.center().y;
+    let track_outer = Rect::from_min_max(
+        pos2(rect.min.x + left_w + time_gap, rect.min.y),
+        pos2(rect.max.x - right_w - time_gap, rect.max.y),
+    );
+    let resp = ui
+        .interact(track_outer, Id::new("osc_seekbar"), Sense::click_and_drag())
+        .on_hover_cursor(if state.scrubbing_seek {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::PointingHand
+        });
+
+    // Process click/drag interaction BEFORE painting playhead & timestamps so jumps land on the
+    // exact same frame with ZERO mouse-up delay and ZERO 1-frame snap-back!
+    let press_id = Id::new("osc_seek_press_x");
+    if resp.drag_started()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        ctx.data_mut(|d| d.insert_temp(press_id, p.x));
+        let f = ((p.x - track_outer.min.x) / track_outer.width()).clamp(0.0, 1.0) as f64;
+        state.click_seek_timeline(f * dur);
+    }
+    if resp.dragged()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let origin_x = ctx.data(|d| d.get_temp::<f32>(press_id)).unwrap_or(p.x);
+        if state.scrubbing_seek || (p.x - origin_x).abs() >= 3.0 {
+            if !state.scrubbing_seek {
+                state.begin_scrub();
+                state.scrubbing_seek = true;
+            }
+            let f = ((p.x - track_outer.min.x) / track_outer.width()).clamp(0.0, 1.0) as f64;
+            let target = f * dur;
+            if (target - state.scrub_preview_secs).abs() > 0.004 {
+                state.scrub_to_adaptive(target);
+            }
+        }
+    } else if resp.drag_stopped() {
+        ctx.data_mut(|d| d.remove::<f32>(press_id));
+        if state.scrubbing_seek {
+            let target = state.scrub_preview_secs;
+            state.end_scrub(Some(target));
+        }
+    } else if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let f = ((p.x - track_outer.min.x) / track_outer.width()).clamp(0.0, 1.0) as f64;
+        state.click_seek_timeline(f * dur);
+    }
+
+    let pos = state.display_position_secs();
+    let frac = (pos / dur).clamp(0.0, 1.0) as f32;
     let time_font = mono(T_CONTROL);
     let time_col = with_alpha(INK_MUTED, alpha);
 
@@ -1380,17 +1421,6 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
         state.show_remaining_time = !state.show_remaining_time;
     }
 
-    let track_outer = Rect::from_min_max(
-        pos2(rect.min.x + left_w + time_gap, rect.min.y),
-        pos2(rect.max.x - right_w - time_gap, rect.max.y),
-    );
-    let resp = ui
-        .interact(track_outer, Id::new("osc_seekbar"), Sense::click_and_drag())
-        .on_hover_cursor(if state.scrubbing_seek {
-            CursorIcon::Grabbing
-        } else {
-            CursorIcon::PointingHand
-        });
     let hovered = resp.hovered() || resp.dragged() || state.scrubbing_seek;
     let ht = ctx.animate_bool_with_time(Id::new("osc_seek_ht"), hovered, HOVER_ANIM_SECS);
     let bar_h = 2.5 + 2.0 * ht;
@@ -1454,33 +1484,6 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
             Align2::CENTER_BOTTOM,
             tip_a,
         );
-    }
-
-    if resp.drag_started() {
-        state.begin_scrub();
-        state.scrubbing_seek = true;
-        if let Some(p) = resp.interact_pointer_pos() {
-            let f = ((p.x - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0) as f64;
-            state.scrub_to_adaptive(f * dur);
-        }
-    }
-    if resp.dragged()
-        && let Some(p) = resp.interact_pointer_pos()
-    {
-        let f = ((p.x - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0) as f64;
-        let target = f * dur;
-        if (target - state.scrub_preview_secs).abs() > 0.004 || !state.scrubbing_seek {
-            state.scrubbing_seek = true;
-            state.scrub_to_adaptive(target);
-        }
-    } else if resp.drag_stopped() {
-        let target = state.scrub_preview_secs;
-        state.end_scrub(Some(target));
-    } else if resp.clicked()
-        && let Some(p) = resp.interact_pointer_pos()
-    {
-        let f = ((p.x - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0) as f64;
-        state.instant_seek_with_refine(f * dur);
     }
 }
 
@@ -1656,11 +1659,9 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     let in_f = (state.trim_in_idx as f32 / max_idx).clamp(0.0, 1.0);
     let out_f = (state.trim_out_idx as f32 / max_idx).clamp(in_f, 1.0);
     let dur = state.snapshot.duration_secs.max(0.001);
-    let play_f = (state.snapshot.position_secs / dur).clamp(0.0, 1.0) as f32;
 
     let in_x = track_rect.min.x + track_rect.width() * in_f;
     let out_x = track_rect.min.x + track_rect.width() * out_f;
-    let play_x = track_rect.min.x + track_rect.width() * play_f;
 
     // Cobalt Blue #2D81FF selection region
     let sel_rect = Rect::from_min_max(
@@ -1681,38 +1682,72 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         Stroke::new(2.0, with_alpha(ACCENT_BLUE, alpha)),
     );
 
-    // Track body scrub
+    // Track body scrub — handle BEFORE painting playhead so clicks land on the exact same frame!
+    let ctx = ui.ctx().clone();
     let track_resp = ui
         .interact(track_rect, Id::new("trim_track_scrub"), Sense::click_and_drag())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    if track_resp.drag_started() {
-        state.begin_scrub();
-        state.dragging_trim_handle = true;
-    }
-    if (track_resp.clicked() || track_resp.dragged())
-        && let Some(p) = track_resp.interact_pointer_pos()
-    {
-        let f = ((p.x - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
+        .on_hover_cursor(if state.dragging_trim_handle {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::PointingHand
+        });
+    let trim_press_id = Id::new("trim_track_press_x");
+    let seek_trim_at = |state: &mut AppState, px: f32, is_drag: bool| {
+        let f = ((px - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
         if total_frames > 0 {
-            let idx = (f * max_idx).round() as usize;
-            if track_resp.dragged() {
+            // Clamp strictly inside [trim_in_idx, trim_out_idx] so clicking left/right of trim snaps to IN/OUT!
+            let raw_idx = (f * max_idx).round() as usize;
+            let idx = raw_idx.clamp(state.trim_in_idx, state.trim_out_idx);
+            if is_drag {
                 state.seek_to_frame(idx, SeekMode::Keyframe);
             } else if let Some(ts) = state.current_index.as_ref().and_then(|i| i.timestamp(idx)) {
                 state.current_frame_idx = idx;
-                state.instant_seek_with_refine(ts.to_secs_f64());
+                state.click_seek_timeline(ts.to_secs_f64());
             }
-        } else if track_resp.dragged() {
-            state.scrub_to_adaptive(f as f64 * dur);
         } else {
-            state.instant_seek_with_refine(f as f64 * dur);
+            let mut target = f as f64 * dur;
+            if let Some((in_s, out_s)) = state.trim_bounds_secs() {
+                target = target.clamp(in_s, out_s);
+            }
+            if is_drag {
+                state.scrub_to_adaptive(target);
+            } else {
+                state.click_seek_timeline(target);
+            }
         }
+    };
+    if track_resp.drag_started()
+        && let Some(p) = track_resp.interact_pointer_pos()
+    {
+        ctx.data_mut(|d| d.insert_temp(trim_press_id, p.x));
+        seek_trim_at(state, p.x, false);
     }
-    if track_resp.drag_stopped() {
-        let target = state.scrub_preview_secs;
-        state.end_scrub(Some(target));
+    if track_resp.dragged()
+        && let Some(p) = track_resp.interact_pointer_pos()
+    {
+        let origin_x = ctx.data(|d| d.get_temp::<f32>(trim_press_id)).unwrap_or(p.x);
+        if state.dragging_trim_handle || (p.x - origin_x).abs() >= 3.0 {
+            if !state.dragging_trim_handle {
+                state.begin_scrub();
+                state.dragging_trim_handle = true;
+            }
+            seek_trim_at(state, p.x, true);
+        }
+    } else if track_resp.drag_stopped() {
+        ctx.data_mut(|d| d.remove::<f32>(trim_press_id));
+        if state.dragging_trim_handle {
+            let target = state.scrub_preview_secs;
+            state.end_scrub(Some(target));
+        }
+    } else if track_resp.clicked()
+        && let Some(p) = track_resp.interact_pointer_pos()
+    {
+        seek_trim_at(state, p.x, false);
     }
 
-    // Playhead vertical indicator
+    // Playhead vertical indicator (reads unified display_position_secs — ZERO 1-frame snap-back!)
+    let play_f = (state.display_position_secs() / dur).clamp(0.0, 1.0) as f32;
+    let play_x = track_rect.min.x + track_rect.width() * play_f;
     painter.line_segment(
         [pos2(play_x, track_rect.min.y - 3.0), pos2(play_x, track_rect.max.y + 3.0)],
         Stroke::new(1.8, with_alpha(INK_STRONG, alpha)),
@@ -2406,8 +2441,8 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
 
                 ui.add_space(14.0);
 
-                // EXACT 204.0px fixed-height mode body across ALL 3 tabs + smooth tab switch fade/settle!
-                const BODY_H: f32 = 204.0;
+                // EXACT 240.0px fixed-height mode body across ALL 3 tabs + smooth tab switch fade/settle!
+                const BODY_H: f32 = 240.0;
                 let tab_a = state.export_tab_alpha.clamp(0.0, 1.0);
                 let tab_slide = (1.0 - tab_a) * 5.0;
                 let (body_rect, _) = ui.allocate_exact_size(vec2(sheet_w, BODY_H), Sense::hover());
@@ -2459,7 +2494,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                             }
                         }
                         RequestedExportMode::Custom => {
-                            // 4×28 + 3×8 + 10 + 24 + 8 + 26 = exact 204px!
+                            // 5×28 + 4×8 + 10 + 24 + 8 + 26 = exact 240px!
                             plan_dirty |= artcraft_form_row(ui, "QUALITY", sheet_w, |ui| {
                                 artcraft_segmented_strip(
                                     ui,
@@ -2529,6 +2564,22 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                         (ResolutionCap::P480, "480P"),
                                     ],
                                     &mut state.export_resolution,
+                                    !state.export_running,
+                                    false,
+                                )
+                            });
+                            ui.add_space(S_SM);
+                            plan_dirty |= artcraft_form_row(ui, "FPS", sheet_w, |ui| {
+                                artcraft_segmented_strip(
+                                    ui,
+                                    "custom_fps_seg",
+                                    &[
+                                        (FpsChoice::Source, "SOURCE"),
+                                        (FpsChoice::Fps60, "60"),
+                                        (FpsChoice::Fps30, "30"),
+                                        (FpsChoice::Fps24, "24"),
+                                    ],
+                                    &mut state.export_fps,
                                     !state.export_running,
                                     false,
                                 )
@@ -2607,6 +2658,13 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                             .as_deref()
                                             .unwrap_or("LIBX264")
                                             .to_uppercase();
+                                        let mut parts = vec![enc];
+                                        if let Some(kbps) = plan.target_bitrate_kbps {
+                                            parts.push(format!("{:.1}M", kbps as f64 / 1000.0));
+                                        }
+                                        if let Some(fps) = plan.target_fps {
+                                            parts.push(format!("{fps}FPS"));
+                                        }
                                         let aud = if plan.container == "webm" {
                                             format!("OPUS {}", plan.quality.audio_bitrate().to_uppercase())
                                         } else if state.export_copy_audio {
@@ -2614,7 +2672,8 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                         } else {
                                             format!("AAC {}", plan.quality.audio_bitrate().to_uppercase())
                                         };
-                                        format!("{enc} · {aud}")
+                                        parts.push(aud);
+                                        parts.join(" · ")
                                     }
                                 };
                                 draw_artcraft_spec_table(
@@ -2743,6 +2802,10 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     .inner;
                 if edit_resp.changed() {
                     state.export_output_path = buf.into();
+                    state.export_path_custom = true;
+                }
+                if edit_resp.lost_focus() {
+                    state.enforce_export_output_extension();
                 }
                 ui.painter().rect_stroke(
                     input_rect,
@@ -2866,48 +2929,162 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     };
     let ttl_ms = if toast.reveal_path.is_some() { 9000.0 } else { 5000.0 };
     let elapsed_ms = toast.created_at.elapsed().as_secs_f32() * 1000.0;
-    let alpha = if elapsed_ms < 120.0 {
-        (elapsed_ms / 120.0).clamp(0.0, 1.0)
-    } else if elapsed_ms > ttl_ms - 200.0 {
-        ((ttl_ms - elapsed_ms) / 200.0).clamp(0.0, 1.0)
+    let alpha = if elapsed_ms < 140.0 {
+        ease_hover((elapsed_ms / 140.0).clamp(0.0, 1.0))
+    } else if elapsed_ms > ttl_ms - 220.0 {
+        ease_hover(((ttl_ms - elapsed_ms) / 220.0).clamp(0.0, 1.0))
     } else {
         1.0
     };
-    let slide = (1.0 - alpha) * 4.0;
+    if alpha < 0.01 {
+        return;
+    }
+    let slide_y = (1.0 - alpha) * 6.0;
+    let accent = if toast.is_error { DANGER_RED } else { ACCENT_BLUE };
+    let border = if toast.is_error { DANGER_RED } else { LINE_STRONG };
+
+    // Sleek 34px architectural notification strip anchored cleanly at top-center
+    let h = 34.0;
+    let close_w = 34.0;
+    let has_reveal = toast.reveal_path.is_some();
+    let reveal_label = "SHOW IN FOLDER ↗";
 
     let mut dismiss = false;
+    let mut reveal = false;
     egui::Area::new(Id::new("vide_toast"))
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 22.0 - slide))
+        .anchor(Align2::CENTER_TOP, vec2(0.0, 20.0 - slide_y))
         .order(Order::Tooltip)
         .show(ctx, |ui| {
-            let border = if toast.is_error { DANGER_RED } else { LINE_STRONG };
-            let frame = egui::Frame::NONE
-                .fill(with_alpha(BG_RAISED, alpha))
-                .stroke(Stroke::new(1.0, with_alpha(border, alpha)))
-                .corner_radius(CornerRadius::same(0))
-                .inner_margin(egui::Margin::symmetric(14, 8));
-            frame.show(ui, |ui| {
-                ui.set_max_width((screen.width() - 80.0).max(260.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(S_SM, 0.0);
-                    ui.label(
-                        egui::RichText::new(&toast.message)
-                            .size(T_CONTROL)
-                            .family(FontFamily::Monospace)
-                            .color(with_alpha(INK_STRONG, alpha)),
-                    );
-                    if let Some(p) = &toast.reveal_path
-                        && artcraft_tag_btn(ui, "SHOW IN FOLDER ↗", true).clicked()
-                    {
-                        show_in_folder(p);
-                        dismiss = true;
-                    }
-                    if artcraft_tag_btn(ui, "×", false).clicked() {
-                        dismiss = true;
-                    }
-                });
-            });
+            let p = ui.painter().clone();
+            let reveal_w = if has_reveal {
+                let rg = p.layout_no_wrap(reveal_label.to_string(), mono(T_LABEL), INK_PRIMARY);
+                (rg.size().x + 24.0).ceil()
+            } else {
+                0.0
+            };
+
+            let max_total_w = (screen.width() - 164.0).max(260.0);
+            let max_msg_w = (max_total_w - 2.0 - 14.0 - 16.0 - reveal_w - close_w).max(110.0);
+
+            // Split "SAVED  filename.mp4" into a subtle status tag + crisp uppercase filename
+            let (tag_opt, body_raw) = if let Some(rest) = toast.message.strip_prefix("SAVED  ") {
+                (Some("SAVED"), rest.to_uppercase())
+            } else {
+                (None, toast.message.to_uppercase())
+            };
+
+            let tag_galley = tag_opt.map(|t| p.layout_no_wrap(t.to_string(), mono(T_LABEL), with_alpha(INK_FAINT, alpha)));
+            let tag_space = tag_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+
+            let mut body_txt = body_raw;
+            let body_max_w = (max_msg_w - tag_space).max(60.0);
+            let mut body_galley = p.layout_no_wrap(body_txt.clone(), mono(T_CONTROL), with_alpha(INK_STRONG, alpha));
+            if body_galley.size().x > body_max_w {
+                while body_txt.chars().count() > 6 && body_galley.size().x > body_max_w {
+                    body_txt.pop();
+                    body_galley = p.layout_no_wrap(format!("{body_txt}…"), mono(T_CONTROL), with_alpha(INK_STRONG, alpha));
+                }
+            }
+
+            let msg_w = 2.0 + 14.0 + tag_space + body_galley.size().x + 16.0;
+            let total_w = (msg_w + reveal_w + close_w).ceil();
+            let (bar_rect, _) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
+
+            // Base fill + 1px architectural border + 2px left status accent rule
+            p.rect_filled(
+                bar_rect,
+                0.0,
+                with_alpha(Color32::from_rgba_unmultiplied(16, 16, 20, 244), alpha),
+            );
+            p.rect_filled(
+                Rect::from_min_size(bar_rect.min, vec2(2.0, h)),
+                0.0,
+                with_alpha(accent, alpha),
+            );
+
+            // Message text (dead-centered vertically)
+            let mut tx = bar_rect.min.x + 16.0;
+            if let Some(tg) = tag_galley {
+                let ty = bar_rect.center().y - tg.size().y * 0.5;
+                p.galley(pos2(tx, ty), tg, with_alpha(INK_FAINT, alpha));
+                tx += tag_space;
+            }
+            let by = bar_rect.center().y - body_galley.size().y * 0.5;
+            p.galley(pos2(tx, by), body_galley, with_alpha(INK_STRONG, alpha));
+
+            // Optional flush "SHOW IN FOLDER ↗" cell with smooth ArtCraft white-hover inversion
+            let mut ax = bar_rect.min.x + msg_w;
+            if has_reveal {
+                let r_rect = Rect::from_min_size(pos2(ax, bar_rect.min.y), vec2(reveal_w, h));
+                let r_resp = ui
+                    .interact(r_rect, Id::new("toast_reveal_btn"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let r_ht = ease_hover(ctx.animate_bool_with_time(
+                    Id::new("toast_reveal_h"),
+                    r_resp.hovered(),
+                    HOVER_ANIM_SECS,
+                ));
+                if r_ht > 0.01 {
+                    p.rect_filled(r_rect, 0.0, with_alpha(INVERT_BG, alpha * r_ht));
+                }
+                let vx = ax.round() + 0.5;
+                p.line_segment(
+                    [pos2(vx, bar_rect.min.y + 1.0), pos2(vx, bar_rect.max.y - 1.0)],
+                    Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+                );
+                p.text(
+                    r_rect.center(),
+                    Align2::CENTER_CENTER,
+                    reveal_label,
+                    mono(T_LABEL),
+                    lerp_color(with_alpha(INK_PRIMARY, alpha), with_alpha(INVERT_FG, alpha), r_ht),
+                );
+                if r_resp.clicked() {
+                    reveal = true;
+                    dismiss = true;
+                }
+                ax += reveal_w;
+            }
+
+            // Flush 34×34 vector close button
+            let c_rect = Rect::from_min_size(pos2(ax, bar_rect.min.y), vec2(close_w, h));
+            let c_resp = ui
+                .interact(c_rect, Id::new("toast_close_btn"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let c_ht = ease_hover(ctx.animate_bool_with_time(
+                Id::new("toast_close_h"),
+                c_resp.hovered(),
+                HOVER_ANIM_SECS,
+            ));
+            if c_ht > 0.01 {
+                p.rect_filled(c_rect, 0.0, with_alpha(INVERT_BG, alpha * c_ht));
+            }
+            let cx_line = ax.round() + 0.5;
+            p.line_segment(
+                [pos2(cx_line, bar_rect.min.y + 1.0), pos2(cx_line, bar_rect.max.y - 1.0)],
+                Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+            );
+            let x_col = lerp_color(with_alpha(INK_MUTED, alpha), with_alpha(INVERT_FG, alpha), c_ht);
+            let xc = c_rect.center();
+            let xr = 4.0;
+            p.line_segment([pos2(xc.x - xr, xc.y - xr), pos2(xc.x + xr, xc.y + xr)], Stroke::new(1.4, x_col));
+            p.line_segment([pos2(xc.x + xr, xc.y - xr), pos2(xc.x - xr, xc.y + xr)], Stroke::new(1.4, x_col));
+            if c_resp.clicked() {
+                dismiss = true;
+            }
+
+            // Crisp outer 1px border
+            p.rect_stroke(
+                bar_rect,
+                0.0,
+                Stroke::new(1.0, with_alpha(border, alpha * 0.85)),
+                StrokeKind::Inside,
+            );
         });
+
+    if reveal && let Some(p) = &toast.reveal_path {
+        show_in_folder(p);
+    }
     if dismiss {
         state.toast = None;
     }
@@ -3166,33 +3343,6 @@ fn artcraft_secondary_btn_at(
     painter.rect_filled(rect, 0.0, bg);
     painter.rect_stroke(rect, 0.0, Stroke::new(1.0, border), StrokeKind::Inside);
     painter.text(rect.center(), Align2::CENTER_CENTER, label, mono(T_CONTROL), fg);
-    resp
-}
-
-fn artcraft_tag_btn(ui: &mut egui::Ui, label: &str, inverted: bool) -> egui::Response {
-    let font = mono(T_LABEL);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), INK_STRONG);
-    let size = galley.size() + vec2(14.0, 8.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ease_hover(ui.ctx().animate_bool_with_time(
-        Id::new(("tag_btn_h", label)),
-        resp.hovered(),
-        HOVER_ANIM_SECS,
-    ));
-    let painter = ui.painter();
-    let (bg, fg, border) = if inverted {
-        (lerp_color(INVERT_BG, INVERT_BG_HOVER, ht), INVERT_FG, INVERT_BG)
-    } else {
-        (
-            lerp_color(BG_SUNKEN, INVERT_BG, ht),
-            lerp_color(INK_PRIMARY, INVERT_FG, ht),
-            lerp_color(LINE_SOLID, INVERT_BG, ht),
-        )
-    };
-    painter.rect_filled(rect, 0.0, bg);
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, border), StrokeKind::Inside);
-    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     resp
 }
 
