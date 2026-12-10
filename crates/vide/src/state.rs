@@ -167,6 +167,10 @@ pub struct AppState {
     pub direct_launch_loading: bool,
     pub loading_path: Option<PathBuf>,
     loading_started_at: Option<Instant>,
+    /// Video-to-video switch transition (Next/Prev arrows, drag-drop, Ctrl+O, or external double-click).
+    pub switching_video: bool,
+    switch_target_path: Option<PathBuf>,
+    switch_started_at: Option<Instant>,
     load_fade_hold_until: Option<Instant>,
     load_fade_t: f32,
     pub load_fade_alpha: f32,
@@ -338,6 +342,9 @@ impl AppState {
             direct_launch_loading: false,
             loading_path: None,
             loading_started_at: None,
+            switching_video: false,
+            switch_target_path: None,
+            switch_started_at: None,
             load_fade_hold_until: None,
             load_fade_t: 0.0,
             load_fade_alpha: 0.0,
@@ -452,15 +459,25 @@ impl AppState {
         self.editing_title = false;
         self.ui_manually_hidden = false;
         self.hide_click_pos = None;
-        self.last_fitted_dims = (0, 0);
         self.pending_aspect_fit = None;
         if from_landing {
+            self.last_fitted_dims = (0, 0);
             self.loading_from_landing = true;
             self.loading_path = Some(path.clone());
             self.loading_started_at = Some(Instant::now());
+            self.switching_video = false;
+            self.switch_target_path = None;
+            self.switch_started_at = None;
             self.load_fade_hold_until = None;
             self.load_fade_t = 0.0;
             self.load_fade_alpha = 0.0;
+        } else {
+            // Smooth video-to-video transition (Next/Prev, external double-click, drag-drop, Ctrl+O):
+            // fade cleanly into #121316 while mpv decodes the new file in parallel, then reveal!
+            self.switching_video = true;
+            self.switch_target_path = Some(path.clone());
+            self.switch_started_at = Some(Instant::now());
+            self.load_fade_hold_until = None;
         }
         self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
         self.poke_hud();
@@ -473,8 +490,12 @@ impl AppState {
             })
         {
             self.loading_from_landing = false;
+            self.direct_launch_loading = false;
             self.loading_path = None;
             self.loading_started_at = None;
+            self.switching_video = false;
+            self.switch_target_path = None;
+            self.switch_started_at = None;
             self.show_toast(format!("COULD NOT OPEN FILE: {e}"), true, None);
             return;
         }
@@ -490,21 +511,50 @@ impl AppState {
     /// Called by `main.rs` once libmpv has rendered an actual video frame into `VideoFbo`.
     /// Fits the window cleanly behind a brief flat `#121316` canvas, then performs a clean simple fade!
     pub fn notify_video_frame_rendered(&mut self) {
-        if !self.loading_from_landing {
+        let dims = (self.snapshot.video_width, self.snapshot.video_height);
+        if self.loading_from_landing {
+            if dims.0 > 0 && dims.1 > 0 {
+                self.loading_from_landing = false;
+                self.direct_launch_loading = false;
+                self.loading_path = None;
+                self.loading_started_at = None;
+                self.last_fitted_dims = dims;
+                self.pending_aspect_fit = Some(dims);
+                // Hold solid #121316 veil for 45 ms while Win32 finishes aspect resize, then fade cleanly!
+                self.load_fade_hold_until = Some(Instant::now() + Duration::from_millis(45));
+                self.load_fade_t = 1.0;
+                self.load_fade_alpha = 1.0;
+                self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
+                self.poke_hud();
+            }
             return;
         }
-        let dims = (self.snapshot.video_width, self.snapshot.video_height);
-        if dims.0 > 0 && dims.1 > 0 {
-            self.loading_from_landing = false;
-            self.direct_launch_loading = false;
-            self.loading_path = None;
-            self.loading_started_at = None;
+
+        if self.switching_video
+            && self.snapshot.path.as_ref() == self.switch_target_path.as_ref()
+            && dims.0 > 0
+            && dims.1 > 0
+        {
+            let prev_dims = self.last_fitted_dims;
+            let same_aspect = prev_dims.0 > 0
+                && prev_dims.1 > 0
+                && ((prev_dims.0 as f64 / prev_dims.1 as f64)
+                    - (dims.0 as f64 / dims.1 as f64))
+                    .abs()
+                    < 0.01;
+            self.switching_video = false;
+            self.switch_target_path = None;
+            self.switch_started_at = None;
             self.last_fitted_dims = dims;
             self.pending_aspect_fit = Some(dims);
-            // Hold solid #121316 veil for 45 ms while Win32 finishes aspect resize, then fade cleanly!
-            self.load_fade_hold_until = Some(Instant::now() + Duration::from_millis(45));
-            self.load_fade_t = 1.0;
-            self.load_fade_alpha = 1.0;
+            // Brief subtle dip (0 ms hold when aspect ratio matches, 16 ms when window resizes)
+            self.load_fade_t = self.load_fade_t.max(0.68);
+            self.load_fade_alpha = smoothstep(self.load_fade_t);
+            self.load_fade_hold_until = if same_aspect {
+                None
+            } else {
+                Some(Instant::now() + Duration::from_millis(16))
+            };
             self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
             self.poke_hud();
         }
@@ -1279,6 +1329,7 @@ impl AppState {
 
             let dims = (self.snapshot.video_width, self.snapshot.video_height);
             if !self.loading_from_landing
+                && !self.switching_video
                 && dims.0 > 0
                 && dims.1 > 0
                 && dims != self.last_fitted_dims
@@ -1314,6 +1365,32 @@ impl AppState {
                         self.pending_aspect_fit = Some(dims);
                     }
                     self.poke_hud();
+                }
+            }
+        }
+
+        // Safety fallback for video-to-video switch (audio-only files or failed loads)
+        if self.switching_video {
+            let timed_out = self
+                .switch_started_at
+                .is_some_and(|s| s.elapsed() >= Duration::from_millis(1200));
+            let audio_ready = self.snapshot.path.as_ref() == self.switch_target_path.as_ref()
+                && matches!(
+                    self.snapshot.state,
+                    PlaybackState::Playing | PlaybackState::ReadyPaused
+                )
+                && self.snapshot.video_width == 0
+                && self
+                    .switch_started_at
+                    .is_some_and(|s| s.elapsed() >= Duration::from_millis(220));
+            if matches!(self.snapshot.state, PlaybackState::Failed(_)) || audio_ready || timed_out {
+                self.switching_video = false;
+                self.switch_target_path = None;
+                self.switch_started_at = None;
+                let dims = (self.snapshot.video_width, self.snapshot.video_height);
+                if dims.0 > 0 && dims.1 > 0 {
+                    self.last_fitted_dims = dims;
+                    self.pending_aspect_fit = Some(dims);
                 }
             }
         }
@@ -1565,13 +1642,18 @@ impl AppState {
         self.title_edit_alpha = smoothstep(self.title_edit_t);
 
         // Clean simple fade-in from #121316 after video aspect fit settles (ZERO vertical jump!)
-        if let Some(until) = self.load_fade_hold_until {
-            if Instant::now() >= until {
-                self.load_fade_hold_until = None;
+        if self.switching_video {
+            // Ultra-snappy 45 ms dip while mpv decodes the new video in parallel
+            self.load_fade_t = move_linear(self.load_fade_t, 1.0, dt_secs / 0.045);
+        } else {
+            if let Some(until) = self.load_fade_hold_until {
+                if Instant::now() >= until {
+                    self.load_fade_hold_until = None;
+                }
             }
-        }
-        if self.load_fade_hold_until.is_none() && self.load_fade_t > 0.0 {
-            self.load_fade_t = move_linear(self.load_fade_t, 0.0, dt_secs / 0.18);
+            if self.load_fade_hold_until.is_none() && self.load_fade_t > 0.0 {
+                self.load_fade_t = move_linear(self.load_fade_t, 0.0, dt_secs / 0.105);
+            }
         }
         self.load_fade_alpha = smoothstep(self.load_fade_t);
     }
@@ -1590,6 +1672,7 @@ impl AppState {
             || self.load_fade_t > 0.0
             || self.fs_veil_alpha > 0.001
             || self.loading_from_landing
+            || self.switching_video
             || self.scrubbing_seek
             || self.dragging_trim_handle
             || self.scrub_refine_at.is_some()

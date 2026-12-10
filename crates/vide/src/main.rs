@@ -487,7 +487,9 @@ impl VideApp {
                 rt.video_fbo.valid = true;
                 rendered_new_video = mpv_updated;
             }
-            if rendered_new_video && self.state.loading_from_landing {
+            if rendered_new_video
+                && (self.state.loading_from_landing || self.state.switching_video)
+            {
                 self.state.notify_video_frame_rendered();
                 if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
                     window_win::fit_window_to_video_aspect(&rt.window, vw, vh);
