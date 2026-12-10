@@ -1,23 +1,14 @@
 <div align="center">
 
-<!-- ======================================================================= -->
-<!-- LOGO PLACEHOLDER (Work in progress — replace with final logo asset)     -->
-<!-- <img src="docs/assets/logo.png" alt="vide logo" width="128" />          -->
-<!-- ======================================================================= -->
-
-```text
-┌─────────────────────────────────────────────┐
-│                 V I D E  ▪                  │
-│          [ LOGO WORK IN PROGRESS ]          │
-└─────────────────────────────────────────────┘
-```
+<img src="docs/assets/logo.png" alt="vide logo" width="128" />
 
 # vide
 
 **A fast, borderless native Rust desktop media viewer with frame-exact video trimming.**
 
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-2D81FF?style=flat-square)](#building-from-source)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-2D81FF?style=flat-square)](#download)
+[![Releases](https://img.shields.io/github/v/release/YotGun/vide?style=flat-square&label=Release&color=2D81FF)](https://github.com/YotGun/vide/releases)
 [![License](https://img.shields.io/badge/License-GPL--2.0--or--later-F2F1EE?style=flat-square)](#license)
 
 </div>
@@ -26,21 +17,33 @@
 
 ## Overview
 
-`vide` is built for instant everyday media viewing and quick, **frame-exact** video clipping — combining the simplicity of Windows Movies & TV with fast native performance and a sharp Swiss-editorial dark interface inspired by [ArtCraft](https://getartcraft.com/) and [IINA](https://iina.io/).
+`vide` is built for instant everyday media viewing and quick, **frame-exact** video clipping — combining the workflow simplicity of Windows Movies & TV with fast native Rust + OpenGL performance and a sharp, high-contrast dark interface inspired by [IINA](https://iina.io/) and [ArtCraft](https://getartcraft.com/).
 
-Unlike basic trimmers that cut loosely at the nearest keyframe, `vide` indexes packet presentation timestamps with exact rational math and uses a lossless **Copy → Smart Render → Native Encode** ladder so your exported clip starts and ends on the exact frame shown on screen.
+Unlike basic trimmers that cut loosely at the nearest keyframe, `vide` indexes packet presentation timestamps using exact rational math (`i128`) and executes a lossless **Copy → Smart Render → Native Encode** ladder so exported clips start and end on the exact frame shown on screen.
 
-### Key Features
+---
 
-- **Borderless, Aspect-Locked Window** — Zero title bar, zero window borders, sharp 90° corners, transparent flush top-right window controls, invisible 6 px edge resize zones, and Win32 `WM_SIZING` aspect-ratio locking so resizing never introduces black bars.
-- **High-Performance Native Playback** — Powered by `libmpv` rendering into a decoupled offscreen OpenGL FBO (`VideoFbo`) with event-driven frame pacing (near-zero idle CPU/GPU), instant ~10 ms click-to-seek and adaptive dual-speed scrubbing with automatic exact-frame refinement.
-- **Effortless Folder Navigation** — Opening any video automatically indexes sibling media files in natural Explorer order (`clip2.mp4` before `clip10.mp4`) with live folder watching. Side navigation arrows stay hidden by default and pop in only when opening/switching files or approaching the screen edges.
-- **Frame-Exact Inline Trimming** — Press `T` (or click the scissors icon) to morph into the precision Trim timeline with single-frame stepping (`,` / `.`), `SET IN` / `SET OUT` markers (`I` / `O`), live handle timestamp readouts, and session trim memory per file.
+## Download
+
+Prebuilt Windows binaries are published on the [GitHub Releases](https://github.com/YotGun/vide/releases) page.
+
+- **Portable (`.zip`)**: Extract anywhere and run `vide.exe` (includes `libmpv-2.dll`, `ffmpeg.exe`, and `ffprobe.exe`).
+- **Build from source**: Follow the [Building from Source](#building-from-source) instructions below.
+
+---
+
+## Key Features
+
+- **Borderless, Aspect-Locked Window** — Zero title bar, zero window borders, sharp 90° edges, zero white startup flash, transparent flush top-right window controls, invisible 6 px edge resize zones, smooth atomic maximized↔fullscreen transitions, and DPI-aware Win32 `WM_SIZING` aspect-ratio locking so resizing never introduces black bars.
+- **High-Performance Native Playback** — Powered by `libmpv` rendering into a decoupled offscreen OpenGL FBO (`VideoFbo`) with event-driven frame pacing (near-zero idle CPU/GPU), ~10 ms instant click-to-seek, and velocity-aware adaptive scrubbing with automatic exact-frame refinement.
+- **Tactile Editorial HUD** — Sharp monochrome surfaces, crisp cobalt accents, ArtCraft white-hover button inversions, subtle delayed (750 ms) monospace tooltips, smooth enter/exit animations across overlays, and click-anywhere-to-hide playback controls that fade back in on mouse movement.
+- **Effortless Folder Navigation** — Opening any video automatically indexes sibling media files in natural Windows Explorer order (`clip2.mp4` before `clip10.mp4`) with live folder watching. Side navigation arrows stay hidden until opening/switching files or approaching the screen edges.
+- **Frame-Exact Inline Trimming** — Press `T` (or click the scissors icon) to morph smoothly into the precision Trim timeline with single-frame stepping (`,` / `.`), `SET IN` / `SET OUT` markers (`I` / `O`), live handle timestamp readouts, and per-file session trim memory.
 - **3-Mode Export Sheet (`NATIVE` | `CUSTOM` | `GIF`)**
   - **Native**: Exact frame cut preserving source quality (lossless stream copy at keyframes, smart-render partial-GOP re-encoding, or automatic fallback).
-  - **Custom**: `NATIVE` / `HIGH` / `MEDIUM` / `LOW` quality presets, target codec selector (`AUTO`, `H.264`, `H.265`, `AV1`, `VP9`) with hardware acceleration (`NVENC`, `QSV`, `AMF`, `MediaFoundation`) + software fallbacks, resolution caps (`Original`, `1080p`, `720p`, `480p`), container selector (`Source`, `MP4`, `MKV`, `MOV`, `WEBM`), lossless remux when compatible, and live estimated file size.
-  - **GIF**: Two-pass `palettegen` + `paletteuse` export with customizable FPS, width, palette color count, dithering algorithm (`Floyd`, `Sierra`, `Bayer`, `None`), and looping.
-- **Inline Video Renaming & Persistence** — Click any playing video's title in the HUD to rename the file on disk safely (automatically handling Windows file locks). Resume positions, recent files, cached frame indexes, and hardware encoder probes are stored in a local SQLite database.
+  - **Custom**: `NATIVE` (lossless remux when codec & container match), `HIGH`, `MEDIUM`, and `LOW` quality presets; explicit codec selection (`AUTO`, `H.264`, `H.265`, `AV1`, `VP9`) with hardware acceleration (`NVENC`, `QSV`, `AMF`, `MediaFoundation`) + software fallbacks; resolution caps (`Original`, `1080p`, `720p`, `480p`); container formats (`Source`, `MP4`, `MKV`, `MOV`, `WEBM`); optional original audio passthrough; and live estimated file size.
+  - **GIF**: Two-pass `palettegen` + `paletteuse` export with customizable FPS, width, palette color count, dithering (`Floyd`, `Sierra`, `Bayer`, `None`), and looping.
+- **Inline Video Renaming & Persistence** — Click any playing video's title in the HUD to smoothly reveal an inline rename field that safely renames the file on disk (releasing and restoring the Windows `libmpv` handle automatically). Resume positions, recent files, cached frame indexes, and hardware encoder probes persist in a local SQLite database.
 
 ---
 
@@ -95,7 +98,7 @@ Unlike basic trimmers that cut loosely at the nearest keyframe, `vide` indexes p
 ### 2. Clone the Repository
 
 ```powershell
-git clone <your-repo-url>
+git clone https://github.com/YotGun/vide.git
 cd vide
 ```
 
@@ -111,7 +114,7 @@ vide/
     └── ffprobe.exe
 ```
 
-> **Note:** At runtime, `vide` automatically searches next to `vide.exe`, inside `./runtime/`, and finally on your system `PATH`. For a standalone portable build, copy `libmpv-2.dll`, `ffmpeg.exe`, and `ffprobe.exe` alongside `target\release\vide.exe`.
+> **Note:** At runtime, `vide` automatically searches next to `vide.exe`, inside `./runtime/`, and finally on your system `PATH`.
 
 ### 4. Build & Run (Release)
 
@@ -126,7 +129,15 @@ You can also pass a file or folder directly on the command line:
 .\target\release\vide.exe "D:\Clips\sample.mp4"
 ```
 
-### 5. Run the Test Suite
+### 5. Package a Portable Release ZIP
+
+To build a release binary and bundle `vide.exe` alongside the required runtime binaries into a portable archive under `dist/`:
+
+```powershell
+.\scripts\package-portable.ps1
+```
+
+### 6. Run the Test Suite
 
 ```powershell
 cargo test --workspace
@@ -150,6 +161,17 @@ crates/
 ├── playback-mpv    # Dynamic libmpv-2.dll loader, lock-free position reads, coalesced seeking, OpenGL FBO renderer
 └── vide            # Desktop GUI shell (winit + glutin + glow + egui), Win32 DWM/aspect-lock, ArtCraft HUD
 ```
+
+---
+
+## Design Inspirations & Acknowledgements
+
+`vide` draws heavily from the design craft and open-source foundations of the following projects:
+
+- **[IINA](https://iina.io/)** ([GitHub](https://github.com/iina/iina)) — Primary inspiration for the borderless, content-first playback experience, floating on-screen controller, and minimal desktop media ergonomics.
+- **[ArtCraft](https://getartcraft.com/)** — Visual design language inspiration for the sharp 0 px Swiss-editorial dark surfaces, monochrome ink hierarchy, crisp hairline dividers, and tactile hover inversions.
+- **[mpv](https://mpv.io/)** ([GitHub](https://github.com/mpv-player/mpv)) — Powers hardware-accelerated video decoding and OpenGL frame rendering via `libmpv`.
+- **[FFmpeg](https://ffmpeg.org/)** ([GitHub](https://github.com/FFmpeg/FFmpeg)) — Powers packet indexing (`ffprobe`), lossless stream copy, smart-render re-encoding, and two-pass GIF generation.
 
 ---
 
