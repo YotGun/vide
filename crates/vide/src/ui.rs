@@ -554,11 +554,17 @@ fn draw_top_overlay(
         .show(ctx, |ui| {
             let painter = ui.painter();
 
-            // Invisible top drag strip (excluding top-right 120px window buttons)
+            // Linux: the desktop's own title bar sits above the content and handles dragging.
+            if cfg!(all(unix, not(target_os = "macos"))) {
+                return;
+            }
+            // Invisible top drag strip (excluding top-right 120px window buttons on Windows;
+            // on macOS it is the transparent title bar under the traffic lights)
+            let buttons_w = if crate::platform::NATIVE_DECORATIONS { 0.0 } else { 120.0 };
             let drag_rect = Rect::from_min_max(
                 screen.min,
                 pos2(
-                    (screen.max.x - 120.0).max(screen.min.x),
+                    (screen.max.x - buttons_w).max(screen.min.x),
                     screen.min.y + 32.0,
                 ),
             );
@@ -572,6 +578,9 @@ fn draw_top_overlay(
             }
             if drag_resp.double_clicked() {
                 state.req_toggle_maximize = true;
+            }
+            if crate::platform::NATIVE_DECORATIONS {
+                return;
             }
 
             // Transparent-background top-right window controls flush to sharp 90° window edge

@@ -1,10 +1,8 @@
-//! macOS (AppKit) integration for the borderless vide window.
+//! macOS (AppKit) integration for the vide window.
 //!
-//! winit covers most of the window, but three things vide needs on macOS are missing or
-//! behave differently from Windows:
-//! - `drag_resize_window` is not implemented, so edge resizing of the borderless window is
-//!   done here by tracking the pointer in screen space and setting the `NSWindow` frame,
-//!   applying the same aspect-lock rules as the Win32 `WM_SIZING` hook.
+//! The window uses native traffic lights over a transparent, full-size-content title bar, so
+//! the video still runs edge to edge. What winit doesn't cover:
+//! - The aspect-ratio lock (`contentAspectRatio`) and fading the traffic lights with the HUD.
 //! - Files opened from Finder (double-click, "Open With", dropping on the Dock icon) arrive
 //!   as `application:openURLs:` on the app delegate, never as argv.
 //! - Cmd+Q from the app menu calls `-[NSApplication terminate:]`, which would exit without
@@ -16,10 +14,10 @@ use std::sync::{Mutex, OnceLock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::sel;
-use objc2_app_kit::{NSApplication, NSApplicationTerminateReply, NSEvent, NSView, NSWindow};
+use objc2_app_kit::{NSApplication, NSApplicationTerminateReply, NSView, NSWindow, NSWindowButton};
 use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{ResizeDirection, Window};
+use winit::window::Window;
 
 // ---------------------------------------------------------------------------------------------
 // NSWindow access
@@ -37,103 +35,91 @@ fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Edge resizing
+// Title bar and resizing
 // ---------------------------------------------------------------------------------------------
 
-/// An in-progress edge/corner resize of the borderless window, in Cocoa screen points
-/// (origin bottom-left, y grows upward).
-#[derive(Debug, Clone, Copy)]
-pub struct EdgeResize {
-    dir: ResizeDirection,
-    frame0: NSRect,
-    mouse0: NSPoint,
+/// Locked content aspect ratio as f64 bits; 0.0 means unlocked. Read by the delegate hook.
+static ASPECT_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lock (or unlock) live resizing to an aspect ratio, enforced by [`install_resize_constraint`]
+/// exactly like the Win32 `WM_SIZING` hook does on Windows. (`contentAspectRatio` can't be
+/// used: winit resets `contentResizeIncrements` at the start of every live resize, which
+/// clears it.)
+pub fn set_aspect_ratio(ratio: Option<f64>) {
+    ASPECT_BITS.store(ratio.unwrap_or(0.0).to_bits(), std::sync::atomic::Ordering::Release);
 }
 
-impl EdgeResize {
-    pub fn begin(window: &Window, dir: ResizeDirection) -> Option<Self> {
-        let w = ns_window(window)?;
-        Some(Self {
-            dir,
-            frame0: w.frame(),
-            // SAFETY: plain class getter, main thread.
-            mouse0: unsafe { NSEvent::mouseLocation() },
-        })
+/// `-[NSWindowDelegate windowWillResize:toSize:]`: snap the proposed frame to the locked ratio.
+/// With a full-size content view the frame and the content are the same rectangle.
+extern "C" fn window_will_resize(
+    _this: &AnyObject,
+    _cmd: Sel,
+    sender: &NSWindow,
+    proposed: NSSize,
+) -> NSSize {
+    let r = f64::from_bits(ASPECT_BITS.load(std::sync::atomic::Ordering::Acquire));
+    if r <= 0.1 {
+        return proposed;
     }
+    let cur = sender.frame().size;
+    // SAFETY: plain getter, main thread.
+    let min = unsafe { sender.minSize() };
+    let (mut w, mut h) = (proposed.width, proposed.height);
+    // Follow whichever edge the user is dragging (the larger change wins on corners).
+    if (w - cur.width).abs() >= (h - cur.height).abs() {
+        h = w / r;
+    } else {
+        w = h * r;
+    }
+    if h < min.height {
+        h = min.height;
+        w = h * r;
+    }
+    if w < min.width {
+        w = min.width;
+        h = w / r;
+    }
+    NSSize::new(w.round(), h.round())
+}
 
-    /// Apply the current pointer position. `aspect` is the locked width/height ratio (if any);
-    /// `min` is the minimum content size in points.
-    pub fn update(&self, window: &Window, aspect: Option<f64>, min: (f64, f64)) {
-        let Some(w) = ns_window(window) else {
-            return;
-        };
-        let m = unsafe { NSEvent::mouseLocation() };
-        let dx = m.x - self.mouse0.x;
-        let dy = m.y - self.mouse0.y;
-        let f = self.frame0;
-        let (x0, y0, w0, h0) = (f.origin.x, f.origin.y, f.size.width, f.size.height);
-        let top0 = y0 + h0;
-        let right0 = x0 + w0;
-
-        use ResizeDirection as D;
-        let grows_w = match self.dir {
-            D::East | D::NorthEast | D::SouthEast => dx,
-            D::West | D::NorthWest | D::SouthWest => -dx,
-            _ => 0.0,
-        };
-        let grows_h = match self.dir {
-            D::North | D::NorthEast | D::NorthWest => dy,
-            D::South | D::SouthEast | D::SouthWest => -dy,
-            _ => 0.0,
-        };
-        let mut nw = w0 + grows_w;
-        let mut nh = h0 + grows_h;
-
-        match aspect.filter(|r| *r > 0.1) {
-            Some(ratio) => {
-                // Same rules as the Win32 WM_SIZING hook: horizontal edges drive the height,
-                // vertical edges drive the width, corners project onto (ratio, 1).
-                let min_h = min.1.max(min.0 / ratio);
-                match self.dir {
-                    D::East | D::West => {
-                        nw = nw.max(min_h * ratio);
-                        nh = nw / ratio;
-                    }
-                    D::North | D::South => {
-                        nh = nh.max(min_h);
-                        nw = nh * ratio;
-                    }
-                    _ => {
-                        let s = ((nw * ratio + nh) / (ratio * ratio + 1.0)).max(min_h);
-                        nh = s;
-                        nw = s * ratio;
-                    }
-                }
-            }
-            None => {
-                nw = nw.max(min.0);
-                nh = nh.max(min.1);
-            }
+/// Add the aspect-lock hook to winit's window delegate class (once).
+pub fn install_resize_constraint(window: &Window) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    let Some(w) = ns_window(window) else { return };
+    // SAFETY: plain getter, main thread.
+    let Some(delegate) = (unsafe { w.delegate() }) else { return };
+    DONE.get_or_init(|| {
+        let obj = Retained::as_ptr(&delegate) as *const AnyObject;
+        // SAFETY: the delegate is a live Objective-C object; adding a method winit's class
+        // doesn't implement leaves its own methods untouched. Main thread.
+        unsafe {
+            let cls = (*obj).class() as *const AnyClass as *mut objc2::ffi::objc_class;
+            objc2::ffi::class_addMethod(
+                cls,
+                sel!(windowWillResize:toSize:).as_ptr(),
+                std::mem::transmute::<
+                    extern "C" fn(&AnyObject, Sel, &NSWindow, NSSize) -> NSSize,
+                    objc2::ffi::IMP,
+                >(window_will_resize),
+                c"{CGSize=dd}@:@{CGSize=dd}".as_ptr(),
+            );
         }
-        nw = nw.round();
-        nh = nh.round();
+    });
+    // Re-assign so AppKit re-reads which optional delegate methods are implemented.
+    w.setDelegate(Some(&delegate));
+}
 
-        // Anchor the edges that are not being dragged. Win32 keeps the top-left fixed for the
-        // edge that doesn't move, so a pure left/right drag grows downward and a pure
-        // top/bottom drag grows rightward.
-        let x = match self.dir {
-            D::West | D::NorthWest | D::SouthWest => right0 - nw,
-            _ => x0,
-        };
-        let y = match self.dir {
-            // Bottom edge fixed while dragging the top edge or a top corner.
-            D::North | D::NorthEast | D::NorthWest => y0,
-            // Otherwise the top edge stays put.
-            _ => top0 - nh,
-        };
-
-        let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(nw, nh));
-        if rect != w.frame() {
-            w.setFrame_display(rect, true);
+/// Fade the traffic lights (close / minimise / zoom), so they hide with the playback HUD.
+pub fn set_traffic_lights_alpha(window: &Window, alpha: f64) {
+    let Some(w) = ns_window(window) else { return };
+    for b in [
+        NSWindowButton::NSWindowCloseButton,
+        NSWindowButton::NSWindowMiniaturizeButton,
+        NSWindowButton::NSWindowZoomButton,
+    ] {
+        if let Some(button) = w.standardWindowButton(b) {
+            // SAFETY: plain setter on a live button, main thread.
+            unsafe { button.setAlphaValue(alpha) };
         }
     }
 }
@@ -268,6 +254,6 @@ pub fn frame(window: &Window) -> Option<(f64, f64, f64, f64)> {
 /// which would jitter mid-animation).
 pub fn set_frame(window: &Window, x: f64, y: f64, w: f64, h: f64) {
     if let Some(win) = ns_window(window) {
-        win.setFrame_display(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), true);
+        win.setFrame_display(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), false);
     }
 }

@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use winit::dpi::PhysicalSize;
 use winit::window::{CursorIcon, ResizeDirection, Window};
 
+/// macOS and Linux use the system's own title bar and window buttons; Windows draws vide's.
+pub const NATIVE_DECORATIONS: bool = cfg!(not(windows));
+
 /// Locked aspect ratio (width / height) as f64 bits; 0.0 means unlocked.
 static LOCKED_ASPECT_BITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
@@ -39,7 +42,8 @@ pub fn is_fullscreen(window: &Window) -> bool {
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::WindowExtMacOS;
-        window.simple_fullscreen()
+        // The green traffic light still enters native (Spaces) fullscreen.
+        window.simple_fullscreen() || window.fullscreen().is_some()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -52,7 +56,11 @@ pub fn set_fullscreen(window: &Window, on: bool) {
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::WindowExtMacOS;
-        let _ = window.set_simple_fullscreen(on);
+        if !on && window.fullscreen().is_some() {
+            window.set_fullscreen(None);
+        } else {
+            let _ = window.set_simple_fullscreen(on);
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -130,7 +138,8 @@ pub fn video_fit_size(window: &Window, video_w: u32, video_h: u32) -> Option<Phy
 /// Animated resize of the window to a new inner size, keeping its center fixed. Used when the
 /// aspect lock is switched on so the window visibly closes in on the video.
 pub struct ResizeAnim {
-    start: std::time::Instant,
+    start: Option<std::time::Instant>,
+    target_px: (i32, i32),
     /// Center and starting size, in the platform's native window space (Cocoa points on
     /// macOS, physical pixels elsewhere).
     center: Option<(f64, f64)>,
@@ -149,7 +158,8 @@ impl ResizeAnim {
             let (x, y, w, h) = macos::frame(window)?;
             let scale = window.scale_factor().max(0.5);
             Some(Self {
-                start: std::time::Instant::now(),
+                start: None,
+                target_px: (target.width as i32, target.height as i32),
                 center: Some((x + w / 2.0, y + h / 2.0)),
                 from: (w, h),
                 to: (target.width as f64 / scale, target.height as f64 / scale),
@@ -168,7 +178,8 @@ impl ResizeAnim {
                 )
             });
             Some(Self {
-                start: std::time::Instant::now(),
+                start: None,
+                target_px: (target.width as i32, target.height as i32),
                 center,
                 from: (inner.width as f64, inner.height as f64),
                 to: (target.width as f64, target.height as f64),
@@ -180,9 +191,24 @@ impl ResizeAnim {
         }
     }
 
+    /// Final inner size in physical pixels.
+    pub fn target_px(&self) -> (i32, i32) {
+        self.target_px
+    }
+
+    pub fn started(&self) -> bool {
+        self.start.is_some()
+    }
+
+    /// Start the clock (the window has not moved before this).
+    pub fn start(&mut self) {
+        self.start = Some(std::time::Instant::now());
+    }
+
     /// Apply the current frame of the animation. Returns `true` once it has finished.
     pub fn step(&self, window: &Window) -> bool {
-        let t = (self.start.elapsed().as_secs_f64() / Self::DURATION.as_secs_f64()).min(1.0);
+        let Some(start) = self.start else { return false };
+        let t = (start.elapsed().as_secs_f64() / Self::DURATION.as_secs_f64()).min(1.0);
         // Same smoothstep curve as the app's HUD, popover and sheet transitions.
         let e = t * t * (3.0 - 2.0 * t);
         let w = self.from.0 + (self.to.0 - self.from.0) * e;
