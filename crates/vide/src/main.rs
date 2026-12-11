@@ -523,9 +523,14 @@ impl VideApp {
                 if self.state.is_video_view_active()
                     && !self.state.is_maximized
                     && !self.state.is_fullscreen
-                    && let Some(target) = platform::video_fit_size(&rt.window, vw, vh)
+                    && let Some(target) = platform::video_crop_size(&rt.window, vw, vh)
                 {
-                    self.resize_anim = platform::ResizeAnim::begin(&rt.window, target);
+                    #[cfg(target_os = "macos")]
+                    platform::macos::animate_to_size(&rt.window, target.width, target.height);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        self.resize_anim = platform::ResizeAnim::begin(&rt.window, target);
+                    }
                 }
             } else {
                 platform::set_locked_aspect_ratio(None);

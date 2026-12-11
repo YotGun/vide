@@ -258,16 +258,31 @@ pub fn fill_screen(window: &Window) {
     }
 }
 
-/// The window frame in Cocoa screen points: (x, y, width, height), y measured from the bottom.
-pub fn frame(window: &Window) -> Option<(f64, f64, f64, f64)> {
-    let f = ns_window(window)?.frame();
-    Some((f.origin.x, f.origin.y, f.size.width, f.size.height))
-}
-
-/// Set the window frame in Cocoa screen points in one AppKit call (no separate move + resize,
-/// which would jitter mid-animation).
-pub fn set_frame(window: &Window, x: f64, y: f64, w: f64, h: f64) {
-    if let Some(win) = ns_window(window) {
-        win.setFrame_display(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), false);
+/// Animate the window to a new content size, centred on its current frame, the way IINA
+/// removes black bars (`setFrame(_:display:animate:)`). The `animator()` proxy runs the same
+/// native animation without blocking the main thread, so vide keeps rendering the video at
+/// every intermediate size.
+pub fn animate_to_size(window: &Window, width_px: u32, height_px: u32) {
+    let Some(w) = ns_window(window) else { return };
+    let scale = window.scale_factor().max(0.5);
+    let f = w.frame();
+    let (nw, nh) = ((width_px as f64 / scale).round(), (height_px as f64 / scale).round());
+    let target = NSRect::new(
+        NSPoint::new(
+            (f.origin.x + (f.size.width - nw) / 2.0).round(),
+            (f.origin.y + (f.size.height - nh) / 2.0).round(),
+        ),
+        NSSize::new(nw, nh),
+    );
+    // SAFETY: standard AppKit animation API, main thread.
+    unsafe {
+        let duration = w.animationResizeTime(target);
+        let ctx_cls = objc2::class!(NSAnimationContext);
+        let _: () = objc2::msg_send![ctx_cls, beginGrouping];
+        let ctx: *mut AnyObject = objc2::msg_send![ctx_cls, currentContext];
+        let _: () = objc2::msg_send![ctx, setDuration: duration];
+        let animator: *mut AnyObject = objc2::msg_send![&*w, animator];
+        let _: () = objc2::msg_send![animator, setFrame: target, display: true];
+        let _: () = objc2::msg_send![ctx_cls, endGrouping];
     }
 }
