@@ -262,8 +262,9 @@ pub fn fill_screen(window: &Window) {
 /// removes black bars (`setFrame(_:display:animate:)`). The `animator()` proxy runs the same
 /// native animation without blocking the main thread, so vide keeps rendering the video at
 /// every intermediate size.
-pub fn animate_to_size(window: &Window, width_px: u32, height_px: u32) {
-    let Some(w) = ns_window(window) else { return };
+/// Returns the animation's duration.
+pub fn animate_to_size(window: &Window, width_px: u32, height_px: u32) -> Option<f64> {
+    let w = ns_window(window)?;
     let scale = window.scale_factor().max(0.5);
     let f = w.frame();
     let (nw, nh) = ((width_px as f64 / scale).round(), (height_px as f64 / scale).round());
@@ -284,5 +285,6 @@ pub fn animate_to_size(window: &Window, width_px: u32, height_px: u32) {
         let animator: *mut AnyObject = objc2::msg_send![&*w, animator];
         let _: () = objc2::msg_send![animator, setFrame: target, display: true];
         let _: () = objc2::msg_send![ctx_cls, endGrouping];
+        Some(duration)
     }
 }

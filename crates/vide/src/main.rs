@@ -219,6 +219,10 @@ struct VideApp {
     aspect_snap_at: Option<Instant>,
     /// Window closing in on the video aspect after the lock setting was switched on.
     resize_anim: Option<platform::ResizeAnim>,
+    /// macOS: end of AppKit's window animation (vsync-free presents until then).
+    native_anim_until: Option<Instant>,
+    /// macOS: final inner size of that animation; mpv renders at it throughout.
+    native_anim_target: Option<(i32, i32)>,
 }
 
 impl VideApp {
@@ -252,6 +256,8 @@ impl VideApp {
             #[cfg(all(unix, not(target_os = "macos")))]
             aspect_snap_at: None,
             resize_anim: None,
+            native_anim_until: None,
+            native_anim_target: None,
         }
     }
 
@@ -526,7 +532,18 @@ impl VideApp {
                     && let Some(target) = platform::video_crop_size(&rt.window, vw, vh)
                 {
                     #[cfg(target_os = "macos")]
-                    platform::macos::animate_to_size(&rt.window, target.width, target.height);
+                    if let Some(d) =
+                        platform::macos::animate_to_size(&rt.window, target.width, target.height)
+                    {
+                        // While AppKit animates the frame, presents must not block on vsync:
+                        // its animation timer shares the main thread, and a blocking swap would
+                        // let it step only every other refresh. (No tearing: macOS composites.)
+                        let _ = rt.gl_surface.set_swap_interval(&rt.gl_context, SwapInterval::DontWait);
+                        self.native_anim_until =
+                            Some(Instant::now() + Duration::from_secs_f64(d + 0.05));
+                        self.native_anim_target =
+                            Some((target.width as i32, target.height as i32));
+                    }
                     #[cfg(not(target_os = "macos"))]
                     {
                         self.resize_anim = platform::ResizeAnim::begin(&rt.window, target);
@@ -550,6 +567,16 @@ impl VideApp {
             } else if anim.step(&rt.window) {
                 self.resize_anim = None;
             }
+        }
+
+        if let Some(until) = self.native_anim_until
+            && Instant::now() >= until
+        {
+            self.native_anim_until = None;
+            self.native_anim_target = None;
+            let _ = rt
+                .gl_surface
+                .set_swap_interval(&rt.gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
         }
 
         if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
@@ -611,7 +638,10 @@ impl VideApp {
         {
             // While the window animates, mpv keeps rendering at the final size and the frame is
             // scaled into the window: re-rendering mpv at every intermediate size costs ~10 ms.
-            let (rw, rh) = self.resize_anim.as_ref().map_or((w, h), |a| a.target_px());
+            let (rw, rh) = self
+                .native_anim_target
+                .or_else(|| self.resize_anim.as_ref().map(|a| a.target_px()))
+                .unwrap_or((w, h));
             let resized = rt.video_fbo.ensure_size(&rt.gl, rw, rh);
             let mpv_updated = backend.check_update();
             if mpv_updated || resized || !rt.video_fbo.valid {
@@ -1103,6 +1133,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 || self.state.req_toggle_fullscreen
                 || self.state.aspect_lock_changed
                 || self.resize_anim.is_some()
+                || self.native_anim_until.is_some()
             {
                 Some(Duration::from_millis(8))
             } else {
