@@ -38,75 +38,89 @@ fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
 // Title bar and resizing
 // ---------------------------------------------------------------------------------------------
 
-/// Locked content aspect ratio as f64 bits; 0.0 means unlocked. Read by the delegate hook.
+/// Locked frame aspect ratio as f64 bits; 0.0 means unlocked.
 static ASPECT_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Lock (or unlock) live resizing to an aspect ratio, enforced by [`install_resize_constraint`]
-/// exactly like the Win32 `WM_SIZING` hook does on Windows. (`contentAspectRatio` can't be
-/// used: winit resets `contentResizeIncrements` at the start of every live resize, which
-/// clears it.)
-pub fn set_aspect_ratio(ratio: Option<f64>) {
-    ASPECT_BITS.store(ratio.unwrap_or(0.0).to_bits(), std::sync::atomic::Ordering::Release);
-}
-
-/// `-[NSWindowDelegate windowWillResize:toSize:]`: snap the proposed frame to the locked ratio.
-/// With a full-size content view the frame and the content are the same rectangle.
-extern "C" fn window_will_resize(
-    _this: &AnyObject,
-    _cmd: Sel,
-    sender: &NSWindow,
-    proposed: NSSize,
-) -> NSSize {
+fn locked_aspect() -> Option<f64> {
     let r = f64::from_bits(ASPECT_BITS.load(std::sync::atomic::Ordering::Acquire));
-    if r <= 0.1 {
-        return proposed;
-    }
-    let cur = sender.frame().size;
-    // SAFETY: plain getter, main thread.
-    let min = unsafe { sender.minSize() };
-    let (mut w, mut h) = (proposed.width, proposed.height);
-    // Follow whichever edge the user is dragging (the larger change wins on corners).
-    if (w - cur.width).abs() >= (h - cur.height).abs() {
-        h = w / r;
-    } else {
-        w = h * r;
-    }
-    if h < min.height {
-        h = min.height;
-        w = h * r;
-    }
-    if w < min.width {
-        w = min.width;
-        h = w / r;
-    }
-    NSSize::new(w.round(), h.round())
+    (r > 0.1).then_some(r)
 }
 
-/// Add the aspect-lock hook to winit's window delegate class (once).
+/// Push the lock to AppKit. Frame aspect == content aspect with the full-size content view.
+fn apply_aspect(w: &NSWindow) {
+    match locked_aspect() {
+        // SAFETY: plain setter, main thread.
+        Some(r) => unsafe { w.setAspectRatio(NSSize::new(r, 1.0)) },
+        // Setting resize increments is how AppKit clears an aspect ratio.
+        None => w.setResizeIncrements(NSSize::new(1.0, 1.0)),
+    }
+}
+
+/// Lock (or unlock) live resizing to an aspect ratio, the way IINA does: AppKit's own
+/// `NSWindow.aspectRatio`, enforced natively during the drag.
+pub fn set_aspect_ratio(window: &Window, ratio: Option<f64>) {
+    ASPECT_BITS.store(ratio.unwrap_or(0.0).to_bits(), std::sync::atomic::Ordering::Release);
+    if let Some(w) = ns_window(window) {
+        apply_aspect(&w);
+    }
+}
+
+type LiveResizeImp = unsafe extern "C" fn(&AnyObject, Sel, &AnyObject);
+static ORIG_WILL_START: OnceLock<Option<LiveResizeImp>> = OnceLock::new();
+static ORIG_DID_END: OnceLock<Option<LiveResizeImp>> = OnceLock::new();
+
+/// winit sets `contentResizeIncrements` when a live resize starts and ends, and AppKit treats
+/// resize increments and aspect ratios as mutually exclusive, so the lock would be cleared on
+/// every drag. These wrappers run winit's implementation, then re-apply the lock.
+extern "C" fn will_start_live_resize(this: &AnyObject, cmd: Sel, note: &AnyObject) {
+    if let Some(Some(orig)) = ORIG_WILL_START.get() {
+        // SAFETY: winit's original implementation, same receiver/selector/argument.
+        unsafe { orig(this, cmd, note) };
+    }
+    reapply_from_notification(note);
+}
+
+extern "C" fn did_end_live_resize(this: &AnyObject, cmd: Sel, note: &AnyObject) {
+    if let Some(Some(orig)) = ORIG_DID_END.get() {
+        // SAFETY: as above.
+        unsafe { orig(this, cmd, note) };
+    }
+    reapply_from_notification(note);
+}
+
+fn reapply_from_notification(note: &AnyObject) {
+    // SAFETY: the notification object of an NSWindow notification is the NSWindow.
+    let w: Option<&NSWindow> = unsafe { objc2::msg_send![note, object] };
+    if let Some(w) = w {
+        apply_aspect(w);
+    }
+}
+
+/// Wrap winit's live-resize delegate methods (once) so the aspect lock survives them.
 pub fn install_resize_constraint(window: &Window) {
-    static DONE: OnceLock<()> = OnceLock::new();
     let Some(w) = ns_window(window) else { return };
     // SAFETY: plain getter, main thread.
     let Some(delegate) = (unsafe { w.delegate() }) else { return };
-    DONE.get_or_init(|| {
-        let obj = Retained::as_ptr(&delegate) as *const AnyObject;
-        // SAFETY: the delegate is a live Objective-C object; adding a method winit's class
-        // doesn't implement leaves its own methods untouched. Main thread.
-        unsafe {
-            let cls = (*obj).class() as *const AnyClass as *mut objc2::ffi::objc_class;
-            objc2::ffi::class_addMethod(
+    if ORIG_WILL_START.get().is_some() {
+        return;
+    }
+    let obj = Retained::as_ptr(&delegate) as *const AnyObject;
+    // SAFETY: replacing two methods on winit's delegate class with wrappers that forward to the
+    // originals with identical signatures ("v@:@"). Main thread, before any resize.
+    unsafe {
+        let cls = (*obj).class() as *const AnyClass as *mut objc2::ffi::objc_class;
+        let swap = |sel: Sel, imp: LiveResizeImp| -> Option<LiveResizeImp> {
+            let old = objc2::ffi::class_replaceMethod(
                 cls,
-                sel!(windowWillResize:toSize:).as_ptr(),
-                std::mem::transmute::<
-                    extern "C" fn(&AnyObject, Sel, &NSWindow, NSSize) -> NSSize,
-                    objc2::ffi::IMP,
-                >(window_will_resize),
-                c"{CGSize=dd}@:@{CGSize=dd}".as_ptr(),
+                sel.as_ptr(),
+                std::mem::transmute::<LiveResizeImp, objc2::ffi::IMP>(imp),
+                c"v@:@".as_ptr(),
             );
-        }
-    });
-    // Re-assign so AppKit re-reads which optional delegate methods are implemented.
-    w.setDelegate(Some(&delegate));
+            old.map(|f| std::mem::transmute::<_, LiveResizeImp>(f))
+        };
+        let _ = ORIG_WILL_START.set(swap(sel!(windowWillStartLiveResize:), will_start_live_resize));
+        let _ = ORIG_DID_END.set(swap(sel!(windowDidEndLiveResize:), did_end_live_resize));
+    }
 }
 
 /// Fade the traffic lights (close / minimise / zoom), so they hide with the playback HUD.

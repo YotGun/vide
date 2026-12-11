@@ -578,7 +578,7 @@ impl VideApp {
                 .filter(|_| self.state.is_video_view_active());
             if want != self.applied_aspect {
                 self.applied_aspect = want;
-                platform::macos::set_aspect_ratio(want);
+                platform::macos::set_aspect_ratio(&rt.window, want);
             }
             let a = if self.state.is_video_view_active() {
                 (self.state.hud_alpha as f64).clamp(0.0, 1.0)
