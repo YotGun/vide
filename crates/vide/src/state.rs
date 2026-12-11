@@ -102,6 +102,8 @@ pub struct AppState {
     // Aspect ratio sync
     last_fitted_dims: (u32, u32),
     pub pending_aspect_fit: Option<(u32, u32)>,
+    /// Set by the settings toggle; the window layer applies (and animates) the change.
+    pub aspect_lock_changed: bool,
 
     // Trim mode state (always resets from start to finish on new file or re-entering Trim)
     pub trim_mode: bool,
@@ -291,6 +293,7 @@ impl AppState {
             current_frame_idx: 0,
             last_fitted_dims: (0, 0),
             pending_aspect_fit: None,
+            aspect_lock_changed: false,
             trim_mode: false,
             trim_in_idx: 0,
             trim_out_idx: 0,

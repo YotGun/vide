@@ -62,18 +62,30 @@ pub fn set_fullscreen(window: &Window, on: bool) {
 }
 
 /// Resize the windowed app to match the exact video aspect ratio (zero black bars),
-/// keeping it comfortably within the current monitor bounds.
-pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32) {
-    if video_w == 0 || video_h == 0 {
+/// keeping it comfortably within the current monitor bounds. With the lock setting off the
+/// window is left exactly as the user sized it.
+pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32, lock: bool) {
+    if video_w == 0 || video_h == 0 || !lock {
         set_locked_aspect_ratio(None);
         return;
     }
-    let ratio = video_w as f64 / video_h as f64;
-    set_locked_aspect_ratio(Some(ratio));
+    set_locked_aspect_ratio(Some(video_w as f64 / video_h as f64));
 
     if is_fullscreen(window) || window.is_maximized() {
         return;
     }
+    if let Some(target) = video_fit_size(window, video_w, video_h) {
+        let _ = window.request_inner_size(target);
+    }
+}
+
+/// Inner size that fits the video aspect around the current window, or `None` if the window
+/// already matches (within a pixel).
+pub fn video_fit_size(window: &Window, video_w: u32, video_h: u32) -> Option<PhysicalSize<u32>> {
+    if video_w == 0 || video_h == 0 {
+        return None;
+    }
+    let ratio = video_w as f64 / video_h as f64;
 
     let cur = window.inner_size();
     let scale = window.scale_factor().max(1.0);
@@ -111,8 +123,88 @@ pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32) {
 
     let tw = target_w.round().max(1.0) as u32;
     let th = target_h.round().max(1.0) as u32;
-    if cur.width.abs_diff(tw) > 1 || cur.height.abs_diff(th) > 1 {
-        let _ = window.request_inner_size(PhysicalSize::new(tw, th));
+    (cur.width.abs_diff(tw) > 1 || cur.height.abs_diff(th) > 1)
+        .then(|| PhysicalSize::new(tw, th))
+}
+
+/// Animated resize of the window to a new inner size, keeping its center fixed. Used when the
+/// aspect lock is switched on so the window visibly closes in on the video.
+pub struct ResizeAnim {
+    start: std::time::Instant,
+    /// Center and starting size, in the platform's native window space (Cocoa points on
+    /// macOS, physical pixels elsewhere).
+    center: Option<(f64, f64)>,
+    from: (f64, f64),
+    to: (f64, f64),
+    /// Outer minus inner size (title bar / frame), physical pixels; zero on macOS.
+    border: (f64, f64),
+}
+
+impl ResizeAnim {
+    pub const DURATION: std::time::Duration = std::time::Duration::from_millis(280);
+
+    pub fn begin(window: &Window, target: PhysicalSize<u32>) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let (x, y, w, h) = macos::frame(window)?;
+            let scale = window.scale_factor().max(0.5);
+            Some(Self {
+                start: std::time::Instant::now(),
+                center: Some((x + w / 2.0, y + h / 2.0)),
+                from: (w, h),
+                to: (target.width as f64 / scale, target.height as f64 / scale),
+                border: (0.0, 0.0),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let inner = window.inner_size();
+            let outer = window.outer_size();
+            // Wayland never reports a position; the window then resizes from its anchor.
+            let center = window.outer_position().ok().map(|p| {
+                (
+                    p.x as f64 + outer.width as f64 / 2.0,
+                    p.y as f64 + outer.height as f64 / 2.0,
+                )
+            });
+            Some(Self {
+                start: std::time::Instant::now(),
+                center,
+                from: (inner.width as f64, inner.height as f64),
+                to: (target.width as f64, target.height as f64),
+                border: (
+                    outer.width.saturating_sub(inner.width) as f64,
+                    outer.height.saturating_sub(inner.height) as f64,
+                ),
+            })
+        }
+    }
+
+    /// Apply the current frame of the animation. Returns `true` once it has finished.
+    pub fn step(&self, window: &Window) -> bool {
+        let t = (self.start.elapsed().as_secs_f64() / Self::DURATION.as_secs_f64()).min(1.0);
+        // Same smoothstep curve as the app's HUD, popover and sheet transitions.
+        let e = t * t * (3.0 - 2.0 * t);
+        let w = self.from.0 + (self.to.0 - self.from.0) * e;
+        let h = self.from.1 + (self.to.1 - self.from.1) * e;
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.border;
+            if let Some((cx, cy)) = self.center {
+                macos::set_frame(window, (cx - w / 2.0).round(), (cy - h / 2.0).round(), w.round(), h.round());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window.request_inner_size(PhysicalSize::new(w.round() as u32, h.round() as u32));
+            if let Some((cx, cy)) = self.center {
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(
+                    (cx - (w + self.border.0) / 2.0).round() as i32,
+                    (cy - (h + self.border.1) / 2.0).round() as i32,
+                ));
+            }
+        }
+        t >= 1.0
     }
 }
 

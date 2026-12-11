@@ -257,3 +257,17 @@ pub fn fill_screen(window: &Window) {
         }
     }
 }
+
+/// The window frame in Cocoa screen points: (x, y, width, height), y measured from the bottom.
+pub fn frame(window: &Window) -> Option<(f64, f64, f64, f64)> {
+    let f = ns_window(window)?.frame();
+    Some((f.origin.x, f.origin.y, f.size.width, f.size.height))
+}
+
+/// Set the window frame in Cocoa screen points in one AppKit call (no separate move + resize,
+/// which would jitter mid-animation).
+pub fn set_frame(window: &Window, x: f64, y: f64, w: f64, h: f64) {
+    if let Some(win) = ns_window(window) {
+        win.setFrame_display(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), true);
+    }
+}

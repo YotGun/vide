@@ -200,6 +200,8 @@ struct VideApp {
     /// Neither Wayland nor winit's X11 backend can constrain the aspect during the drag.
     #[cfg(all(unix, not(target_os = "macos")))]
     aspect_snap_at: Option<Instant>,
+    /// Window closing in on the video aspect after the lock setting was switched on.
+    resize_anim: Option<platform::ResizeAnim>,
 }
 
 impl VideApp {
@@ -230,6 +232,7 @@ impl VideApp {
             edge_resize: None,
             #[cfg(all(unix, not(target_os = "macos")))]
             aspect_snap_at: None,
+            resize_anim: None,
         }
     }
 
@@ -454,6 +457,7 @@ impl VideApp {
                                 &rt.window,
                                 self.state.snapshot.video_width,
                                 self.state.snapshot.video_height,
+                                self.state.settings.lock_aspect_ratio,
                             );
                         }
                     }
@@ -482,8 +486,36 @@ impl VideApp {
         let vt = self.fs_veil_t;
         self.state.fs_veil_alpha = (vt * vt * (3.0 - 2.0 * vt)) * 0.88;
 
+        if self.state.aspect_lock_changed {
+            self.state.aspect_lock_changed = false;
+            let (vw, vh) = (self.state.snapshot.video_width, self.state.snapshot.video_height);
+            if self.state.settings.lock_aspect_ratio && vw > 0 && vh > 0 {
+                platform::set_locked_aspect_ratio(Some(vw as f64 / vh as f64));
+                if self.state.is_video_view_active()
+                    && !self.state.is_maximized
+                    && !self.state.is_fullscreen
+                    && let Some(target) = platform::video_fit_size(&rt.window, vw, vh)
+                {
+                    self.resize_anim = platform::ResizeAnim::begin(&rt.window, target);
+                }
+            } else {
+                platform::set_locked_aspect_ratio(None);
+                self.resize_anim = None;
+            }
+        }
+        if let Some(anim) = &self.resize_anim
+            && anim.step(&rt.window)
+        {
+            self.resize_anim = None;
+        }
+
         if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
-            platform::fit_window_to_video_aspect(&rt.window, vw, vh);
+            platform::fit_window_to_video_aspect(
+                &rt.window,
+                vw,
+                vh,
+                self.state.settings.lock_aspect_ratio,
+            );
         }
 
         let phys = rt.window.inner_size();
@@ -530,7 +562,12 @@ impl VideApp {
             {
                 self.state.notify_video_frame_rendered();
                 if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
-                    platform::fit_window_to_video_aspect(&rt.window, vw, vh);
+                    platform::fit_window_to_video_aspect(
+                &rt.window,
+                vw,
+                vh,
+                self.state.settings.lock_aspect_ratio,
+            );
                 }
             }
         }
@@ -625,6 +662,7 @@ impl VideApp {
 
         if self.state.req_drag_window {
             self.state.req_drag_window = false;
+            self.resize_anim = None;
             let _ = rt.window.drag_window();
         }
         if self.state.req_minimize {
@@ -644,6 +682,7 @@ impl VideApp {
                     &rt.window,
                     self.state.snapshot.video_width,
                     self.state.snapshot.video_height,
+                    self.state.settings.lock_aspect_ratio,
                 );
             }
         }
@@ -912,6 +951,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
             && let Some(dir) = self.pending_resize_dir
             && let Some(rt) = &self.gl_rt
         {
+            self.resize_anim = None;
             if rt.window.drag_resize_window(dir).is_err() {
                 #[cfg(target_os = "macos")]
                 {
@@ -1030,7 +1070,11 @@ impl ApplicationHandler<UserEvent> for VideApp {
         // Determine the shortest requested wait interval from app animations, egui transitions,
         // drag-drop batching, or active playback — sleeping completely (`Wait`) when idle!
         let mut wait_dur: Option<Duration> =
-            if self.fs_phase != FsPhase::Idle || self.state.req_toggle_fullscreen {
+            if self.fs_phase != FsPhase::Idle
+                || self.state.req_toggle_fullscreen
+                || self.state.aspect_lock_changed
+                || self.resize_anim.is_some()
+            {
                 Some(Duration::from_millis(8))
             } else {
                 match self.state.repaint_hint() {

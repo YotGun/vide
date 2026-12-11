@@ -45,6 +45,14 @@ pub struct AppSettings {
     pub muted: bool,
     #[serde(default = "default_skip_interval")]
     pub skip_interval_secs: u32,
+    /// Keep the window locked to the video's aspect ratio (no black bars). Off lets the
+    /// window be resized freely and leaves its size alone when a video opens.
+    #[serde(default = "default_true")]
+    pub lock_aspect_ratio: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -57,6 +65,7 @@ impl Default for AppSettings {
             volume: 100.0,
             muted: false,
             skip_interval_secs: default_skip_interval(),
+            lock_aspect_ratio: true,
         }
     }
 }

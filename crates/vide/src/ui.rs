@@ -2623,6 +2623,16 @@ fn draw_active_popover(
                             &mut state.settings.auto_advance_folder,
                         );
                         ui.add_space(6.0);
+                        if artcraft_mono_toggle_row(
+                            ui,
+                            "LOCK WINDOW ASPECT RATIO",
+                            pop_w,
+                            &mut state.settings.lock_aspect_ratio,
+                        ) {
+                            state.aspect_lock_changed = true;
+                            changed = true;
+                        }
+                        ui.add_space(6.0);
                         let mut hw = state.snapshot.hwdec_enabled;
                         if artcraft_mono_toggle_row(ui, "HARDWARE VIDEO DECODING", pop_w, &mut hw) {
                             state.send_cmd(PlaybackCommand::SetHardwareDecode(hw));
