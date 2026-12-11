@@ -3,8 +3,66 @@ use std::path::PathBuf;
 #[cfg(windows)]
 const PIPE_NAME: &str = r"\\.\pipe\vide_single_instance_v1";
 
-/// If another `vide` instance is already running, forward `paths` to it over our
-/// local Win32 Named Pipe and return `true` so this secondary process can exit immediately.
+/// Newline-separated absolute paths, the wire format shared by every platform.
+#[cfg_attr(windows, allow(dead_code))]
+fn encode_paths(paths: &[PathBuf]) -> String {
+    let mut payload = String::new();
+    for p in paths {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.clone())
+        };
+        payload.push_str(&abs.to_string_lossy());
+        payload.push('\n');
+    }
+    if payload.is_empty() {
+        payload.push('\n');
+    }
+    payload
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn decode_paths(data: &[u8]) -> Option<Vec<PathBuf>> {
+    let text = std::str::from_utf8(data).ok()?;
+    Some(
+        text.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+    )
+}
+
+/// Per-user socket path: `$XDG_RUNTIME_DIR/vide.sock` on Linux, `$TMPDIR/vide.sock` on macOS
+/// (both private to the user), falling back to a uid-suffixed name in /tmp.
+#[cfg(unix)]
+fn socket_path() -> PathBuf {
+    let dir = if cfg!(target_os = "macos") {
+        std::env::var_os("TMPDIR")
+    } else {
+        std::env::var_os("XDG_RUNTIME_DIR")
+    };
+    match dir {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("vide.sock"),
+        _ => {
+            // SAFETY: getuid never fails.
+            let uid = unsafe { libc_getuid() };
+            PathBuf::from(format!("/tmp/vide-{uid}.sock"))
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "getuid"]
+    fn libc_getuid() -> u32;
+}
+
+/// If another `vide` instance is already running, forward `paths` to it (Win32 named pipe,
+/// Unix domain socket elsewhere) and return `true` so this secondary process can exit.
 pub fn try_forward_to_existing(paths: &[PathBuf]) -> bool {
     #[cfg(windows)]
     {
@@ -52,10 +110,19 @@ pub fn try_forward_to_existing(paths: &[PathBuf]) -> bool {
         }
         false
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = paths;
-        false
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        match UnixStream::connect(socket_path()) {
+            Ok(mut stream) => {
+                let _ = stream.write_all(encode_paths(paths).as_bytes());
+                let _ = stream.flush();
+                true
+            }
+            // No listener (or a stale socket file from a crash): we are the primary instance.
+            Err(_) => false,
+        }
     }
 }
 
@@ -147,8 +214,28 @@ where
                 }
             });
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = on_open;
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let path = socket_path();
+        // `try_forward_to_existing` already failed to connect, so any file here is stale.
+        let _ = std::fs::remove_file(&path);
+        let Ok(listener) = UnixListener::bind(&path) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("vide-single-instance".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { continue };
+                    let mut data = Vec::new();
+                    let _ = stream.take(512 * 1024).read_to_end(&mut data);
+                    if let Some(paths) = decode_paths(&data) {
+                        on_open(paths);
+                    }
+                }
+            });
     }
 }

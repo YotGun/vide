@@ -97,6 +97,7 @@ fn candidate_dirs() -> Vec<PathBuf> {
 
 /// Standard shared-library locations searched last for libmpv (it is never on `PATH` off Windows).
 fn system_lib_dirs() -> Vec<PathBuf> {
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
     {

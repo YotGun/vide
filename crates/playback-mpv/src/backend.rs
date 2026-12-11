@@ -3,6 +3,7 @@ use crate::ffi::{
     MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK,
     MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE,
     MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING, MPV_RENDER_PARAM_API_TYPE,
+    MPV_RENDER_PARAM_WL_DISPLAY, MPV_RENDER_PARAM_X11_DISPLAY,
     MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
     MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_UPDATE_FRAME,
     MpvApi, mpv_event_end_file, mpv_event_property, mpv_handle, mpv_opengl_fbo,
@@ -28,6 +29,15 @@ unsafe impl Send for SendHandle {}
 unsafe impl Sync for SendHandle {}
 
 struct SendRenderCtx(*mut mpv_render_context);
+
+/// Native display connection the GL context was created on (Linux only matters).
+#[derive(Debug, Clone, Copy)]
+pub enum NativeDisplay {
+    /// Xlib `Display*`.
+    X11(*mut c_void),
+    /// `struct wl_display*`.
+    Wayland(*mut c_void),
+}
 unsafe impl Send for SendRenderCtx {}
 unsafe impl Sync for SendRenderCtx {}
 
@@ -259,10 +269,14 @@ impl MpvBackend {
         }
     }
 
+    /// Create the OpenGL render context. `native_display` passes the X11 `Display*` or Wayland
+    /// `wl_display*` the GL context lives on, which mpv needs for zero-copy VA-API interop on
+    /// Linux; without it hardware decoding falls back to copying frames through system memory.
     pub fn init_gl_render<F, W>(
         &self,
         get_proc_addr: F,
         wakeup_ui: W,
+        native_display: Option<NativeDisplay>,
     ) -> Result<(), PlaybackError>
     where
         F: Fn(&str) -> *const c_void + Send + Sync + 'static,
@@ -279,7 +293,7 @@ impl MpvBackend {
         };
         let api_type = CString::new("opengl").unwrap();
 
-        let mut params = [
+        let mut params = vec![
             mpv_render_param {
                 type_: MPV_RENDER_PARAM_API_TYPE,
                 data: api_type.as_ptr() as *mut c_void,
@@ -288,11 +302,22 @@ impl MpvBackend {
                 type_: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
                 data: (&mut gl_init as *mut mpv_opengl_init_params).cast(),
             },
-            mpv_render_param {
-                type_: MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
         ];
+        match native_display {
+            Some(NativeDisplay::X11(display)) => params.push(mpv_render_param {
+                type_: MPV_RENDER_PARAM_X11_DISPLAY,
+                data: display,
+            }),
+            Some(NativeDisplay::Wayland(display)) => params.push(mpv_render_param {
+                type_: MPV_RENDER_PARAM_WL_DISPLAY,
+                data: display,
+            }),
+            None => {}
+        }
+        params.push(mpv_render_param {
+            type_: MPV_RENDER_PARAM_INVALID,
+            data: ptr::null_mut(),
+        });
 
         let mut raw_ctx: *mut mpv_render_context = ptr::null_mut();
         let rc = unsafe {

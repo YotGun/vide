@@ -22,7 +22,9 @@ pub fn set_locked_aspect_ratio(ratio: Option<f64>) {
     LOCKED_ASPECT_BITS.store(bits, Ordering::Release);
 }
 
-/// Currently locked aspect ratio (width / height), if any.
+/// Currently locked aspect ratio (width / height), if any. (Windows enforces the lock inside
+/// its `WM_SIZING` hook and never needs to read it back.)
+#[cfg_attr(windows, allow(dead_code))]
 pub fn locked_aspect_ratio() -> Option<f64> {
     let r = f64::from_bits(LOCKED_ASPECT_BITS.load(Ordering::Acquire));
     (r > 0.1).then_some(r)
@@ -407,8 +409,44 @@ pub fn show_in_folder(path: &Path) {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(parent) = path.parent() {
-            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        // org.freedesktop.FileManager1.ShowItems opens the folder with the file selected
+        // (Nautilus, Dolphin, Nemo, Thunar, ...). Fall back to opening the folder.
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let uri = file_uri(&path);
+            let shown = std::process::Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--print-reply",
+                    "--dest=org.freedesktop.FileManager1",
+                    "--type=method_call",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{uri}"),
+                    "string:",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !shown && let Some(parent) = path.parent() {
+                let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+            }
+        });
+    }
+}
+
+/// `file://` URI with RFC 3986 percent-encoding of everything but unreserved bytes and `/`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
         }
     }
+    out
 }

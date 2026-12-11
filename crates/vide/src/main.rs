@@ -196,6 +196,10 @@ struct VideApp {
     /// Live edge/corner resize driven by vide itself (macOS has no `drag_resize_window`).
     #[cfg(target_os = "macos")]
     edge_resize: Option<platform::macos::EdgeResize>,
+    /// Linux: when to snap the window back to the video aspect after an interactive resize.
+    /// Neither Wayland nor winit's X11 backend can constrain the aspect during the drag.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    aspect_snap_at: Option<Instant>,
 }
 
 impl VideApp {
@@ -224,6 +228,8 @@ impl VideApp {
             maximized_dirty: true,
             #[cfg(target_os = "macos")]
             edge_resize: None,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            aspect_snap_at: None,
         }
     }
 
@@ -311,6 +317,7 @@ impl VideApp {
                 move || {
                     let _ = proxy_wake.send_event(UserEvent::MpvFrameReady);
                 },
+                native_display(&window),
             );
             if let Err(e) = res {
                 self.state.backend_error = Some(e.to_string());
@@ -938,6 +945,10 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 // itself emits a same-size Resized; re-querying on that would loop every frame.)
                 if (new_size.width, new_size.height) != self.surface_size {
                     self.maximized_dirty = true;
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    {
+                        self.aspect_snap_at = Some(Instant::now() + Duration::from_millis(120));
+                    }
                 }
                 if let Some(rt) = self.gl_rt.as_mut()
                     && let (Some(w), Some(h)) = (
@@ -1029,6 +1040,32 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 }
             };
 
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Some(at) = self.aspect_snap_at {
+            if Instant::now() >= at {
+                self.aspect_snap_at = None;
+                if self.state.is_video_view_active()
+                    && !self.state.is_maximized
+                    && !self.state.is_fullscreen
+                    && let Some(ratio) = platform::locked_aspect_ratio()
+                {
+                    let sz = rt.window.inner_size();
+                    let scale = rt.window.scale_factor();
+                    let min_h = (270.0 * scale).max(480.0 * scale / ratio);
+                    let h = (sz.width as f64 / ratio).max(min_h).round() as u32;
+                    let w = (h as f64 * ratio).round() as u32;
+                    if sz.width.abs_diff(w) > 1 || sz.height.abs_diff(h) > 1 {
+                        let _ = rt
+                            .window
+                            .request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                    }
+                }
+            } else {
+                let d = at.saturating_duration_since(Instant::now());
+                wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
+            }
+        }
+
         if !self.dropped_batch.is_empty() {
             let d = Duration::from_millis(20);
             wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
@@ -1056,6 +1093,18 @@ impl ApplicationHandler<UserEvent> for VideApp {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.shutdown();
+    }
+}
+
+/// The X11 / Wayland display the GL context runs on, for mpv's VA-API interop.
+fn native_display(window: &Window) -> Option<playback_mpv::NativeDisplay> {
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    match window.display_handle().ok()?.as_raw() {
+        RawDisplayHandle::Xlib(h) => h
+            .display
+            .map(|d| playback_mpv::NativeDisplay::X11(d.as_ptr())),
+        RawDisplayHandle::Wayland(h) => Some(playback_mpv::NativeDisplay::Wayland(h.display.as_ptr())),
+        _ => None,
     }
 }
 
