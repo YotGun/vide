@@ -7,7 +7,7 @@
 **A fast, borderless native Rust desktop media viewer with video trimming.**
 
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-2D81FF?style=flat-square)](#download)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-2D81FF?style=flat-square)](#download)
 [![Releases](https://img.shields.io/github/v/release/YotGun/vide?style=flat-square&label=Release&color=2D81FF)](https://github.com/YotGun/vide/releases)
 [![License](https://img.shields.io/badge/License-GPL--2.0--or--later-F2F1EE?style=flat-square)](#license)
 
@@ -25,10 +25,16 @@ Unlike basic trimmers that cut loosely at the nearest keyframe, `vide` indexes p
 
 ## Download
 
-Prebuilt Windows binaries are published on the [GitHub Releases](https://github.com/YotGun/vide/releases) page.
+Prebuilt binaries are published on the [GitHub Releases](https://github.com/YotGun/vide/releases) page.
 
-- **Windows Installer (`.exe`)**: Standard installer with Start Menu shortcut, uninstaller, and video file associations.
-- **Portable (`.zip`)**: Extract anywhere and run `vide.exe` (includes `libmpv-2.dll`, `ffmpeg.exe`, and `ffprobe.exe`).
+| Platform | File | Notes |
+|---|---|---|
+| **Windows 10/11 (x64)** | `vide-<ver>-windows-x64-setup.exe` | Per-user installer (no admin), Start Menu shortcut, uninstaller, "Open with" file associations |
+| | `vide-<ver>-windows-x64-portable.zip` | Extract anywhere and run `vide.exe` (libmpv and FFmpeg included) |
+| **macOS 11+ (Apple Silicon)** | `vide-<ver>-macos-arm64.dmg` | Drag `vide.app` to Applications. libmpv and FFmpeg are bundled. The app is not notarized: on first launch, right-click it and choose **Open** (or allow it under System Settings → Privacy & Security) |
+| **Linux (x64, glibc 2.31+)** | `vide_<ver>_amd64.deb` | Debian/Ubuntu: `sudo apt install ./vide_<ver>_amd64.deb` (pulls in `libmpv2` and `ffmpeg`) |
+| | `vide-<ver>-linux-x64.tar.gz` | Any distro: needs the system `libmpv` and `ffmpeg` packages |
+
 - **Build from source**: Follow the [Building from Source](#building-from-source) instructions below.
 
 ---
@@ -87,7 +93,7 @@ Prebuilt Windows binaries are published on the [GitHub Releases](https://github.
 
 ### 1. Prerequisites
 
-- **OS**: Windows 10 / 11 (x64) *(cross-platform support is planned once Windows is finalized)*
+- **OS**: Windows 10 / 11 (x64), macOS 11+ or Linux (X11/Wayland). On macOS, install the runtime with `brew install mpv ffmpeg`; on Linux, install `libmpv-dev` (or your distro's mpv library) and `ffmpeg`. The Windows-specific steps below are only needed on Windows.
 - **Rust Toolchain**: Rust `1.85+` (Edition 2024) via [rustup](https://rustup.rs/) with the `x86_64-pc-windows-msvc` target and Visual Studio C++ Build Tools.
 - **Runtime Media Binaries** (not checked into Git):
   - `libmpv-2.dll` — Windows x86_64 build from [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases) (`mpv-dev-x86_64-*.7z`)
@@ -127,18 +133,23 @@ You can also pass a file or folder directly on the command line:
 .\target\release\vide.exe "D:\Clips\sample.mp4"
 ```
 
-### 5. Package Releases (Installer `.exe` & Portable `.zip`)
+### 5. Package Releases
 
-Both release artifacts output into `dist/`:
+All release packages can be built from one Apple Silicon Mac. Output goes to `dist/`:
 
-```powershell
-# Portable ZIP
-.\scripts\package-portable.ps1
+```bash
+brew install rustup zig cargo-zigbuild mpv ffmpeg dylibbundler makensis sevenzip
+rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu x86_64-unknown-linux-gnu
 
-# Windows NSIS Installer (.exe) via cargo-packager
-cargo install cargo-packager --locked
-cargo packager -c Packager.toml
+scripts/release.sh                 # everything
+scripts/release.sh macos windows   # or pick platforms: macos, windows, linux
 ```
+
+- **macOS**: builds `vide.app` with Homebrew's libmpv, ffmpeg and ffprobe and all their dylibs copied into the bundle, ad-hoc signs it, and packs a `.dmg`.
+- **Windows**: cross-compiles `vide.exe` and builds the NSIS installer (`scripts/windows/vide.nsi`) and the portable zip. `libmpv-2.dll`, `ffmpeg.exe` and `ffprobe.exe` come from `runtime/` if present, otherwise they are downloaded once (shinchiro/mpv-winbuild-cmake and the BtbN/FFmpeg-Builds shared GPL build) into `target/pkg-cache/`.
+- **Linux**: cross-compiles against glibc 2.31 and builds a `.deb` and a `.tar.gz` that use the system libmpv and ffmpeg.
+
+On Windows itself, the older route still works: `.\scripts\package-portable.ps1` for the zip, and `cargo packager -c Packager.toml` for the installer.
 
 ### 6. Run the Test Suite
 
