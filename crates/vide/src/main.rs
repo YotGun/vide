@@ -4,7 +4,7 @@ mod icons;
 mod single_instance;
 mod state;
 mod ui;
-mod window_win;
+mod platform;
 
 use egui::ViewportId;
 use glow::HasContext;
@@ -26,13 +26,16 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId};
 
 #[derive(Debug, Clone)]
 enum UserEvent {
     MpvFrameReady,
     BgWake,
     ExternalOpen(Vec<PathBuf>),
+    /// The OS asked the app to quit (macOS Cmd+Q / Dock "Quit"); run the normal shutdown.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    QuitRequested,
 }
 
 /// Offscreen OpenGL FBO cache for libmpv video frames.
@@ -190,6 +193,9 @@ struct VideApp {
     /// swapping the borderless window's style mask, which rebuilds the whole AppKit title-bar
     /// view tree (~5 ms per call). Cache it and re-query only after geometry changes.
     maximized_dirty: bool,
+    /// Live edge/corner resize driven by vide itself (macOS has no `drag_resize_window`).
+    #[cfg(target_os = "macos")]
+    edge_resize: Option<platform::macos::EdgeResize>,
 }
 
 impl VideApp {
@@ -216,6 +222,8 @@ impl VideApp {
             surface_size: (0, 0),
             last_min_inner_size: (540, 480),
             maximized_dirty: true,
+            #[cfg(target_os = "macos")]
+            edge_resize: None,
         }
     }
 
@@ -226,6 +234,13 @@ impl VideApp {
             .with_visible(false)
             .with_inner_size(LogicalSize::new(1240.0, 720.0))
             .with_min_inner_size(LogicalSize::new(540.0, 480.0));
+        // Hide the menu bar and Dock outright in fullscreen (not auto-reveal on hover), matching
+        // a Win32 borderless fullscreen window.
+        #[cfg(target_os = "macos")]
+        let win_attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            win_attrs.with_borderless_game(true)
+        };
 
         let template = ConfigTemplateBuilder::new()
             .with_alpha_size(8)
@@ -248,7 +263,7 @@ impl VideApp {
             .expect("failed to create window and GL display");
 
         let window = Arc::new(window.expect("window not created"));
-        window_win::configure_borderless_window(&window);
+        platform::configure_borderless_window(&window);
 
         let raw_window_handle = window.window_handle().ok().map(|h| h.as_raw());
         let gl_display = gl_config.display();
@@ -327,6 +342,8 @@ impl VideApp {
             egui_painter,
         });
 
+        #[cfg(target_os = "macos")]
+        self.initial_paths.extend(platform::macos::take_launch_opens());
         if !self.initial_paths.is_empty() {
             self.state.direct_launch_loading = true;
             let paths = std::mem::take(&mut self.initial_paths);
@@ -390,7 +407,7 @@ impl VideApp {
         if self.state.req_toggle_fullscreen {
             self.state.req_toggle_fullscreen = false;
             if self.fs_phase == FsPhase::Idle {
-                let entering = rt.window.fullscreen().is_none();
+                let entering = !platform::is_fullscreen(&rt.window);
                 self.fs_phase = FsPhase::FadeIn { entering };
             }
         }
@@ -403,28 +420,30 @@ impl VideApp {
                 if self.fs_veil_t >= 1.0 {
                     // Silence Win32's native maximize/restore animation during the atomic geometry swap
                     // so maximized <-> fullscreen plays ONLY our single smooth ArtCraft veil fade!
-                    window_win::set_dwm_transitions_disabled(&rt.window, true);
+                    platform::set_dwm_transitions_disabled(&rt.window, true);
                     if entering {
-                        if self.state.is_maximized {
+                        // macOS simple fullscreen saves and restores the exact pre-fullscreen
+                        // frame (zoomed or not) itself, so only Win32 needs the maximize swap.
+                        if self.state.is_maximized && !cfg!(target_os = "macos") {
                             self.was_maximized_before_fs = true;
-                            window_win::sync_win_maximized(&rt.window, false);
+                            platform::sync_win_maximized(&rt.window, false);
                         } else {
                             self.was_maximized_before_fs = false;
                         }
-                        rt.window.set_fullscreen(Some(Fullscreen::Borderless(
-                            rt.window.current_monitor(),
-                        )));
+                        platform::set_fullscreen(&rt.window, true);
                         rt.video_fbo.valid = false;
                     } else {
-                        rt.window.set_fullscreen(None);
+                        platform::set_fullscreen(&rt.window, false);
                         rt.video_fbo.valid = false;
-                        if self.was_maximized_before_fs {
+                        if cfg!(target_os = "macos") {
+                            // Frame restored by AppKit; nothing to re-fit.
+                        } else if self.was_maximized_before_fs {
                             self.was_maximized_before_fs = false;
-                            window_win::sync_win_maximized(&rt.window, true);
+                            platform::sync_win_maximized(&rt.window, true);
                         } else if self.state.snapshot.video_width > 0
                             && self.state.snapshot.video_height > 0
                         {
-                            window_win::fit_window_to_video_aspect(
+                            platform::fit_window_to_video_aspect(
                                 &rt.window,
                                 self.state.snapshot.video_width,
                                 self.state.snapshot.video_height,
@@ -436,8 +455,12 @@ impl VideApp {
                 }
             }
             FsPhase::HoldAfterSwitch(started) => {
+                #[cfg(target_os = "macos")]
+                if platform::is_fullscreen(&rt.window) {
+                    platform::macos::fill_screen(&rt.window);
+                }
                 if started.elapsed() >= Duration::from_millis(35) {
-                    window_win::set_dwm_transitions_disabled(&rt.window, false);
+                    platform::set_dwm_transitions_disabled(&rt.window, false);
                     self.fs_phase = FsPhase::FadeOut;
                 }
             }
@@ -453,7 +476,7 @@ impl VideApp {
         self.state.fs_veil_alpha = (vt * vt * (3.0 - 2.0 * vt)) * 0.88;
 
         if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
-            window_win::fit_window_to_video_aspect(&rt.window, vw, vh);
+            platform::fit_window_to_video_aspect(&rt.window, vw, vh);
         }
 
         let phys = rt.window.inner_size();
@@ -476,7 +499,7 @@ impl VideApp {
             self.maximized_dirty = false;
             self.state.is_maximized = rt.window.is_maximized();
         }
-        self.state.is_fullscreen = rt.window.fullscreen().is_some();
+        self.state.is_fullscreen = platform::is_fullscreen(&rt.window);
 
         // 1. Render libmpv into our cached offscreen VideoFbo ONLY when mpv has a fresh frame
         //    (or after resize). While `loading_from_landing` is true, mpv still decodes into FBO
@@ -500,7 +523,7 @@ impl VideApp {
             {
                 self.state.notify_video_frame_rendered();
                 if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
-                    window_win::fit_window_to_video_aspect(&rt.window, vw, vh);
+                    platform::fit_window_to_video_aspect(&rt.window, vw, vh);
                 }
             }
         }
@@ -610,7 +633,7 @@ impl VideApp {
                 && self.state.snapshot.video_width > 0
                 && self.state.snapshot.video_height > 0
             {
-                window_win::fit_window_to_video_aspect(
+                platform::fit_window_to_video_aspect(
                     &rt.window,
                     self.state.snapshot.video_width,
                     self.state.snapshot.video_height,
@@ -781,7 +804,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     self.state.open_paths(paths);
                 }
                 if let Some(rt) = &self.gl_rt {
-                    window_win::bring_to_foreground(&rt.window);
+                    platform::bring_to_foreground(&rt.window);
                     rt.window.request_redraw();
                 }
             }
@@ -790,6 +813,12 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 if let Some(b) = &self.state.backend {
                     b.flush_pending_seek();
                 }
+                if let Some(rt) = &self.gl_rt {
+                    rt.window.request_redraw();
+                }
+            }
+            UserEvent::QuitRequested => {
+                self.state.req_close = true;
                 if let Some(rt) = &self.gl_rt {
                     rt.window.request_redraw();
                 }
@@ -808,6 +837,40 @@ impl ApplicationHandler<UserEvent> for VideApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        #[cfg(target_os = "macos")]
+        if let Some(resize) = self.edge_resize {
+            match &event {
+                WindowEvent::CursorMoved { .. } => {
+                    if let Some(rt) = &self.gl_rt {
+                        let min = if self.state.is_video_view_active() {
+                            (480.0, 270.0)
+                        } else {
+                            (
+                                self.last_min_inner_size.0 as f64,
+                                self.last_min_inner_size.1 as f64,
+                            )
+                        };
+                        let aspect = self
+                            .state
+                            .is_video_view_active()
+                            .then(platform::locked_aspect_ratio)
+                            .flatten();
+                        resize.update(&rt.window, aspect, min);
+                    }
+                    return;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    self.edge_resize = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if let WindowEvent::CursorMoved { position, .. } = &event {
             if let Some(rt) = &self.gl_rt {
                 let scale = rt.window.scale_factor() as f32;
@@ -822,9 +885,9 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     let logical_sz = egui::vec2(sz.width as f32 / scale, sz.height as f32 / scale);
                     let prev_dir = self.pending_resize_dir;
                     self.pending_resize_dir =
-                        window_win::hit_test_resize_border(logical, logical_sz, 6.0);
+                        platform::hit_test_resize_border(logical, logical_sz, 6.0);
                     if let Some(dir) = self.pending_resize_dir {
-                        rt.window.set_cursor(window_win::resize_cursor(dir));
+                        rt.window.set_cursor(platform::resize_cursor(dir));
                     } else if prev_dir.is_some() {
                         rt.window.set_cursor(CursorIcon::Default);
                     }
@@ -842,7 +905,12 @@ impl ApplicationHandler<UserEvent> for VideApp {
             && let Some(dir) = self.pending_resize_dir
             && let Some(rt) = &self.gl_rt
         {
-            let _ = rt.window.drag_resize_window(dir);
+            if rt.window.drag_resize_window(dir).is_err() {
+                #[cfg(target_os = "macos")]
+                {
+                    self.edge_resize = platform::macos::EdgeResize::begin(&rt.window, dir);
+                }
+            }
             return;
         }
 
@@ -1015,6 +1083,20 @@ fn main() {
     single_instance::start_listener(move |paths| {
         let _ = ipc_proxy.send_event(UserEvent::ExternalOpen(paths));
     });
+
+    #[cfg(target_os = "macos")]
+    {
+        let open_proxy = proxy.clone();
+        let quit_proxy = proxy.clone();
+        platform::macos::install_app_delegate(
+            Box::new(move |paths| {
+                let _ = open_proxy.send_event(UserEvent::ExternalOpen(paths));
+            }),
+            Box::new(move || {
+                let _ = quit_proxy.send_event(UserEvent::QuitRequested);
+            }),
+        );
+    }
 
     let mut app = VideApp::new(proxy, initial_paths);
     let _ = event_loop.run_app(&mut app);

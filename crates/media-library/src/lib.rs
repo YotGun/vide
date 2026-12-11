@@ -405,7 +405,7 @@ impl MediaLibrary {
         let row: Option<String> = self
             .conn
             .query_row(
-                "SELECT value FROM settings WHERE key = 'hw_encoders_cache_v3'",
+                "SELECT value FROM settings WHERE key = 'hw_encoders_cache_v4'",
                 [],
                 |r| r.get(0),
             )
@@ -419,7 +419,7 @@ impl MediaLibrary {
         let json = serde_json::to_string(encoders)?;
         self.conn.execute(
             r#"
-            INSERT INTO settings (key, value) VALUES ('hw_encoders_cache_v3', ?1)
+            INSERT INTO settings (key, value) VALUES ('hw_encoders_cache_v4', ?1)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             "#,
             params![json],

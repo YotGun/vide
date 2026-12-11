@@ -67,6 +67,10 @@ pub const NATIVE_AMF_QVBR: u8 = 46;
 /// AMF AV1 CQP on the 0–255 scale.
 pub const NATIVE_AMF_AV1_CQP: u8 = 64;
 pub const NATIVE_MF_QUALITY: &str = "92";
+/// Apple VideoToolbox constant quality (`-q:v`, 1–100, higher is better; Apple Silicon only).
+/// Chosen so SSIM matches or beats x264 CRF 15 / x265 CRF 17 at a similar size.
+pub const NATIVE_VT_H264_QUALITY: &str = "78";
+pub const NATIVE_VT_HEVC_QUALITY: &str = "72";
 /// Opus bitrate used only when the container cannot keep the original audio (WebM).
 pub const NATIVE_AUDIO_BITRATE: &str = "256k";
 /// Re-encoded bytes relative to the source packets of those same frames.

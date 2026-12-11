@@ -1,5 +1,10 @@
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use winit::dpi::PhysicalSize;
 use winit::window::{CursorIcon, ResizeDirection, Window};
 
@@ -17,6 +22,43 @@ pub fn set_locked_aspect_ratio(ratio: Option<f64>) {
     LOCKED_ASPECT_BITS.store(bits, Ordering::Release);
 }
 
+/// Currently locked aspect ratio (width / height), if any.
+pub fn locked_aspect_ratio() -> Option<f64> {
+    let r = f64::from_bits(LOCKED_ASPECT_BITS.load(Ordering::Acquire));
+    (r > 0.1).then_some(r)
+}
+
+/// Whether the window is in vide's borderless fullscreen.
+///
+/// macOS uses "simple" fullscreen (instant, same Space, menu bar and Dock hidden) so the
+/// transition is vide's own veil fade exactly as on Windows, instead of the native
+/// Spaces animation. winit reports that mode separately from `Window::fullscreen()`.
+pub fn is_fullscreen(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS;
+        window.simple_fullscreen()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.fullscreen().is_some()
+    }
+}
+
+/// Enter or leave borderless fullscreen on the window's current monitor.
+pub fn set_fullscreen(window: &Window, on: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS;
+        let _ = window.set_simple_fullscreen(on);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use winit::window::Fullscreen;
+        window.set_fullscreen(on.then(|| Fullscreen::Borderless(window.current_monitor())));
+    }
+}
+
 /// Resize the windowed app to match the exact video aspect ratio (zero black bars),
 /// keeping it comfortably within the current monitor bounds.
 pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32) {
@@ -27,7 +69,7 @@ pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32) {
     let ratio = video_w as f64 / video_h as f64;
     set_locked_aspect_ratio(Some(ratio));
 
-    if window.fullscreen().is_some() || window.is_maximized() {
+    if is_fullscreen(window) || window.is_maximized() {
         return;
     }
 

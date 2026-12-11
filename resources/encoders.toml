@@ -5,11 +5,11 @@
 # The arguments themselves live in crates/ffmpeg-worker/src/encoders.rs.
 
 [h264]
-hardware_priority = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"]
+hardware_priority = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox", "h264_mf"]
 software_fallback = "libx264"
 
 [hevc]
-hardware_priority = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf"]
+hardware_priority = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_videotoolbox", "hevc_mf"]
 software_fallback = "libx265"
 
 [vp9]

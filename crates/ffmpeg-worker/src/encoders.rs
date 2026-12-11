@@ -1,6 +1,7 @@
 use media_core::{
     EncoderProfileTable, NATIVE_AMF_AV1_CQP, NATIVE_AMF_QVBR, NATIVE_HW_CQ, NATIVE_MF_QUALITY,
-    NATIVE_SVT_CRF, NATIVE_VP9_CRF, NATIVE_X264_CRF, NATIVE_X265_CRF,
+    NATIVE_SVT_CRF, NATIVE_VP9_CRF, NATIVE_VT_H264_QUALITY, NATIVE_VT_HEVC_QUALITY,
+    NATIVE_X264_CRF, NATIVE_X265_CRF,
 };
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -83,6 +84,10 @@ fn probe_encoder(ffmpeg_path: &Path, encoder: &str) -> Option<String> {
         &["-preset", "veryfast", "-global_quality", "20"]
     } else if encoder.ends_with("_mf") {
         &["-rate_control", "quality", "-quality", "80"]
+    } else if encoder.ends_with("_videotoolbox") {
+        // Constant-quality mode only exists on Apple Silicon; Intel Macs fail this probe and
+        // fall back to software rather than silently encoding at a default bitrate.
+        &["-q:v", "70", "-allow_sw", "0"]
     } else {
         &[]
     };
@@ -306,6 +311,17 @@ fn args_for_encoder(
                 ]
             }
         }
+        "h264_videotoolbox" | "hevc_videotoolbox" => vec![
+            "-q:v".into(),
+            if encoder == "h264_videotoolbox" {
+                NATIVE_VT_H264_QUALITY
+            } else {
+                NATIVE_VT_HEVC_QUALITY
+            }
+            .into(),
+            "-allow_sw".into(),
+            "0".into(),
+        ],
         "h264_mf" | "hevc_mf" => vec![
             "-rate_control".into(),
             "quality".into(),
@@ -365,6 +381,20 @@ mod tests {
         assert_eq!(pair(&args, "-cq"), Some("16"));
         assert_eq!(pair(&args, "-b:v"), Some("0"));
         assert_eq!(pair(&args, "-preset"), Some("p4"));
+    }
+
+    #[test]
+    fn videotoolbox_uses_constant_quality_without_software_fallback() {
+        let (enc, args) = pick_encoder(&table(), "h264", &["h264_videotoolbox".into()], false);
+        assert_eq!(enc, "h264_videotoolbox");
+        assert_eq!(pair(&args, "-q:v"), Some("78"));
+        assert_eq!(pair(&args, "-allow_sw"), Some("0"));
+        let (enc, args) = pick_encoder(&table(), "hevc", &["hevc_videotoolbox".into()], false);
+        assert_eq!(enc, "hevc_videotoolbox");
+        assert_eq!(pair(&args, "-q:v"), Some("72"));
+        // A VideoToolbox failure degrades to software, like every other hardware encoder.
+        let (fallback, _) = degrade_encoder(&table(), "h264_videotoolbox", &args).unwrap();
+        assert_eq!(fallback, "libx264");
     }
 
     #[test]

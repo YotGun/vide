@@ -1,6 +1,6 @@
 use crate::icons;
 use crate::state::{ActivePopover, AppState};
-use crate::window_win::show_in_folder;
+use crate::platform::show_in_folder;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
     FontId, Id, LayerId, Layout, Order, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
@@ -123,42 +123,31 @@ fn sans(size: f32) -> FontId {
 pub fn apply_artcraft_theme(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    let sans_candidates = [
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ];
-    for path in sans_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("sys_sans".to_owned(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "sys_sans".to_owned());
-            break;
-        }
-    }
+    // Bundled into the binary so every platform renders byte-identical typography
+    // (ArtCraft pairing: Inter for proportional copy, JetBrains Mono for tabular labels).
+    // Both are SIL OFL 1.1 — see resources/fonts/*-OFL.txt.
+    static INTER: &[u8] = include_bytes!("../../../resources/fonts/Inter-Regular.ttf");
+    static JETBRAINS_MONO: &[u8] =
+        include_bytes!("../../../resources/fonts/JetBrainsMono-Medium.ttf");
 
-    let mono_candidates = [
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-    ];
-    for path in mono_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("sys_mono".to_owned(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .insert(0, "sys_mono".to_owned());
-            break;
-        }
-    }
+    fonts
+        .font_data
+        .insert("vide_sans".to_owned(), FontData::from_static(INTER).into());
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "vide_sans".to_owned());
+
+    fonts.font_data.insert(
+        "vide_mono".to_owned(),
+        FontData::from_static(JETBRAINS_MONO).into(),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "vide_mono".to_owned());
 
     ctx.set_fonts(fonts);
 

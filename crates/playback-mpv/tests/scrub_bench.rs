@@ -4,16 +4,18 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-fn find_runtime_file(name: &str) -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.join("..").join("..").join("runtime").join(name)
+/// libmpv and ffmpeg as vide itself finds them (runtime/, app dir, PATH, system lib dirs).
+fn runtime_tools() -> (PathBuf, PathBuf) {
+    let tools = ffmpeg_worker::discover_tools();
+    let mpv = tools.libmpv.expect("libmpv not found in runtime/, PATH or system lib dirs");
+    let ffmpeg = tools.ffmpeg.expect("ffmpeg not found in runtime/ or PATH");
+    (mpv, ffmpeg)
 }
 
 #[test]
 #[ignore]
 fn benchmark_mpv_scrubbing_modes() {
-    let mpv_dll = find_runtime_file("libmpv-2.dll");
-    let ffmpeg = find_runtime_file("ffmpeg.exe");
+    let (mpv_dll, ffmpeg) = runtime_tools();
     let tmp_video = std::env::temp_dir().join("vide_scrub_bench_1080p60.mp4");
 
     if !tmp_video.exists() {
