@@ -186,6 +186,10 @@ struct VideApp {
     was_maximized_before_fs: bool,
     surface_size: (u32, u32),
     last_min_inner_size: (u32, u32),
+    /// `Window::is_maximized()` is NOT free: on macOS winit implements it by temporarily
+    /// swapping the borderless window's style mask, which rebuilds the whole AppKit title-bar
+    /// view tree (~5 ms per call). Cache it and re-query only after geometry changes.
+    maximized_dirty: bool,
 }
 
 impl VideApp {
@@ -211,6 +215,7 @@ impl VideApp {
             was_maximized_before_fs: false,
             surface_size: (0, 0),
             last_min_inner_size: (540, 480),
+            maximized_dirty: true,
         }
     }
 
@@ -400,7 +405,7 @@ impl VideApp {
                     // so maximized <-> fullscreen plays ONLY our single smooth ArtCraft veil fade!
                     window_win::set_dwm_transitions_disabled(&rt.window, true);
                     if entering {
-                        if rt.window.is_maximized() {
+                        if self.state.is_maximized {
                             self.was_maximized_before_fs = true;
                             window_win::sync_win_maximized(&rt.window, false);
                         } else {
@@ -426,6 +431,7 @@ impl VideApp {
                             );
                         }
                     }
+                    self.maximized_dirty = true;
                     self.fs_phase = FsPhase::HoldAfterSwitch(Instant::now());
                 }
             }
@@ -466,7 +472,10 @@ impl VideApp {
         let w = phys.width as i32;
         let h = phys.height as i32;
 
-        self.state.is_maximized = rt.window.is_maximized();
+        if self.maximized_dirty {
+            self.maximized_dirty = false;
+            self.state.is_maximized = rt.window.is_maximized();
+        }
         self.state.is_fullscreen = rt.window.fullscreen().is_some();
 
         // 1. Render libmpv into our cached offscreen VideoFbo ONLY when mpv has a fresh frame
@@ -594,8 +603,9 @@ impl VideApp {
         }
         if self.state.req_toggle_maximize {
             self.state.req_toggle_maximize = false;
-            let was_max = rt.window.is_maximized();
+            let was_max = self.state.is_maximized;
             rt.window.set_maximized(!was_max);
+            self.maximized_dirty = true;
             if was_max
                 && self.state.snapshot.video_width > 0
                 && self.state.snapshot.video_height > 0
@@ -840,7 +850,9 @@ impl ApplicationHandler<UserEvent> for VideApp {
         if let Some(rt) = self.gl_rt.as_mut() {
             let resp = rt.egui_state.on_window_event(&rt.window, &event);
             consumed_by_egui = resp.consumed;
-            if resp.repaint {
+            // egui-winit answers `repaint: true` to RedrawRequested itself; honouring that turns
+            // every frame into a request for the next one and the window never goes idle.
+            if resp.repaint && !matches!(event, WindowEvent::RedrawRequested) {
                 rt.window.request_redraw();
             }
         }
@@ -850,7 +862,15 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 self.shutdown();
                 event_loop.exit();
             }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.maximized_dirty = true;
+            }
             WindowEvent::Resized(new_size) => {
+                // Only a real size change can flip the zoomed state. (winit's macOS `is_maximized`
+                // itself emits a same-size Resized; re-querying on that would loop every frame.)
+                if (new_size.width, new_size.height) != self.surface_size {
+                    self.maximized_dirty = true;
+                }
                 if let Some(rt) = self.gl_rt.as_mut()
                     && let (Some(w), Some(h)) = (
                         NonZeroU32::new(new_size.width),

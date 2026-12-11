@@ -235,7 +235,7 @@ impl AppState {
             },
             None => (
                 None,
-                Some("libmpv-2.dll not found in app directory, runtime/, or PATH.".into()),
+                Some(if cfg!(windows) { "libmpv-2.dll not found in app directory, runtime/, or PATH." } else if cfg!(target_os = "macos") { "libmpv.2.dylib not found in the app bundle, runtime/, or Homebrew (brew install mpv)." } else { "libmpv.so.2 not found in runtime/ or system library paths (install libmpv2)." }.into()),
             ),
         };
         let backend_event_rx = backend.as_ref().map(|b| b.subscribe());

@@ -41,7 +41,8 @@ pub fn discover_tools() -> ToolPaths {
     let ffprobe =
         find_in_dirs(&search_dirs, &[ffprobe_name]).or_else(|| find_in_path(ffprobe_name));
     let libmpv = find_in_dirs(&search_dirs, libmpv_names)
-        .or_else(|| libmpv_names.iter().find_map(|n| find_in_path(n)));
+        .or_else(|| libmpv_names.iter().find_map(|n| find_in_path(n)))
+        .or_else(|| find_in_dirs(&system_lib_dirs(), libmpv_names));
 
     let ffmpeg_version = ffmpeg.as_deref().and_then(query_version);
 
@@ -60,6 +61,17 @@ fn candidate_dirs() -> Vec<PathBuf> {
     {
         dirs.push(exe_dir.to_path_buf());
         dirs.push(exe_dir.join("runtime"));
+        // macOS `.app` bundle: Contents/MacOS/vide -> Contents/Frameworks/, Contents/Resources/
+        #[cfg(target_os = "macos")]
+        if let Some(contents) = exe_dir.parent() {
+            dirs.push(contents.join("Frameworks"));
+            dirs.push(contents.join("Resources"));
+        }
+        // AppImage / portable Linux layout: usr/bin/vide -> usr/lib/
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Some(prefix) = exe_dir.parent() {
+            dirs.push(prefix.join("lib"));
+        }
         // Walk up ancestors (covers `target/debug/vide.exe` -> `<repo>/runtime/`)
         for ancestor in exe_dir.ancestors().take(5) {
             let rt = ancestor.join("runtime");
@@ -78,6 +90,34 @@ fn candidate_dirs() -> Vec<PathBuf> {
             if rt.is_dir() && !dirs.contains(&rt) {
                 dirs.push(rt);
             }
+        }
+    }
+    dirs
+}
+
+/// Standard shared-library locations searched last for libmpv (it is never on `PATH` off Windows).
+fn system_lib_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        for d in ["/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib"] {
+            dirs.push(PathBuf::from(d));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(v) = std::env::var_os("LD_LIBRARY_PATH") {
+            dirs.extend(std::env::split_paths(&v));
+        }
+        for d in [
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/lib64",
+            "/usr/lib",
+            "/usr/local/lib",
+            "/app/lib",
+        ] {
+            dirs.push(PathBuf::from(d));
         }
     }
     dirs

@@ -690,6 +690,7 @@ fn refresh_displayed_video(
     let codec = get_prop_string(api, handle, "video-codec").unwrap_or_default();
     let audio = get_prop_string(api, handle, "audio-codec-name").unwrap_or_default();
     let hwdec = get_prop_string(api, handle, "hwdec-current").unwrap_or_default();
+    tracing::debug!(?width, ?height, %codec, %hwdec, "displayed video changed");
 
     let mut snap = snapshot.write();
     if let Some(w) = width.filter(|w| *w > 0) {
