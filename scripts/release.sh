@@ -5,7 +5,7 @@
 #   scripts/release.sh macos      # one or more of: macos windows linux
 #
 # Host requirements (Homebrew): rustup, cargo-zigbuild, zig, mpv, ffmpeg, dylibbundler, makensis,
-# sevenzip. Windows runtime binaries (libmpv-2.dll, ffmpeg.exe, ffprobe.exe) are downloaded once
+# sevenzip, mingw-w64 (windres, for vide.exe's icon). Windows runtime binaries (libmpv-2.dll, ffmpeg.exe, ffprobe.exe) are downloaded once
 # into target/pkg-cache/ from pinned, checksum-verified builds (WIN_* below).
 # Each platform also writes dist/vide-<ver>-<platform>-third-party-sources.tar: the corresponding
 # source of the bundled GPL binaries. Upload it to the GitHub release next to the packages.
@@ -301,12 +301,23 @@ fetch_windows_runtime() {
 }
 
 build_windows() {
+  # crates/vide/build.rs embeds the icon and version info with windres; without it vide.exe
+  # gets the generic exe icon in Explorer, the Start menu, the taskbar and file associations.
+  if ! command -v x86_64-w64-mingw32-windres >/dev/null; then
+    echo "error: x86_64-w64-mingw32-windres not found (brew install mingw-w64)" >&2
+    exit 1
+  fi
   log "Windows: building x86_64-pc-windows-gnu"
   cargo zigbuild --release -p vide --target x86_64-pc-windows-gnu
+  local exe=target/x86_64-pc-windows-gnu/release/vide.exe
+  if ! x86_64-w64-mingw32-objdump -h "$exe" | grep -q '\.rsrc'; then
+    echo "error: $exe has no resource section (icon was not embedded)" >&2
+    exit 1
+  fi
   fetch_windows_runtime
 
   local dir="$STAGE/windows/vide"; rm -rf "$STAGE/windows" && mkdir -p "$dir"
-  cp target/x86_64-pc-windows-gnu/release/vide.exe "$dir/"
+  cp "$exe" "$dir/"
   cp "$WIN_RT/"*.dll "$WIN_RT/"{ffmpeg.exe,ffprobe.exe} "$dir/"
   notices "$dir/THIRD-PARTY-NOTICES.txt" windows
   license_files "$dir"

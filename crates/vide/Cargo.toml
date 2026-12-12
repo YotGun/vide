@@ -35,5 +35,7 @@ objc2-app-kit.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
-[target.'cfg(windows)'.build-dependencies]
+# Unconditional: build.rs decides from the *target* OS, so a Windows cross-build from macOS/Linux
+# still embeds the icon.
+[build-dependencies]
 winresource = "0.1"
