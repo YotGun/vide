@@ -115,6 +115,7 @@ pub struct MpvApi {
         format: c_int,
     ) -> c_int,
     pub wait_event: unsafe extern "C" fn(ctx: *mut mpv_handle, timeout: c_double) -> *mut mpv_event,
+    pub wakeup: unsafe extern "C" fn(ctx: *mut mpv_handle),
     pub render_context_create: unsafe extern "C" fn(
         res: *mut *mut mpv_render_context,
         mpv: *mut mpv_handle,
@@ -163,6 +164,7 @@ impl MpvApi {
                 get_property_string: sym!(b"mpv_get_property_string\0"),
                 observe_property: sym!(b"mpv_observe_property\0"),
                 wait_event: sym!(b"mpv_wait_event\0"),
+                wakeup: sym!(b"mpv_wakeup\0"),
                 render_context_create: sym!(b"mpv_render_context_create\0"),
                 render_context_set_update_callback: sym!(b"mpv_render_context_set_update_callback\0"),
                 render_context_update: sym!(b"mpv_render_context_update\0"),

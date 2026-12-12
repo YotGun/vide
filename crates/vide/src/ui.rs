@@ -158,34 +158,34 @@ pub fn apply_artcraft_theme(ctx: &egui::Context) {
     visuals.extreme_bg_color = BG_SUNKEN;
     visuals.faint_bg_color = BG_CANVAS;
     visuals.window_corner_radius = CornerRadius::same(0);
-    visuals.window_stroke = Stroke::new(1.0, LINE_SOLID);
+    visuals.window_stroke = Stroke::new(1.0_f32, LINE_SOLID);
     visuals.popup_shadow = egui::Shadow::NONE;
     visuals.window_shadow = egui::Shadow::NONE;
 
     visuals.widgets.noninteractive.bg_fill = BG_RAISED;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK_PRIMARY);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE_SOLID);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, INK_PRIMARY);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE_SOLID);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(0);
 
     visuals.widgets.inactive.bg_fill = BG_SUNKEN;
     visuals.widgets.inactive.weak_bg_fill = BG_RAISED;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, INK_PRIMARY);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE_SOLID);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, INK_PRIMARY);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE_SOLID);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(0);
 
     visuals.widgets.hovered.bg_fill = BG_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, INK_STRONG);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, LINE_STRONG);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, INK_STRONG);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, LINE_STRONG);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(0);
 
     visuals.widgets.active.bg_fill = BG_HOVER;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, INK_STRONG);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, INK_STRONG);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     visuals.widgets.active.corner_radius = CornerRadius::same(0);
 
     visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke = Stroke::new(1.0, INK_STRONG);
+    visuals.selection.stroke = Stroke::new(1.0_f32, INK_STRONG);
     ctx.set_visuals(visuals);
 
     // Crisp monochrome tooltips matching ArtCraft
@@ -494,7 +494,7 @@ fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                         ui.painter().rect_stroke(
                             clr_rect,
                             0.0,
-                            Stroke::new(1.0, lerp_color(LINE_SOLID, INVERT_BG, clr_ht)),
+                            Stroke::new(1.0_f32, lerp_color(LINE_SOLID, INVERT_BG, clr_ht)),
                             StrokeKind::Inside,
                         );
                         ui.painter().text(
@@ -536,7 +536,7 @@ fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
             let rule_x = (content_rect.min.x - 20.0).round() + 0.5;
             painter.line_segment(
                 [pos2(rule_x, used.min.y), pos2(rule_x, used.max.y)],
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0_f32, LINE),
             );
         });
 }
@@ -727,7 +727,7 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
                 painter.rect_stroke(
                     btn_rect,
                     0.0,
-                    Stroke::new(1.0, with_alpha(border, a_left)),
+                    Stroke::new(1.0_f32, with_alpha(border, a_left)),
                     StrokeKind::Inside,
                 );
                 icons::paint_chevron_left(
@@ -782,7 +782,7 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
                 painter.rect_stroke(
                     btn_rect,
                     0.0,
-                    Stroke::new(1.0, with_alpha(border, a_right)),
+                    Stroke::new(1.0_f32, with_alpha(border, a_right)),
                     StrokeKind::Inside,
                 );
                 icons::paint_chevron_right(
@@ -842,7 +842,7 @@ fn paint_artcraft_tooltip_alpha(
     painter.rect_stroke(
         rect,
         0.0,
-        Stroke::new(1.0, with_alpha(LINE_STRONG, alpha)),
+        Stroke::new(1.0_f32, with_alpha(LINE_STRONG, alpha)),
         StrokeKind::Inside,
     );
     painter.galley(rect.min + pad, galley, with_alpha(INK_PRIMARY, alpha));
@@ -902,7 +902,7 @@ fn artcraft_hover_tip(ctx: &egui::Context, resp: &egui::Response, id_salt: &str,
     painter.rect_stroke(
         rect,
         0.0,
-        Stroke::new(1.0, with_alpha(LINE_STRONG, a)),
+        Stroke::new(1.0_f32, with_alpha(LINE_STRONG, a)),
         StrokeKind::Inside,
     );
     painter.galley(rect.min + pad, galley, with_alpha(INK_PRIMARY, a));
@@ -944,7 +944,7 @@ fn draw_bottom_bar(
             painter.rect_stroke(
                 bar_rect,
                 0.0,
-                Stroke::new(1.0, with_alpha(LINE_STRONG, alpha * 0.72)),
+                Stroke::new(1.0_f32, with_alpha(LINE_STRONG, alpha * 0.72)),
                 StrokeKind::Inside,
             );
 
@@ -1248,7 +1248,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         painter.rect_stroke(
             box_rect,
             0.0,
-            Stroke::new(1.0, with_alpha(ACCENT, alpha * ta)),
+            Stroke::new(1.0_f32, with_alpha(ACCENT, alpha * ta)),
             StrokeKind::Inside,
         );
         if state.editing_title && !ext_suffix.is_empty() {
@@ -1290,7 +1290,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
             let uy = meta_row.max.y.round() - 0.5;
             painter.line_segment(
                 [pos2(title_hit.min.x, uy), pos2(title_hit.max.x - 4.0, uy)],
-                Stroke::new(1.0, with_alpha(LINE_STRONG, alpha * title_ht)),
+                Stroke::new(1.0_f32, with_alpha(LINE_STRONG, alpha * title_ht)),
             );
         }
         artcraft_hover_tip(&ctx, &title_resp, "title_rename", "CLICK TO RENAME");
@@ -1557,7 +1557,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let sep_x = (rx - 6.0).round() + 0.5;
     painter.line_segment(
         [pos2(sep_x, cy - 7.0), pos2(sep_x, cy + 7.0)],
-        Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+        Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha)),
     );
 
     let spd_rect = Rect::from_min_size(
@@ -1692,7 +1692,7 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
             let x = (bar_rect.min.x + bar_rect.width() * cf).round() + 0.5;
             painter.line_segment(
                 [pos2(x, bar_rect.min.y - 2.0), pos2(x, bar_rect.max.y + 2.0)],
-                Stroke::new(1.0, with_alpha(BG_SUNKEN, alpha)),
+                Stroke::new(1.0_f32, with_alpha(BG_SUNKEN, alpha)),
             );
         }
     }
@@ -1746,17 +1746,12 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     let (in_str, out_str, len_str) = if state.trim_handles_placed()
         && let Some(idx) = &state.current_index
     {
-        let in_us = idx
-            .timestamp(state.trim_in_idx)
-            .map(|t| t.to_micros())
-            .unwrap_or(0);
-        let out_us = idx
-            .timestamp(state.trim_out_idx)
-            .map(|t| t.to_micros())
-            .unwrap_or(0);
+        let origin = state.playback_origin_us;
+        let in_us = crate::state::pb_micros(idx, state.trim_in_idx, origin).unwrap_or(0);
+        let out_us = crate::state::pb_micros(idx, state.trim_out_idx, origin).unwrap_or(0);
         let excl_us = idx
             .exclusive_end(state.trim_out_idx)
-            .map(|t| t.to_micros())
+            .map(|t| t.to_micros() - origin)
             .unwrap_or(out_us);
         let dur_s = (excl_us - in_us).max(0) as f64 / 1_000_000.0;
         (
@@ -1812,7 +1807,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
                     pos2(sep, row1.center().y - 5.0),
                     pos2(sep, row1.center().y + 5.0),
                 ],
-                Stroke::new(1.0, with_alpha(LINE_SOLID, alpha * 0.9)),
+                Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha * 0.9)),
             );
             spec_x += 16.0;
         }
@@ -1920,7 +1915,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     let sep_x = (speed_rect.max.x + TRIM_SPEED_GAP * 0.5).round() + 0.5;
     painter.line_segment(
         [pos2(sep_x, cy - 7.0), pos2(sep_x, cy + 7.0)],
-        Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+        Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha)),
     );
     draw_speed_badge(ui, state, speed_rect, alpha);
 
@@ -1946,7 +1941,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     painter.rect_stroke(
         track_rect,
         0.0,
-        Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+        Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha)),
         StrokeKind::Inside,
     );
 
@@ -1963,7 +1958,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
                 pos2(x, track_rect.max.y - 1.0),
             ],
             Stroke::new(
-                1.0,
+                1.0_f32,
                 with_alpha(if major { LINE_STRONG } else { LINE }, alpha * 0.75),
             ),
         );
@@ -1996,14 +1991,14 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             pos2(in_x, track_rect.min.y + 1.0),
             pos2(out_x, track_rect.min.y + 1.0),
         ],
-        Stroke::new(2.0, with_alpha(ACCENT, alpha)),
+        Stroke::new(2.0_f32, with_alpha(ACCENT, alpha)),
     );
     painter.line_segment(
         [
             pos2(in_x, track_rect.max.y - 1.0),
             pos2(out_x, track_rect.max.y - 1.0),
         ],
-        Stroke::new(2.0, with_alpha(ACCENT, alpha)),
+        Stroke::new(2.0_f32, with_alpha(ACCENT, alpha)),
     );
 
     // Track body scrub — handle BEFORE painting playhead so clicks land on the exact same frame!
@@ -2033,9 +2028,13 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             let idx = raw_idx.clamp(lo, hi);
             if is_drag {
                 state.seek_to_frame(idx, SeekMode::Keyframe);
-            } else if let Some(ts) = state.current_index.as_ref().and_then(|i| i.timestamp(idx)) {
+            } else if let Some(secs) = state
+                .current_index
+                .as_ref()
+                .and_then(|i| crate::state::pb_secs(i, idx, state.playback_origin_us))
+            {
                 state.current_frame_idx = idx;
-                state.click_seek_timeline(ts.to_secs_f64());
+                state.click_seek_timeline(secs);
             }
         } else {
             let mut target = f as f64 * dur;
@@ -2088,7 +2087,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             pos2(play_x, track_rect.min.y - 3.0),
             pos2(play_x, track_rect.max.y + 3.0),
         ],
-        Stroke::new(1.8, with_alpha(INK_STRONG, alpha)),
+        Stroke::new(1.8_f32, with_alpha(INK_STRONG, alpha)),
     );
 
     // Keep handles separable even when IN and OUT sit very close together!
@@ -2129,7 +2128,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             pos2(in_handle.center().x, in_handle.min.y + 8.0),
             pos2(in_handle.center().x, in_handle.max.y - 8.0),
         ],
-        Stroke::new(1.5, with_alpha(INVERT_FG, alpha)),
+        Stroke::new(1.5_f32, with_alpha(INVERT_FG, alpha)),
     );
     if in_resp.drag_started() {
         let x = in_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(in_cx);
@@ -2158,16 +2157,14 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         let exact = state
             .current_index
             .as_ref()
-            .and_then(|i| i.timestamp(state.trim_in_idx))
-            .map(|t| t.to_secs_f64());
+            .and_then(|i| crate::state::pb_secs(i, state.trim_in_idx, state.playback_origin_us));
         state.end_scrub(exact);
     }
     if (in_resp.hovered() || in_resp.dragged())
         && let Some(us) = state
             .current_index
             .as_ref()
-            .and_then(|i| i.timestamp(state.trim_in_idx))
-            .map(|t| t.to_micros())
+            .and_then(|i| crate::state::pb_micros(i, state.trim_in_idx, state.playback_origin_us))
     {
         paint_artcraft_tooltip(
             painter,
@@ -2203,7 +2200,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             pos2(out_handle.center().x, out_handle.min.y + 8.0),
             pos2(out_handle.center().x, out_handle.max.y - 8.0),
         ],
-        Stroke::new(1.5, with_alpha(INVERT_FG, alpha)),
+        Stroke::new(1.5_f32, with_alpha(INVERT_FG, alpha)),
     );
     if out_resp.drag_started() {
         let x = out_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(out_cx);
@@ -2232,16 +2229,14 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         let exact = state
             .current_index
             .as_ref()
-            .and_then(|i| i.timestamp(state.trim_out_idx))
-            .map(|t| t.to_secs_f64());
+            .and_then(|i| crate::state::pb_secs(i, state.trim_out_idx, state.playback_origin_us));
         state.end_scrub(exact);
     }
     if (out_resp.hovered() || out_resp.dragged())
         && let Some(us) = state
             .current_index
             .as_ref()
-            .and_then(|i| i.timestamp(state.trim_out_idx))
-            .map(|t| t.to_micros())
+            .and_then(|i| crate::state::pb_micros(i, state.trim_out_idx, state.playback_origin_us))
     {
         paint_artcraft_tooltip(
             painter,
@@ -2300,7 +2295,7 @@ fn draw_active_popover(
             ui.multiply_opacity(a);
             let frame = egui::Frame::NONE
                 .fill(BG_RAISED)
-                .stroke(Stroke::new(1.0, LINE_STRONG))
+                .stroke(Stroke::new(1.0_f32, LINE_STRONG))
                 .corner_radius(CornerRadius::same(0))
                 .inner_margin(egui::Margin::same(14));
 
@@ -2337,7 +2332,7 @@ fn draw_active_popover(
                         p.rect_stroke(
                             grid_rect,
                             0.0,
-                            Stroke::new(1.0, LINE_SOLID),
+                            Stroke::new(1.0_f32, LINE_SOLID),
                             StrokeKind::Inside,
                         );
 
@@ -2355,7 +2350,7 @@ fn draw_active_popover(
                                         pos2(grid_rect.min.x + 1.0, y0),
                                         pos2(grid_rect.max.x - 1.0, y0),
                                     ],
-                                    Stroke::new(1.0, LINE_SOLID),
+                                    Stroke::new(1.0_f32, LINE_SOLID),
                                 );
                             }
                             for (c_idx, &(rate, lbl)) in row.iter().enumerate() {
@@ -2394,7 +2389,7 @@ fn draw_active_popover(
                                 if c_idx > 0 {
                                     p.line_segment(
                                         [pos2(x0, y0), pos2(x0, y1)],
-                                        Stroke::new(1.0, LINE_SOLID),
+                                        Stroke::new(1.0_f32, LINE_SOLID),
                                     );
                                 }
                                 p.text(
@@ -2529,7 +2524,7 @@ fn draw_active_popover(
                         p.rect_stroke(
                             step_rect,
                             0.0,
-                            Stroke::new(1.0, LINE_SOLID),
+                            Stroke::new(1.0_f32, LINE_SOLID),
                             StrokeKind::Inside,
                         );
                         let step_items: [(&str, f64); 3] =
@@ -2563,7 +2558,7 @@ fn draw_active_popover(
                                         pos2(x0, step_rect.min.y + 1.0),
                                         pos2(x0, step_rect.max.y - 1.0),
                                     ],
-                                    Stroke::new(1.0, LINE_SOLID),
+                                    Stroke::new(1.0_f32, LINE_SOLID),
                                 );
                             }
                             p.text(
@@ -2632,6 +2627,13 @@ fn draw_active_popover(
                             &mut state.settings.auto_advance_folder,
                         );
                         ui.add_space(6.0);
+                        changed |= artcraft_mono_toggle_row(
+                            ui,
+                            "RESUME WHERE YOU LEFT OFF",
+                            pop_w,
+                            &mut state.settings.resume_playback,
+                        );
+                        ui.add_space(6.0);
                         if artcraft_mono_toggle_row(
                             ui,
                             "LOCK WINDOW ASPECT RATIO",
@@ -2639,6 +2641,26 @@ fn draw_active_popover(
                             &mut state.settings.lock_aspect_ratio,
                         ) {
                             state.aspect_lock_changed = true;
+                            changed = true;
+                        }
+                        ui.add_space(6.0);
+                        if artcraft_mono_toggle_row(
+                            ui,
+                            "MP4/MOV: EXACT CUTS WITHOUT RE-ENCODING (EDIT LIST)",
+                            pop_w,
+                            &mut state.settings.edit_list_cuts,
+                        ) {
+                            state.recompute_export_plan();
+                            changed = true;
+                        }
+                        ui.add_space(6.0);
+                        if artcraft_mono_toggle_row(
+                            ui,
+                            "QUALITY-FIRST RE-ENCODES (SLOWER)",
+                            pop_w,
+                            &mut state.settings.quality_first_encoding,
+                        ) {
+                            state.recompute_export_plan();
                             changed = true;
                         }
                         ui.add_space(6.0);
@@ -2807,7 +2829,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
             let sheet_w = 468.0f32.min(screen.width() - 32.0);
             let frame = egui::Frame::NONE
                 .fill(BG_RAISED)
-                .stroke(Stroke::new(1.0, LINE_STRONG))
+                .stroke(Stroke::new(1.0_f32, LINE_STRONG))
                 .corner_radius(CornerRadius::same(0))
                 .inner_margin(egui::Margin::same(S_XL as i8));
 
@@ -2842,7 +2864,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     p.rect_stroke(
                         stat_rect,
                         0.0,
-                        Stroke::new(1.0, LINE_SOLID),
+                        Stroke::new(1.0_f32, LINE_SOLID),
                         StrokeKind::Inside,
                     );
 
@@ -2863,7 +2885,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                     pos2(x0, stat_rect.min.y + 1.0),
                                     pos2(x0, stat_rect.max.y - 1.0),
                                 ],
-                                Stroke::new(1.0, LINE_SOLID),
+                                Stroke::new(1.0_f32, LINE_SOLID),
                             );
                         }
                         let cell_cx = x0 + cw * 0.5;
@@ -3093,7 +3115,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     input_rect,
                     0.0,
                     Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if edit_resp.has_focus() {
                             ACCENT
                         } else {
@@ -3199,7 +3221,7 @@ fn draw_osd_flash(ctx: &egui::Context, state: &AppState) {
                     Color32::from_rgba_unmultiplied(16, 16, 20, 232),
                     alpha,
                 ))
-                .stroke(Stroke::new(1.0, with_alpha(LINE_STRONG, alpha * 0.85)))
+                .stroke(Stroke::new(1.0_f32, with_alpha(LINE_STRONG, alpha * 0.85)))
                 .corner_radius(CornerRadius::same(0))
                 .inner_margin(egui::Margin::symmetric(12, 6));
             frame.show(ui, |ui| {
@@ -3345,7 +3367,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                         pos2(vx, bar_rect.min.y + 1.0),
                         pos2(vx, bar_rect.max.y - 1.0),
                     ],
-                    Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+                    Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha)),
                 );
                 p.text(
                     r_rect.center(),
@@ -3384,7 +3406,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     pos2(cx_line, bar_rect.min.y + 1.0),
                     pos2(cx_line, bar_rect.max.y - 1.0),
                 ],
-                Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+                Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha)),
             );
             let x_col = lerp_color(
                 with_alpha(INK_MUTED, alpha),
@@ -3395,11 +3417,11 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
             let xr = 4.0;
             p.line_segment(
                 [pos2(xc.x - xr, xc.y - xr), pos2(xc.x + xr, xc.y + xr)],
-                Stroke::new(1.4, x_col),
+                Stroke::new(1.4_f32, x_col),
             );
             p.line_segment(
                 [pos2(xc.x + xr, xc.y - xr), pos2(xc.x - xr, xc.y + xr)],
-                Stroke::new(1.4, x_col),
+                Stroke::new(1.4_f32, x_col),
             );
             if c_resp.clicked() {
                 dismiss = true;
@@ -3409,7 +3431,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
             p.rect_stroke(
                 bar_rect,
                 0.0,
-                Stroke::new(1.0, with_alpha(border, alpha * 0.85)),
+                Stroke::new(1.0_f32, with_alpha(border, alpha * 0.85)),
                 StrokeKind::Inside,
             );
         });
@@ -3431,7 +3453,7 @@ fn draw_hairline(ui: &mut egui::Ui, width: f32) {
     let y = rect.center().y.round() + 0.5;
     ui.painter().line_segment(
         [pos2(rect.min.x, y), pos2(rect.max.x, y)],
-        Stroke::new(1.0, LINE_SOLID),
+        Stroke::new(1.0_f32, LINE_SOLID),
     );
 }
 
@@ -3476,7 +3498,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
     let ctx = ui.ctx().clone();
 
     painter.rect_filled(rect, 0.0, BG_SUNKEN);
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, LINE_SOLID), StrokeKind::Inside);
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, LINE_SOLID), StrokeKind::Inside);
 
     let count = options.len().max(1);
     let inner_w = rect.width() - 2.0;
@@ -3560,7 +3582,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
         if idx > 0 {
             painter.line_segment(
                 [pos2(x0, rect.min.y + 1.0), pos2(x0, rect.max.y - 1.0)],
-                Stroke::new(1.0, LINE_SOLID),
+                Stroke::new(1.0_f32, LINE_SOLID),
             );
         }
 
@@ -3691,7 +3713,7 @@ fn artcraft_secondary_btn_at(
         lerp_color(INK_PRIMARY, INVERT_FG, ht)
     };
     painter.rect_filled(rect, 0.0, bg);
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -3711,7 +3733,7 @@ fn draw_artcraft_spec_table(ui: &mut egui::Ui, width: f32, row_h: f32, rows: &[(
     let (rect, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 0.0, BG_SUNKEN);
-    p.rect_stroke(rect, 0.0, Stroke::new(1.0, LINE_SOLID), StrokeKind::Inside);
+    p.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, LINE_SOLID), StrokeKind::Inside);
 
     for (idx, (k, v)) in rows.iter().enumerate() {
         let y0 = rect.min.y + idx as f32 * row_h;
@@ -3719,7 +3741,7 @@ fn draw_artcraft_spec_table(ui: &mut egui::Ui, width: f32, row_h: f32, rows: &[(
         if idx > 0 {
             p.line_segment(
                 [pos2(rect.min.x + 1.0, y0), pos2(rect.max.x - 1.0, y0)],
-                Stroke::new(1.0, LINE_SOLID),
+                Stroke::new(1.0_f32, LINE_SOLID),
             );
         }
         p.text(
@@ -3787,7 +3809,7 @@ fn artcraft_mono_toggle_row(
     p.rect_stroke(
         toggle_rect,
         0.0,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
     p.text(
@@ -3860,13 +3882,13 @@ fn artcraft_numbered_row(
         let top_y = rect.min.y.round() + 0.5;
         painter.line_segment(
             [pos2(rect.min.x, top_y), pos2(rect.max.x, top_y)],
-            Stroke::new(1.0, LINE_SOLID),
+            Stroke::new(1.0_f32, LINE_SOLID),
         );
     }
     let bot_y = rect.max.y.round() - 0.5;
     painter.line_segment(
         [pos2(rect.min.x, bot_y), pos2(rect.max.x, bot_y)],
-        Stroke::new(1.0, LINE_SOLID),
+        Stroke::new(1.0_f32, LINE_SOLID),
     );
     painter.text(
         pos2(rect.min.x + 6.0, rect.center().y),
@@ -3918,7 +3940,7 @@ fn draw_artcraft_progress(ui: &mut egui::Ui, width: f32, fraction: f32, label: &
     let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, BG_SUNKEN);
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, LINE_SOLID), StrokeKind::Inside);
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, LINE_SOLID), StrokeKind::Inside);
     let fill_w = (rect.width() * fraction.clamp(0.0, 1.0)).max(2.0);
     painter.rect_filled(
         Rect::from_min_size(rect.min, vec2(fill_w, rect.height())),

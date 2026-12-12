@@ -5,8 +5,9 @@
 //! - The aspect-ratio lock (`contentAspectRatio`) and fading the traffic lights with the HUD.
 //! - Files opened from Finder (double-click, "Open With", dropping on the Dock icon) arrive
 //!   as `application:openURLs:` on the app delegate, never as argv.
-//! - Cmd+Q from the app menu calls `-[NSApplication terminate:]`, which would exit without
-//!   vide's shutdown path (resume-position save). It is turned into a normal close request.
+//! - Cmd+Q, Dock "Quit", logout, restart and shutdown call `-[NSApplication terminate:]`, which
+//!   would exit without vide's shutdown path (resume-position save). vide answers
+//!   `NSTerminateLater`, runs its normal shutdown, then lets the terminate go ahead.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -181,11 +182,31 @@ extern "C" fn application_should_terminate(
 ) -> NSApplicationTerminateReply {
     match QUIT_HANDLER.get() {
         Some(quit) => {
+            // Defer the answer until vide's own shutdown has run (`reply_terminate`). Answering
+            // "cancel" here would also cancel a logout, restart or shutdown of the whole Mac.
+            TERMINATE_PENDING.store(true, std::sync::atomic::Ordering::Release);
             quit();
-            NSApplicationTerminateReply::NSTerminateCancel
+            NSApplicationTerminateReply::NSTerminateLater
         }
         None => NSApplicationTerminateReply::NSTerminateNow,
     }
+}
+
+/// Set while AppKit waits for `replyToApplicationShouldTerminate:`.
+static TERMINATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let a deferred `terminate:` (Cmd+Q, Dock Quit, logout, restart, shutdown) go ahead. Call it
+/// once vide's shutdown has saved its state; it does nothing when no terminate is pending.
+pub fn reply_terminate() {
+    if !TERMINATE_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: main thread; AppKit is waiting for exactly this reply.
+    unsafe { app.replyToApplicationShouldTerminate(true) };
 }
 
 /// Teach winit's application delegate two extra `NSApplicationDelegate` methods.

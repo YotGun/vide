@@ -85,10 +85,6 @@ pub enum PlaybackEvent {
         width: u32,
         height: u32,
     },
-    /// Emitted when a decoded frame is presented (ties on-screen frame to FrameIndex).
-    FrameDisplayed {
-        pts_secs: f64,
-    },
     ActiveDecoder {
         hwdec: String,
         video_codec: String,

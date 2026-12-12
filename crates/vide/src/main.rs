@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod crashlog;
+mod fsutil;
+mod persist;
 mod icons;
 mod single_instance;
 mod state;
@@ -223,6 +226,9 @@ struct VideApp {
     native_anim_until: Option<Instant>,
     /// macOS: final inner size of that animation; mpv renders at it throughout.
     native_anim_target: Option<(i32, i32)>,
+    /// The window is minimized or fully covered, so redraws (and with them `AppState::poll`)
+    /// may not happen; background events are then polled directly.
+    occluded: bool,
 }
 
 impl VideApp {
@@ -258,6 +264,7 @@ impl VideApp {
             resize_anim: None,
             native_anim_until: None,
             native_anim_target: None,
+            occluded: false,
         }
     }
 
@@ -297,11 +304,11 @@ impl VideApp {
                             accum
                         }
                     })
-                    .expect("no compatible OpenGL config")
+                    .unwrap_or_else(|| crashlog::fatal("vide needs an OpenGL 3.2 (or newer) graphics driver, and none was found."))
             })
-            .expect("failed to create window and GL display");
+            .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver, and none was found.\n\nCould not create the window: {e}")));
 
-        let window = Arc::new(window.expect("window not created"));
+        let window = Arc::new(window.unwrap_or_else(|| crashlog::fatal("Could not create the window.")));
         platform::configure_borderless_window(&window);
         #[cfg(target_os = "macos")]
         platform::macos::install_resize_constraint(&window);
@@ -313,21 +320,21 @@ impl VideApp {
         let not_current_ctx = unsafe {
             gl_display
                 .create_context(&gl_config, &context_attrs)
-                .expect("failed to create OpenGL context")
+                .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver.\n\nCould not create an OpenGL context: {e}")))
         };
 
         let surface_attrs = window
             .build_surface_attributes(Default::default())
-            .expect("failed to build surface attributes");
+            .unwrap_or_else(|e| crashlog::fatal(format!("Could not set up the window surface: {e}")));
         let gl_surface = unsafe {
             gl_display
                 .create_window_surface(&gl_config, &surface_attrs)
-                .expect("failed to create OpenGL window surface")
+                .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver.\n\nCould not create an OpenGL surface: {e}")))
         };
 
         let gl_context = not_current_ctx
             .make_current(&gl_surface)
-            .expect("failed to make OpenGL context current");
+            .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver.\n\nCould not activate the OpenGL context: {e}")));
 
         let _ = gl_surface
             .set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
@@ -371,7 +378,7 @@ impl VideApp {
             None,
         );
         let egui_painter = egui_glow::Painter::new(gl.clone(), "", None, false)
-            .expect("failed to initialize egui_glow painter");
+            .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver.\n\nCould not set up drawing: {e}")));
 
         self.gl_rt = Some(GlRuntime {
             window,
@@ -919,8 +926,19 @@ impl VideApp {
         }
     }
 
+    /// True while the OS isn't drawing the window (minimized or occluded).
+    fn window_hidden(&self) -> bool {
+        self.occluded
+            || self
+                .gl_rt
+                .as_ref()
+                .is_some_and(|rt| rt.window.is_minimized() == Some(true))
+    }
+
     fn shutdown(&mut self) {
         self.state.save_current_state_before_switch();
+        // The resume position and settings must reach the disk before the process exits.
+        self.state.persist.flush(Duration::from_secs(3));
         if let Some(backend) = &self.state.backend {
             backend.destroy_gl_render();
         }
@@ -928,6 +946,8 @@ impl VideApp {
             rt.video_fbo.destroy(&rt.gl);
             rt.egui_painter.destroy();
         }
+        #[cfg(target_os = "macos")]
+        platform::macos::reply_terminate();
     }
 }
 
@@ -965,6 +985,11 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 }
             }
             UserEvent::BgWake => {
+                if self.window_hidden() {
+                    // No redraw will come: handle end of file, errors and finished background
+                    // work (index, export) now.
+                    self.state.poll();
+                }
                 if let Some(rt) = &self.gl_rt {
                     rt.window.request_redraw();
                 }
@@ -978,8 +1003,8 @@ impl ApplicationHandler<UserEvent> for VideApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        if let WindowEvent::CursorMoved { position, .. } = &event {
-            if let Some(rt) = &self.gl_rt {
+        if let WindowEvent::CursorMoved { position, .. } = &event
+            && let Some(rt) = &self.gl_rt {
                 let scale = rt.window.scale_factor() as f32;
                 let logical = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
                 self.state.on_pointer_moved(logical);
@@ -1005,7 +1030,6 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     self.pending_resize_dir = None;
                 }
             }
-        }
 
         if let WindowEvent::MouseInput {
             state: ElementState::Pressed,
@@ -1058,6 +1082,12 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     rt.gl_surface.resize(&rt.gl_context, w, h);
                     self.surface_size = (new_size.width, new_size.height);
                     rt.video_fbo.valid = false;
+                    rt.window.request_redraw();
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded && let Some(rt) = &self.gl_rt {
                     rt.window.request_redraw();
                 }
             }
@@ -1170,6 +1200,13 @@ impl ApplicationHandler<UserEvent> for VideApp {
             }
         }
 
+        // Hidden window: keep end-of-file handling and resume-position saves going without redraws.
+        if self.window_hidden() && self.state.snapshot.state == PlaybackState::Playing {
+            self.state.poll();
+            let d = Duration::from_secs(1);
+            wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
+        }
+
         if !self.dropped_batch.is_empty() {
             let d = Duration::from_millis(20);
             wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
@@ -1213,27 +1250,24 @@ fn native_display(window: &Window) -> Option<playback_mpv::NativeDisplay> {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    crashlog::init();
 
     let initial_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
     // Single-instance handoff: if `vide` is already running, forward the opened file(s)
     // to the existing window (replacing the current video) and exit immediately.
-    if single_instance::try_forward_to_existing(&initial_paths) {
-        return;
-    }
+    let listener = match single_instance::startup(&initial_paths) {
+        single_instance::Startup::Forwarded => return,
+        single_instance::Startup::Primary(listener) => listener,
+    };
 
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
-        .expect("failed to build winit event loop");
+        .unwrap_or_else(|e| crashlog::fatal(format!("Could not connect to the window system: {e}")));
     let proxy = event_loop.create_proxy();
 
     let ipc_proxy = proxy.clone();
-    single_instance::start_listener(move |paths| {
+    listener.start(move |paths| {
         let _ = ipc_proxy.send_event(UserEvent::ExternalOpen(paths));
     });
 

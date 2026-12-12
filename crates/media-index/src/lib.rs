@@ -1,5 +1,6 @@
+pub mod mp4;
 use media_core::{
-    AudioStreamInfo, FrameEntry, FrameIndex, MediaProbeInfo, Rational, SubtitleStreamInfo,
+    AudioStreamInfo, DataStreamInfo, FrameEntry, Hdr10Metadata, FrameIndex, MediaProbeInfo, Rational, SubtitleStreamInfo,
     VideoStreamInfo,
 };
 use serde::Deserialize;
@@ -26,6 +27,7 @@ pub enum IndexError {
     Cancelled,
 }
 
+#[cfg_attr(not(windows), allow(unused_variables))]
 fn configure_cmd(cmd: &mut Command) {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -48,6 +50,7 @@ struct ParsedPacket {
     entry: FrameEntry,
     pts_missing: bool,
     dts_differs: bool,
+    discard: bool,
 }
 
 /// ffprobe keeps its usual packet field order and ignores the order in
@@ -68,9 +71,7 @@ fn parse_packet_csv(rest: &str) -> Option<ParsedPacket> {
     let pts = parse_i64_field(pts_s);
     let dts = parse_i64_field(dts_s);
     let pts_missing = pts.is_none();
-    let Some(pts) = pts.or(dts) else {
-        return None;
-    };
+    let pts = pts.or(dts)?;
     Some(ParsedPacket {
         entry: FrameEntry {
             pts,
@@ -80,6 +81,7 @@ fn parse_packet_csv(rest: &str) -> Option<ParsedPacket> {
         },
         pts_missing,
         dts_differs: dts.is_some_and(|d| d != pts),
+        discard: flags_s.contains('D'),
     })
 }
 
@@ -112,9 +114,24 @@ fn parse_size_field(value: &str) -> u32 {
     digits.parse().unwrap_or(0)
 }
 
+/// Build the frame index of the first video stream.
+///
+/// MP4/MOV files are read from their header in milliseconds (see `mp4`); everything else,
+/// and any MP4 the header reader doesn't fully understand, goes through ffprobe.
+pub fn build_frame_index(
+    ffprobe_path: &Path,
+    input: &Path,
+    cancel: &AtomicBool,
+) -> Result<FrameIndex, IndexError> {
+    if let Some(idx) = mp4::index_from_header(input) {
+        return Ok(idx);
+    }
+    build_frame_index_ffprobe(ffprobe_path, input, cancel)
+}
+
 /// Stream-parse all video packet timestamps using `ffprobe` (Design Doc Section 5.2).
 /// Never loads the full stdout into memory and supports cooperative cancellation.
-pub fn build_frame_index(
+pub fn build_frame_index_ffprobe(
     ffprobe_path: &Path,
     input: &Path,
     cancel: &AtomicBool,
@@ -127,7 +144,8 @@ pub fn build_frame_index(
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=time_base,start_time:packet=pts,dts,duration,flags,size",
+        // start_pts is in stream time-base units (start_time is seconds).
+        "stream=time_base,start_pts:packet=pts,dts,duration,flags,size",
         "-of",
         "csv=p=1",
         "-i",
@@ -176,7 +194,10 @@ pub fn build_frame_index(
                 if parsed.dts_differs {
                     has_reordering = true;
                 }
-                entries.push(parsed.entry);
+                // Packets an edit list hides are decoded but never shown: not frames.
+                if !parsed.discard {
+                    entries.push(parsed.entry);
+                }
             } else {
                 missing_pts_count += 1;
             }
@@ -220,7 +241,7 @@ pub fn build_frame_index(
         entries,
         has_reordering,
         reliable,
-        version: 3,
+        version: media_core::FRAME_INDEX_VERSION,
     })
 }
 
@@ -279,6 +300,7 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
     let mut video: Option<VideoStreamInfo> = None;
     let mut audio_streams = Vec::new();
     let mut subtitle_streams = Vec::new();
+    let mut data_streams = Vec::new();
     let mut is_vfr = false;
 
     for s in raw.streams.unwrap_or_default() {
@@ -334,6 +356,16 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
                     })
                     .unwrap_or(0);
 
+                let side = s.side_data_list.as_deref().unwrap_or(&[]);
+                let dolby_vision = side
+                    .iter()
+                    .any(|sd| sd.side_data_type.as_deref().is_some_and(|t| t.contains("DOVI")));
+                let is_pq = s.color_transfer.as_deref() == Some("smpte2084");
+                let mut hdr10 = hdr10_from_side_data(side);
+                if is_pq && hdr10.is_none() {
+                    // HEVC usually carries it in SEI messages: read the first frame's side data.
+                    hdr10 = probe_first_frame_hdr10(ffprobe_path, input);
+                }
                 video = Some(VideoStreamInfo {
                     index: s.index.unwrap_or(0),
                     codec_name,
@@ -353,6 +385,9 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
                     start_time: s.start_pts,
                     bit_rate: s.bit_rate.as_deref().and_then(|b| b.parse().ok()),
                     rotation,
+                    hdr10,
+                    dolby_vision,
+                    has_b_frames: s.has_b_frames.unwrap_or(0),
                 });
             }
             "audio" => {
@@ -378,6 +413,13 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
                     is_forced,
                 });
             }
+            "data" => {
+                data_streams.push(DataStreamInfo {
+                    index: s.index.unwrap_or(0),
+                    codec_name,
+                    codec_tag: s.codec_tag_string.clone().unwrap_or_default(),
+                });
+            }
             _ => {}
         }
     }
@@ -390,6 +432,7 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
         video,
         audio_streams,
         subtitle_streams,
+        data_streams,
         is_vfr,
     })
 }
@@ -446,8 +489,10 @@ struct RawStream {
     index: Option<usize>,
     codec_type: Option<String>,
     codec_name: Option<String>,
+    codec_tag_string: Option<String>,
     profile: Option<String>,
     level: Option<i32>,
+    has_b_frames: Option<u32>,
     width: Option<u32>,
     height: Option<u32>,
     pix_fmt: Option<String>,
@@ -483,9 +528,86 @@ struct RawTags {
     rotate: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RawSideData {
+    side_data_type: Option<String>,
     rotation: Option<i32>,
+    red_x: Option<String>,
+    red_y: Option<String>,
+    green_x: Option<String>,
+    green_y: Option<String>,
+    blue_x: Option<String>,
+    blue_y: Option<String>,
+    white_point_x: Option<String>,
+    white_point_y: Option<String>,
+    min_luminance: Option<String>,
+    max_luminance: Option<String>,
+    max_content: Option<u32>,
+    max_average: Option<u32>,
+}
+
+/// `"34000/50000"` -> 0.68
+fn ratio_value(s: &str) -> Option<f64> {
+    match s.split_once('/') {
+        Some((n, d)) => {
+            let d: f64 = d.trim().parse().ok()?;
+            (d != 0.0).then_some(n.trim().parse::<f64>().ok()? / d)
+        }
+        None => s.trim().parse().ok(),
+    }
+}
+
+/// HDR10 mastering display / content light level side data in x265's syntax.
+fn hdr10_from_side_data(side: &[RawSideData]) -> Option<Hdr10Metadata> {
+    let mut master = None;
+    let mut cll = None;
+    for sd in side {
+        let kind = sd.side_data_type.as_deref().unwrap_or("");
+        if kind.contains("Mastering display") {
+            let c = |v: &Option<String>| v.as_deref().and_then(ratio_value).map(|x| (x * 50_000.0).round() as u64);
+            let l = |v: &Option<String>| v.as_deref().and_then(ratio_value).map(|x| (x * 10_000.0).round() as u64);
+            if let (Some(gx), Some(gy), Some(bx), Some(by), Some(rx), Some(ry), Some(wx), Some(wy), Some(lmax), Some(lmin)) = (
+                c(&sd.green_x), c(&sd.green_y), c(&sd.blue_x), c(&sd.blue_y), c(&sd.red_x), c(&sd.red_y),
+                c(&sd.white_point_x), c(&sd.white_point_y), l(&sd.max_luminance), l(&sd.min_luminance),
+            ) {
+                master = Some(format!("G({gx},{gy})B({bx},{by})R({rx},{ry})WP({wx},{wy})L({lmax},{lmin})"));
+            }
+        } else if kind.contains("Content light level")
+            && let (Some(a), Some(b)) = (sd.max_content, sd.max_average)
+        {
+            cll = Some(format!("{a},{b}"));
+        }
+    }
+    (master.is_some() || cll.is_some()).then_some(Hdr10Metadata { master_display: master, max_cll: cll })
+}
+
+#[derive(Deserialize)]
+struct RawFrames {
+    frames: Option<Vec<RawFrame>>,
+}
+
+#[derive(Deserialize)]
+struct RawFrame {
+    side_data_list: Option<Vec<RawSideData>>,
+}
+
+fn probe_first_frame_hdr10(ffprobe_path: &Path, input: &Path) -> Option<Hdr10Metadata> {
+    let mut cmd = Command::new(ffprobe_path);
+    configure_cmd(&mut cmd);
+    let out = cmd
+        .args([
+            "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+            "-show_frames", "-show_entries", "frame=side_data_list", "-of", "json", "-i",
+        ])
+        .arg(safe_input_arg(input))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let raw: RawFrames = serde_json::from_slice(&out.stdout).ok()?;
+    let frame = raw.frames?.into_iter().next()?;
+    hdr10_from_side_data(frame.side_data_list.as_deref().unwrap_or(&[]))
 }
 
 #[cfg(test)]
@@ -504,6 +626,38 @@ mod tests {
         assert!(!delta.entry.keyframe);
         assert_eq!(delta.entry.size, 800);
         assert!(delta.dts_differs);
+    }
+
+    #[test]
+    fn hdr10_side_data_becomes_x265_syntax() {
+        let side = vec![
+            RawSideData {
+                side_data_type: Some("Mastering display metadata".into()),
+                red_x: Some("34000/50000".into()),
+                red_y: Some("16000/50000".into()),
+                green_x: Some("13250/50000".into()),
+                green_y: Some("34500/50000".into()),
+                blue_x: Some("7500/50000".into()),
+                blue_y: Some("3000/50000".into()),
+                white_point_x: Some("15635/50000".into()),
+                white_point_y: Some("16450/50000".into()),
+                min_luminance: Some("50/10000".into()),
+                max_luminance: Some("10000000/10000".into()),
+                ..Default::default()
+            },
+            RawSideData {
+                side_data_type: Some("Content light level metadata".into()),
+                max_content: Some(1000),
+                max_average: Some(400),
+                ..Default::default()
+            },
+        ];
+        let hdr = hdr10_from_side_data(&side).expect("hdr10");
+        assert_eq!(
+            hdr.master_display.as_deref(),
+            Some("G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)")
+        );
+        assert_eq!(hdr.max_cll.as_deref(), Some("1000,400"));
     }
 
     #[test]

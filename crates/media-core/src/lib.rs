@@ -6,10 +6,10 @@ pub mod time;
 pub mod trim;
 
 pub use capabilities::{CodecCapability, CodecCapabilityTable, EncoderConfig, EncoderProfileTable};
-pub use index::{FrameEntry, FrameIndex};
+pub use index::{FRAME_INDEX_VERSION, FrameEntry, FrameIndex};
 pub use media::{
-    AudioStreamInfo, ChapterInfo, FileFingerprint, MediaProbeInfo, SubtitleStreamInfo, TrackInfo,
-    TrackKind, VideoStreamInfo,
+    AudioStreamInfo, ChapterInfo, DataStreamInfo, FileFingerprint, Hdr10Metadata, MediaProbeInfo,
+    SubtitleStreamInfo, TrackInfo, TrackKind, VideoStreamInfo,
 };
 pub use playback::{
     PlaybackBackend, PlaybackCommand, PlaybackError, PlaybackEvent, PlaybackSnapshot,

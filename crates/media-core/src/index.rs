@@ -12,6 +12,9 @@ pub struct FrameEntry {
     pub size: u32,
 }
 
+/// Version of the frame indexes built now; cached indexes of older versions are rebuilt.
+pub const FRAME_INDEX_VERSION: u32 = 4;
+
 /// Complete frame timestamp index for the primary video stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrameIndex {
@@ -225,6 +228,126 @@ impl FrameIndex {
     }
 }
 
+/// Compact binary form of a [`FrameIndex`] for the on-disk cache (about 6–8 bytes per frame;
+/// JSON took about 60). Layout, all integers LEB128 varints (signed ones zigzag-encoded):
+/// magic `VFI1`, version, time base num/den, start time (flag + value), flags
+/// (bit 0 reordering, bit 1 reliable), frame count, then per frame: a flags varint
+/// (bit 0 keyframe, bit 1 has duration), the pts delta from the previous frame, the duration
+/// (if present) and the packet size.
+const CACHE_MAGIC: &[u8; 4] = b"VFI1";
+
+fn put_uv(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn put_iv(out: &mut Vec<u8>, v: i64) {
+    put_uv(out, ((v << 1) ^ (v >> 63)) as u64);
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Reader<'_> {
+    fn uv(&mut self) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *self.data.get(self.pos)?;
+            self.pos += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn iv(&mut self) -> Option<i64> {
+        let u = self.uv()?;
+        Some(((u >> 1) as i64) ^ -((u & 1) as i64))
+    }
+}
+
+impl FrameIndex {
+    /// Encode for the cache. See [`CACHE_MAGIC`] for the layout.
+    pub fn to_cache_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + self.entries.len() * 8);
+        out.extend_from_slice(CACHE_MAGIC);
+        put_uv(&mut out, u64::from(self.version));
+        put_iv(&mut out, self.time_base.num);
+        put_iv(&mut out, self.time_base.den);
+        match self.start_time {
+            Some(t) => {
+                put_uv(&mut out, 1);
+                put_iv(&mut out, t);
+            }
+            None => put_uv(&mut out, 0),
+        }
+        put_uv(&mut out, u64::from(self.has_reordering) | (u64::from(self.reliable) << 1));
+        put_uv(&mut out, self.entries.len() as u64);
+        let mut prev = 0i64;
+        for e in &self.entries {
+            put_uv(&mut out, u64::from(e.keyframe) | (u64::from(e.duration.is_some()) << 1));
+            put_iv(&mut out, e.pts.wrapping_sub(prev));
+            prev = e.pts;
+            if let Some(d) = e.duration {
+                put_iv(&mut out, d);
+            }
+            put_uv(&mut out, u64::from(e.size));
+        }
+        out
+    }
+
+    /// Decode [`FrameIndex::to_cache_bytes`]. `None` for anything malformed or truncated.
+    pub fn from_cache_bytes(data: &[u8]) -> Option<Self> {
+        let rest = data.strip_prefix(CACHE_MAGIC.as_slice())?;
+        let mut r = Reader { data: rest, pos: 0 };
+        let version = u32::try_from(r.uv()?).ok()?;
+        let time_base = Rational { num: r.iv()?, den: r.iv()? };
+        let start_time = match r.uv()? {
+            0 => None,
+            1 => Some(r.iv()?),
+            _ => return None,
+        };
+        let flags = r.uv()?;
+        let count = usize::try_from(r.uv()?).ok()?;
+        // Every frame takes at least three bytes; reject counts the data can't hold.
+        if count > rest.len() / 3 + 1 {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut prev = 0i64;
+        for _ in 0..count {
+            let f = r.uv()?;
+            let pts = prev.wrapping_add(r.iv()?);
+            prev = pts;
+            let duration = if f & 2 != 0 { Some(r.iv()?) } else { None };
+            let size = u32::try_from(r.uv()?).ok()?;
+            entries.push(FrameEntry { pts, duration, keyframe: f & 1 != 0, size });
+        }
+        if r.pos != rest.len() {
+            return None;
+        }
+        Some(Self {
+            time_base,
+            start_time,
+            entries,
+            has_reordering: flags & 1 != 0,
+            reliable: flags & 2 != 0,
+            version,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +403,23 @@ mod tests {
         assert_eq!(idx.nearest_index_for_micros(0), Some(0));
         assert_eq!(idx.nearest_index_for_micros(333_333), Some(10));
         assert_eq!(idx.nearest_index_for_pts(15), Some(15));
+    }
+
+    #[test]
+    fn cache_bytes_round_trip() {
+        let mut idx = sample_index();
+        idx.start_time = Some(-1234);
+        idx.entries[1].duration = None;
+        idx.entries[2].pts = i64::MAX - 5;
+        let bytes = idx.to_cache_bytes();
+        let back = FrameIndex::from_cache_bytes(&bytes).unwrap();
+        assert_eq!(back.entries, idx.entries);
+        assert_eq!(back.time_base, idx.time_base);
+        assert_eq!(back.start_time, idx.start_time);
+        assert_eq!((back.has_reordering, back.reliable, back.version), (idx.has_reordering, idx.reliable, idx.version));
+        for cut in 0..bytes.len() {
+            assert!(FrameIndex::from_cache_bytes(&bytes[..cut]).is_none());
+        }
+        assert!(FrameIndex::from_cache_bytes(b"{\"json\":1}").is_none());
     }
 }

@@ -47,6 +47,32 @@ pub struct VideoStreamInfo {
     pub start_time: Option<i64>,
     pub bit_rate: Option<u64>,
     pub rotation: i32,
+    /// HDR10 static metadata, present for PQ sources that carry it.
+    #[serde(default)]
+    pub hdr10: Option<Hdr10Metadata>,
+    /// Dolby Vision configuration record present (not preserved by re-encodes).
+    #[serde(default)]
+    pub dolby_vision: bool,
+    /// Decoder reorder delay (ffprobe `has_b_frames`): 0 for streams without B-frames.
+    #[serde(default)]
+    pub has_b_frames: u32,
+}
+
+/// HDR10 static metadata in the textual form x265 accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hdr10Metadata {
+    /// `G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)`: chromaticity in 0.00002 units, luminance in 0.0001 cd/m².
+    pub master_display: Option<String>,
+    /// `MaxCLL,MaxFALL` in cd/m².
+    pub max_cll: Option<String>,
+}
+
+/// A non-audio/video/subtitle stream (timecode, telemetry, metadata tracks).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataStreamInfo {
+    pub index: usize,
+    pub codec_name: String,
+    pub codec_tag: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +107,8 @@ pub struct MediaProbeInfo {
     pub video: Option<VideoStreamInfo>,
     pub audio_streams: Vec<AudioStreamInfo>,
     pub subtitle_streams: Vec<SubtitleStreamInfo>,
+    #[serde(default)]
+    pub data_streams: Vec<DataStreamInfo>,
     pub is_vfr: bool,
 }
 

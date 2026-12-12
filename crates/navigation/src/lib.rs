@@ -24,25 +24,11 @@ pub fn is_media_file(path: &Path) -> bool {
 }
 
 fn is_hidden(path: &Path) -> bool {
-    let name_hidden = path
+    
+    path
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'));
-    if name_hidden {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-            const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-            if (meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 {
-                return true;
-            }
-        }
-    }
-    false
+        .is_some_and(|n| n.starts_with('.'))
 }
 
 /// Natural, case-insensitive comparator matching Windows Explorer ordering (Section 4.1):
@@ -145,6 +131,8 @@ pub enum FolderEvent {
     Enumerated {
         dir: PathBuf,
         entries: Vec<PathBuf>,
+        /// A rescan of the folder already open (watcher, focus), not its first listing.
+        refresh: bool,
     },
     DirectoryChanged {
         dir: PathBuf,
@@ -168,6 +156,8 @@ pub struct FolderContext {
     event_tx: Sender<FolderEvent>,
     last_refresh: Instant,
     monitor_available: bool,
+    /// Called when a background scan finishes, so an idle UI picks the result up.
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for FolderContext {
@@ -192,7 +182,13 @@ impl FolderContext {
             event_tx,
             last_refresh: Instant::now(),
             monitor_available: false,
+            wake: None,
         }
+    }
+
+    /// Wake the UI after background folder scans and watcher events.
+    pub fn set_wakeup(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
     }
 
     pub fn generation(&self) -> u64 {
@@ -255,12 +251,17 @@ impl FolderContext {
         // Async enumeration so opening the file never waits for a 10,000-file folder (Section 4.1).
         let tx = self.event_tx.clone();
         let dir_clone = parent.clone();
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
             let entries = scan_media_folder(&dir_clone);
             let _ = tx.send(FolderEvent::Enumerated {
                 dir: dir_clone,
                 entries,
+                refresh: false,
             });
+            if let Some(w) = wake {
+                w();
+            }
         });
 
         self.start_watcher(&parent);
@@ -285,9 +286,10 @@ impl FolderContext {
 
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
-                FolderEvent::Enumerated { dir, entries } => {
+                FolderEvent::Enumerated { dir, entries, refresh } => {
                     if self.dir.as_ref() == Some(&dir) && !self.explicit_list {
-                        self.apply_new_entries(entries);
+                        let removed = self.apply_new_entries(entries);
+                        current_removed |= refresh && removed;
                     }
                 }
                 FolderEvent::DirectoryChanged { dir } => {
@@ -299,7 +301,7 @@ impl FolderContext {
         }
 
         if need_rescan && self.last_refresh.elapsed() >= Duration::from_millis(200) {
-            current_removed = self.refresh_now();
+            self.refresh_now();
         }
         current_removed
     }
@@ -312,13 +314,27 @@ impl FolderContext {
         self.refresh_now()
     }
 
+    /// Rescan the folder on a worker thread (a network folder can take seconds); the result
+    /// arrives through `poll_events`, which reports a removed current file. Returns `false`.
     pub fn refresh_now(&mut self) -> bool {
         let Some(dir) = self.dir.clone() else {
             return false;
         };
         self.last_refresh = Instant::now();
-        let entries = scan_media_folder(&dir);
-        self.apply_new_entries(entries)
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let entries = scan_media_folder(&dir);
+            let _ = tx.send(FolderEvent::Enumerated {
+                dir,
+                entries,
+                refresh: true,
+            });
+            if let Some(w) = wake {
+                w();
+            }
+        });
+        false
     }
 
     fn apply_new_entries(&mut self, entries: Vec<PathBuf>) -> bool {
@@ -408,6 +424,7 @@ impl FolderContext {
         let stop = Arc::new(AtomicBool::new(false));
         self.watcher_stop = stop.clone();
         let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
         let dir_owned = dir.to_path_buf();
 
         let (raw_tx, raw_rx) = bounded::<()>(8);
@@ -422,10 +439,11 @@ impl FolderContext {
                 if w.watch(dir, RecursiveMode::NonRecursive).is_ok() {
                     self.watcher = Some(w);
                     self.monitor_available = true;
-                    // Debounce thread (~200 ms per Section 4.1)
+                    // Debounce thread (~200 ms per Section 4.1). Sleeps until an event; ends
+                    // when the watcher (and with it `raw_tx`) is dropped.
                     std::thread::spawn(move || {
                         while !stop.load(AtomicOrdering::Relaxed) {
-                            match raw_rx.recv_timeout(Duration::from_millis(250)) {
+                            match raw_rx.recv() {
                                 Ok(()) => {
                                     // Coalesce burst of FS events over 200ms
                                     let deadline = Instant::now() + Duration::from_millis(200);
@@ -440,10 +458,12 @@ impl FolderContext {
                                         let _ = tx.try_send(FolderEvent::DirectoryChanged {
                                             dir: dir_owned.clone(),
                                         });
+                                        if let Some(w) = &wake {
+                                            w();
+                                        }
                                     }
                                 }
-                                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                                Err(_) => break,
                             }
                         }
                     });

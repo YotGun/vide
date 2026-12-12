@@ -1,0 +1,387 @@
+//! Regression tests for export bugs found in the v0.2.0 audit (docs/AUDIT.md, phases 1–2).
+use ffmpeg_worker::{discover_tools, execute_export, plan_export, verify_export_frames};
+use media_core::{
+    CodecCapabilityTable, EncoderProfileTable, ExportMode, ExportOptions, FileFingerprint,
+    FrameIndex, FrameRef, GifSettings, MediaProbeInfo, RequestedExportMode, TrimSelection,
+};
+use media_index::{build_frame_index, probe_media};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+
+struct Env {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+    dir: PathBuf,
+}
+
+impl Env {
+    fn new(name: &str) -> Self {
+        let tools = discover_tools();
+        let dir = std::env::temp_dir().join(format!("vide_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self {
+            ffmpeg: tools.ffmpeg.expect("ffmpeg in runtime/ or PATH"),
+            ffprobe: tools.ffprobe.expect("ffprobe in runtime/ or PATH"),
+            dir,
+        }
+    }
+
+    fn ffmpeg(&self, args: &[&str]) {
+        let status = Command::new(&self.ffmpeg)
+            .args(["-hide_banner", "-nostdin", "-y", "-v", "error"])
+            .args(args)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success(), "ffmpeg {args:?} failed");
+    }
+
+    /// 320x180 H.264, 30 fps, keyframe every 30 frames, B-frames, AAC audio.
+    fn h264_fixture(&self, name: &str, extra_out: &[&str]) -> PathBuf {
+        let out = self.dir.join(name);
+        let mut args = vec![
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=5",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "30",
+            "-sc_threshold", "0", "-bf", "2", "-preset", "ultrafast", "-crf", "18",
+            "-c:a", "aac", "-b:a", "128k",
+        ];
+        args.extend_from_slice(extra_out);
+        args.push(out.to_str().unwrap());
+        self.ffmpeg(&args);
+        out
+    }
+
+    fn analyse(&self, src: &Path) -> (MediaProbeInfo, FrameIndex) {
+        let cancel = AtomicBool::new(false);
+        let probe = probe_media(&self.ffprobe, src).expect("probe");
+        let index = build_frame_index(&self.ffprobe, src, &cancel).expect("index");
+        (probe, index)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export(
+        &self,
+        src: &Path,
+        probe: &MediaProbeInfo,
+        index: &FrameIndex,
+        in_idx: usize,
+        out_idx: usize,
+        out_name: &str,
+        expect: ExportMode,
+    ) -> PathBuf {
+        self.export_planned(src, probe, index, in_idx, out_idx, out_name, expect, expect)
+    }
+
+    /// Native export with the MP4/MOV edit-list option on.
+    fn export_edit_list(&self, src: &Path, index: &FrameIndex, probe: &MediaProbeInfo, in_idx: usize, out_idx: usize, out_name: &str) -> (PathBuf, media_core::ExportPlan) {
+        let sel = TrimSelection {
+            source_path: src.to_path_buf(),
+            fingerprint: FileFingerprint::from_path(src).unwrap(),
+            in_frame: FrameRef { index: in_idx, ts: index.timestamp(in_idx).unwrap() },
+            out_frame: FrameRef { index: out_idx, ts: index.timestamp(out_idx).unwrap() },
+            out_exclusive: index.exclusive_end(out_idx).unwrap(),
+        };
+        let out = self.dir.join(out_name);
+        let opts = ExportOptions {
+            requested_mode: RequestedExportMode::Native,
+            gif: GifSettings::default(),
+            output_path: out.clone(),
+            edit_list: true,
+        };
+        let caps = CodecCapabilityTable::default();
+        let encs = EncoderProfileTable::default();
+        let plan = plan_export(&sel, index, Some(probe), &opts, &caps, &encs, &[]);
+        let res = execute_export(
+            &self.ffmpeg, &self.ffprobe, &sel, index, Some(probe), &opts, &caps, &encs, &[],
+            None, &AtomicBool::new(false),
+        )
+        .expect("export");
+        assert_eq!(res.actual_mode, ExportMode::Copy, "fell back: {:?}", res.fallback_note);
+        assert!(res.fallback_note.is_none(), "{:?}", res.fallback_note);
+        (out, plan)
+    }
+
+    /// Like `export`, when the executor is expected to change the planned mode.
+    #[allow(clippy::too_many_arguments)]
+    fn export_planned(
+        &self,
+        src: &Path,
+        probe: &MediaProbeInfo,
+        index: &FrameIndex,
+        in_idx: usize,
+        out_idx: usize,
+        out_name: &str,
+        planned: ExportMode,
+        expect: ExportMode,
+    ) -> PathBuf {
+        let sel = TrimSelection {
+            source_path: src.to_path_buf(),
+            fingerprint: FileFingerprint::from_path(src).unwrap(),
+            in_frame: FrameRef { index: in_idx, ts: index.timestamp(in_idx).unwrap() },
+            out_frame: FrameRef { index: out_idx, ts: index.timestamp(out_idx).unwrap() },
+            out_exclusive: index.exclusive_end(out_idx).unwrap(),
+        };
+        let out = self.dir.join(out_name);
+        let opts = ExportOptions {
+            requested_mode: RequestedExportMode::Native,
+            gif: GifSettings::default(),
+            output_path: out.clone(),
+            edit_list: false,
+        };
+        let caps = CodecCapabilityTable::default();
+        let encs = EncoderProfileTable::default();
+        let plan = plan_export(&sel, index, Some(probe), &opts, &caps, &encs, &[]);
+        assert_eq!(plan.mode, planned, "planned mode");
+        let res = execute_export(
+            &self.ffmpeg, &self.ffprobe, &sel, index, Some(probe), &opts, &caps, &encs, &[],
+            None, &AtomicBool::new(false),
+        )
+        .expect("export");
+        assert_eq!(res.actual_mode, expect, "unexpected fallback: {:?}", res.fallback_note);
+        if planned == expect {
+            assert!(
+                res.fallback_note.as_deref().is_none_or(|n| !n.starts_with("Fell back")),
+                "no fallback expected: {:?}",
+                res.fallback_note
+            );
+        }
+        assert_eq!(res.frame_count, out_idx - in_idx + 1);
+        out
+    }
+
+    fn probe_lines(&self, file: &Path, entries: &str, streams: &str) -> Vec<String> {
+        let out = Command::new(&self.ffprobe)
+            .args(["-v", "error", "-select_streams", streams, "-show_entries", entries, "-of", "csv=p=0"])
+            .arg(file)
+            .output()
+            .expect("ffprobe");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // VIDE_KEEP_TEST_FILES=1 keeps the fixtures for inspection.
+        if std::env::var_os("VIDE_KEEP_TEST_FILES").is_some() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Audit #3: smart render of a rotated phone clip produced 25 portrait / 60 sideways / 10
+/// portrait frames and lost the rotation, and verification accepted it.
+#[test]
+fn smart_render_keeps_rotation_and_one_frame_size() {
+    let env = Env::new("rot");
+    let plain = env.h264_fixture("plain.mp4", &[]);
+    let src = env.dir.join("rotated.mp4");
+    env.ffmpeg(&["-display_rotation", "90", "-i", plain.to_str().unwrap(), "-c", "copy", src.to_str().unwrap()]);
+    let (probe, index) = env.analyse(&src);
+    assert_eq!(probe.video.as_ref().unwrap().rotation.rem_euclid(360), 90);
+
+    let out = env.export(&src, &probe, &index, 5, 99, "smart.mp4", ExportMode::Smart);
+
+    let sizes: std::collections::BTreeSet<String> =
+        env.probe_lines(&out, "frame=width,height", "v:0").into_iter().collect();
+    assert_eq!(sizes.len(), 1, "mixed frame sizes: {sizes:?}");
+    let out_probe = probe_media(&env.ffprobe, &out).unwrap();
+    let v = out_probe.video.unwrap();
+    assert_eq!((v.width, v.height), (320, 180), "stored orientation must match the copied middle");
+    assert_eq!(v.rotation.rem_euclid(360), 90, "display rotation must survive");
+}
+
+/// Audit #6: full-range sources were re-encoded without their range flag.
+#[test]
+fn reencode_keeps_full_color_range() {
+    let env = Env::new("range");
+    let src = env.h264_fixture("pc.mp4", &["-color_range", "pc"]);
+    let (probe, index) = env.analyse(&src);
+    assert_eq!(probe.video.as_ref().unwrap().color_range.as_deref(), Some("pc"));
+    // Inside one GOP -> full re-encode.
+    let out = env.export(&src, &probe, &index, 42, 57, "full.mp4", ExportMode::Full);
+    assert_eq!(env.probe_lines(&out, "stream=color_range", "v:0"), vec!["pc".to_string()]);
+}
+
+/// Audit #7: subtitle tracks were dropped by every export mode.
+#[test]
+fn exports_keep_subtitles() {
+    let env = Env::new("subs");
+    let srt = env.dir.join("s.srt");
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:05,000\nhello\n").unwrap();
+    let base = env.h264_fixture("base.mp4", &[]);
+    let src = env.dir.join("subs.mkv");
+    env.ffmpeg(&[
+        "-i", base.to_str().unwrap(), "-i", srt.to_str().unwrap(),
+        "-map", "0", "-map", "1", "-c", "copy", "-c:s", "srt", src.to_str().unwrap(),
+    ]);
+    let (probe, index) = env.analyse(&src);
+    assert_eq!(probe.subtitle_streams.len(), 1);
+
+    let copy = env.export(&src, &probe, &index, 30, 89, "copy.mkv", ExportMode::Copy);
+    assert_eq!(env.probe_lines(&copy, "stream=codec_name", "s"), vec!["subrip".to_string()]);
+    let smart = env.export(&src, &probe, &index, 17, 104, "smart.mkv", ExportMode::Smart);
+    assert_eq!(env.probe_lines(&smart, "stream=codec_name", "s"), vec!["subrip".to_string()]);
+}
+
+/// Audit #8: verification only checked counts and duration. A clip that starts on the wrong
+/// frame must now be rejected.
+#[test]
+fn verification_rejects_wrong_frames() {
+    let env = Env::new("verify");
+    let src = env.h264_fixture("src.mp4", &[]);
+    let (probe, index) = env.analyse(&src);
+    let out = env.export(&src, &probe, &index, 30, 89, "copy.mp4", ExportMode::Copy);
+
+    // Re-plan the same export one GOP later: the file on disk no longer matches it.
+    let sel = TrimSelection {
+        source_path: src.clone(),
+        fingerprint: FileFingerprint::from_path(&src).unwrap(),
+        in_frame: FrameRef { index: 60, ts: index.timestamp(60).unwrap() },
+        out_frame: FrameRef { index: 119, ts: index.timestamp(119).unwrap() },
+        out_exclusive: index.exclusive_end(119).unwrap(),
+    };
+    let opts = ExportOptions {
+        requested_mode: RequestedExportMode::Native,
+        gif: GifSettings::default(),
+        output_path: out.clone(),
+        edit_list: false,
+    };
+    let shifted = plan_export(
+        &sel, &index, Some(&probe), &opts, &CodecCapabilityTable::default(),
+        &EncoderProfileTable::default(), &[],
+    );
+    assert!(verify_export_frames(&env.ffmpeg, &env.ffprobe, &src, &out, &shifted).is_err());
+}
+
+/// MPEG-TS and Matroska seek by DTS: FFmpeg's CLI pulls `-ss` back 130 ms for them, so stream
+/// copies used to start one GOP early (the old count/duration check could not see it). The TS
+/// file also starts at 1.4 s, the case behind audit #2.
+#[test]
+fn ts_source_copy_and_smart_land_on_the_selected_frames() {
+    let env = Env::new("ts");
+    let mp4 = env.h264_fixture("src.mp4", &[]);
+    let src = env.dir.join("src.ts");
+    env.ffmpeg(&["-i", mp4.to_str().unwrap(), "-c", "copy", src.to_str().unwrap()]);
+    let (probe, index) = env.analyse(&src);
+    assert!(probe.start_time_us.unwrap_or(0) > 0, "TS fixture should have a start offset");
+    assert!(probe.video.as_ref().unwrap().has_b_frames > 0);
+
+    // execute_export's own frame check fails these if they land on the wrong frames.
+    env.export(&src, &probe, &index, 30, 89, "copy.ts", ExportMode::Copy);
+    env.export(&src, &probe, &index, 17, 104, "smart.ts", ExportMode::Smart);
+    // Mid-GOP re-encode: TS seeks do not land on keyframes, so this decodes from the GOP start.
+    env.export(&src, &probe, &index, 42, 57, "full.mp4", ExportMode::Full);
+}
+
+/// Intra-only codecs copy at any frame (audit #25), checked frame-exact by the verifier;
+/// inter codecs from the table copy from a keyframe.
+#[test]
+fn intra_codecs_copy_at_any_frame() {
+    let env = Env::new("intra");
+    for (name, codec) in [("mjpeg.mov", "mjpeg"), ("mjpeg.mkv", "mjpeg"), ("ffv1.mkv", "ffv1")] {
+        let src = env.dir.join(name);
+        env.ffmpeg(&[
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=3",
+            "-c:v", codec, "-pix_fmt", if codec == "mjpeg" { "yuvj420p" } else { "yuv420p" },
+            // FFV1 carries context state between frames unless every frame is a keyframe.
+            "-g", "1",
+            src.to_str().unwrap(),
+        ]);
+        let (probe, index) = env.analyse(&src);
+        env.export(&src, &probe, &index, 17, 40, &format!("cut_{name}"), ExportMode::Copy);
+    }
+    let src = env.dir.join("vp8.webm");
+    env.ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=3",
+        "-c:v", "libvpx", "-g", "30", "-keyint_min", "30", "-b:v", "1M", src.to_str().unwrap(),
+    ]);
+    let (probe, index) = env.analyse(&src);
+    env.export(&src, &probe, &index, 30, 59, "cut_vp8.webm", ExportMode::Copy);
+}
+
+impl Env {
+    /// Every frame of `output` decoded at 64x36 gray, against source frames `first..=last`.
+    /// Returns the worst per-frame mean absolute difference (0–255).
+    fn worst_frame_diff(&self, src: &Path, first: usize, last: usize, output: &Path) -> f64 {
+        let decode = |file: &Path, select: Option<String>| -> Vec<u8> {
+            let mut vf = String::new();
+            if let Some(s) = select {
+                vf.push_str(&s);
+                vf.push(',');
+            }
+            vf.push_str("scale=64:36:flags=area,format=gray");
+            let out = Command::new(&self.ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(file)
+                .args(["-map", "0:v:0", "-vf", &vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-"])
+                .output()
+                .expect("decode");
+            out.stdout
+        };
+        let a = decode(src, Some(format!("select='between(n\\,{first}\\,{last})'")));
+        let b = decode(output, None);
+        let fsz = 64 * 36;
+        assert_eq!(a.len() / fsz, last - first + 1, "source frames");
+        assert_eq!(b.len() / fsz, last - first + 1, "output frames");
+        a.chunks(fsz)
+            .zip(b.chunks(fsz))
+            .map(|(x, y)| {
+                x.iter().zip(y).map(|(p, q)| (*p as f64 - *q as f64).abs()).sum::<f64>() / fsz as f64
+            })
+            .fold(0.0, f64::max)
+    }
+}
+
+/// Open-GOP H.264 (keyframe flag on non-IDR I-frames) must not corrupt the copied middle of a
+/// smart render (audit #24). Checks every frame, not only the ends.
+#[test]
+fn open_gop_smart_render_keeps_every_frame() {
+    let env = Env::new("opengop");
+    for ext in ["mkv", "ts", "mp4"] {
+        let src = env.dir.join(format!("og.{ext}"));
+        env.ffmpeg(&[
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-bf", "3", "-g", "30",
+            "-keyint_min", "30", "-sc_threshold", "0", "-x264-params", "open_gop=1",
+            src.to_str().unwrap(),
+        ]);
+        let (probe, index) = env.analyse(&src);
+        // The planner can't see GOP structure; the executor detects the non-IDR keyframes and
+        // encodes the clip fully instead of producing a corrupt smart render.
+        let out = env.export_planned(
+            &src, &probe, &index, 17, 104, &format!("og_cut.{ext}"), ExportMode::Smart, ExportMode::Full,
+        );
+        let worst = env.worst_frame_diff(&src, 17, 104, &out);
+        assert!(worst < 3.0, "{ext}: a frame differs by {worst:.1}/255 on average");
+    }
+}
+
+/// Audit #22: with the edit-list option, an MP4/MOV cut that starts and ends inside GOPs is an
+/// exact stream copy: every shown frame is the selected source frame, and nothing is re-encoded.
+#[test]
+fn edit_list_cut_is_exact_without_reencoding() {
+    let env = Env::new("editlist");
+    for ext in ["mp4", "mov"] {
+        let src = env.h264_fixture(&format!("el.{ext}"), &[]);
+        let (probe, index) = env.analyse(&src);
+        for (a, b) in [(17usize, 76usize), (45, 149), (0, 40), (31, 31)] {
+            let (out, plan) = env.export_edit_list(&src, &index, &probe, a, b, &format!("el_{a}_{b}.{ext}"));
+            assert!(plan.edit_list.is_some(), "{ext} {a}-{b}: edit-list plan expected");
+            let worst = env.worst_frame_diff(&src, a, b, &out);
+            assert!(worst < 0.5, "{ext} {a}-{b}: frames differ from the source (worst {worst})");
+            // The audio lines up with the shown video and ends with it.
+            let v = env.probe_lines(&out, "stream=duration", "v:0");
+            let au = env.probe_lines(&out, "stream=duration", "a:0");
+            let (v, au): (f64, f64) = (v[0].parse().unwrap(), au[0].parse().unwrap());
+            assert!((v - (b - a + 1) as f64 / 30.0).abs() < 0.002, "{ext} {a}-{b}: video duration {v}");
+            assert!((au - v).abs() < 0.03, "{ext} {a}-{b}: audio {au} vs video {v}");
+        }
+    }
+}

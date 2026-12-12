@@ -11,7 +11,6 @@ pub struct ToolPaths {
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,
     pub libmpv: Option<PathBuf>,
-    pub ffmpeg_version: Option<String>,
 }
 
 /// Discover bundled runtime binaries relative to the app first, then workspace `runtime/`,
@@ -32,7 +31,9 @@ pub fn discover_tools() -> ToolPaths {
     } else if cfg!(target_os = "macos") {
         &["libmpv.2.dylib", "libmpv.dylib"]
     } else {
-        &["libmpv.so.2", "libmpv.so"]
+        // libmpv.so.1 (mpv 0.34, Ubuntu 22.04 / Debian 11) has every function and option vide
+        // uses; it is the last choice.
+        &["libmpv.so.2", "libmpv.so", "libmpv.so.1"]
     };
 
     let search_dirs = candidate_dirs();
@@ -42,15 +43,13 @@ pub fn discover_tools() -> ToolPaths {
         find_in_dirs(&search_dirs, &[ffprobe_name]).or_else(|| find_in_path(ffprobe_name));
     let libmpv = find_in_dirs(&search_dirs, libmpv_names)
         .or_else(|| libmpv_names.iter().find_map(|n| find_in_path(n)))
-        .or_else(|| find_in_dirs(&system_lib_dirs(), libmpv_names));
-
-    let ffmpeg_version = ffmpeg.as_deref().and_then(query_version);
+        .or_else(|| find_in_dirs(&system_lib_dirs(), libmpv_names))
+        .or_else(soname_fallback);
 
     ToolPaths {
         ffmpeg,
         ffprobe,
         libmpv,
-        ffmpeg_version,
     }
 }
 
@@ -147,7 +146,20 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn query_version(bin: &Path) -> Option<String> {
+/// Linux: when no file was found in the usual directories, hand the dynamic loader the bare
+/// soname so it searches its own cache (`ld.so.conf`, multiarch and distro-specific paths).
+/// Loading reports a clear error if it isn't there either.
+fn soname_fallback() -> Option<PathBuf> {
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        Some(PathBuf::from("libmpv.so.2"))
+    } else {
+        None
+    }
+}
+
+/// First line of `ffmpeg -version`. Runs a process (tens of milliseconds), so it is only
+/// called when needed (diagnostics), never at startup.
+pub fn ffmpeg_version(bin: &Path) -> Option<String> {
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);

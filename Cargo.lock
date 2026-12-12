@@ -839,7 +839,6 @@ dependencies = [
  "crossbeam-channel",
  "media-core",
  "media-index",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -1515,7 +1514,6 @@ version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "toml 0.8.23",
 ]
@@ -1528,7 +1526,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -1541,7 +1538,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -1616,7 +1612,6 @@ version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "notify",
- "tracing",
 ]
 
 [[package]]
@@ -3100,7 +3095,6 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
- "parking_lot",
  "playback-mpv",
  "raw-window-handle",
  "rfd",

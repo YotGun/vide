@@ -49,6 +49,16 @@ pub struct AppSettings {
     /// window be resized freely and leaves its size alone when a video opens.
     #[serde(default = "default_true")]
     pub lock_aspect_ratio: bool,
+    /// Reopen files at their saved position. Off (the default) starts every file at 0.
+    #[serde(default)]
+    pub resume_playback: bool,
+    /// Full re-encodes use the software encoders (x264/x265): smaller and better per bit,
+    /// but slower than the hardware encoders used by default.
+    #[serde(default)]
+    pub quality_first_encoding: bool,
+    /// MP4/MOV exports cut exactly without re-encoding, using an edit list.
+    #[serde(default)]
+    pub edit_list_cuts: bool,
 }
 
 fn default_true() -> bool {
@@ -66,6 +76,9 @@ impl Default for AppSettings {
             muted: false,
             skip_interval_secs: default_skip_interval(),
             lock_aspect_ratio: true,
+            resume_playback: false,
+            quality_first_encoding: false,
+            edit_list_cuts: false,
         }
     }
 }
@@ -86,6 +99,9 @@ impl MediaLibrary {
 
     pub fn open(path: &Path) -> Result<Self, LibraryError> {
         let conn = Connection::open(path)?;
+        // vide writes from a background thread while the UI thread reads; wait for the other
+        // connection instead of failing with SQLITE_BUSY.
+        conn.busy_timeout(std::time::Duration::from_secs(3))?;
         let lib = Self { conn };
         lib.init_schema()?;
         Ok(lib)
@@ -299,7 +315,8 @@ impl MediaLibrary {
         index: &FrameIndex,
     ) -> Result<(), LibraryError> {
         let id = self.upsert_media_item(path)?;
-        let json = serde_json::to_string(index)?;
+        // Binary blob (the column keeps its old name; SQLite columns are untyped).
+        let blob = index.to_cache_bytes();
         let now = unix_now();
         self.conn.execute(
             r#"
@@ -317,7 +334,7 @@ impl MediaLibrary {
                 fingerprint.size as i64,
                 fingerprint.modified_unix_secs,
                 if index.reliable { 1 } else { 0 },
-                json,
+                blob,
                 now
             ],
         )?;
@@ -330,7 +347,7 @@ impl MediaLibrary {
         fingerprint: FileFingerprint,
     ) -> Result<Option<FrameIndex>, LibraryError> {
         let key = canonical_string(path);
-        let row: Option<(i64, i64, String)> = self
+        let row: Option<(i64, i64, rusqlite::types::Value)> = self
             .conn
             .query_row(
                 r#"
@@ -344,15 +361,24 @@ impl MediaLibrary {
             )
             .optional()?;
 
-        let Some((size, mtime, json)) = row else {
+        let Some((size, mtime, data)) = row else {
             return Ok(None);
         };
         if size as u64 != fingerprint.size || mtime != fingerprint.modified_unix_secs {
             return Ok(None);
         }
-        let parsed: FrameIndex = serde_json::from_str(&json)?;
-        // Version 3 corrects keyframe flags. Version 2 stored the packet size in that column.
-        if parsed.version < 3 {
+        let parsed: FrameIndex = match data {
+            rusqlite::types::Value::Blob(bytes) => match FrameIndex::from_cache_bytes(&bytes) {
+                Some(idx) => idx,
+                None => return Ok(None),
+            },
+            // Caches written before the binary format.
+            rusqlite::types::Value::Text(json) => serde_json::from_str(&json)?,
+            _ => return Ok(None),
+        };
+        // Version 4 leaves out frames an MP4 edit list hides. Version 3 corrected keyframe
+        // flags. Version 2 stored the packet size in that column.
+        if parsed.version < media_core::FRAME_INDEX_VERSION {
             return Ok(None);
         }
         Ok(Some(parsed))
@@ -437,11 +463,15 @@ impl MediaLibrary {
     }
 }
 
+/// vide's per-user data directory (database, frame-index cache, logs).
+pub fn data_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("com", "vide", "vide").map(|p| p.data_local_dir().to_path_buf())
+}
+
 fn default_db_path() -> Result<PathBuf, LibraryError> {
-    if let Some(proj) = directories::ProjectDirs::from("com", "vide", "vide") {
-        return Ok(proj.data_local_dir().join("vide.sqlite"));
-    }
-    Ok(PathBuf::from("vide.sqlite"))
+    Ok(data_dir()
+        .map(|d| d.join("vide.sqlite"))
+        .unwrap_or_else(|| PathBuf::from("vide.sqlite")))
 }
 
 fn canonical_string(path: &Path) -> String {
@@ -467,4 +497,51 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use media_core::{FrameEntry, Rational};
+
+    fn index(n: i64) -> FrameIndex {
+        FrameIndex {
+            time_base: Rational { num: 1, den: 90000 },
+            start_time: Some(132000),
+            entries: (0..n)
+                .map(|i| FrameEntry {
+                    pts: 132000 + i * 3000,
+                    duration: Some(3000),
+                    keyframe: i % 30 == 0,
+                    size: 1000 + i as u32,
+                })
+                .collect(),
+            has_reordering: true,
+            reliable: true,
+            version: media_core::FRAME_INDEX_VERSION,
+        }
+    }
+
+    #[test]
+    fn frame_index_cache_round_trips_and_reads_legacy_json() {
+        let lib = MediaLibrary::open_in_memory().unwrap();
+        let path = Path::new("/nonexistent/clip.ts");
+        let fp = FileFingerprint { size: 10, modified_unix_secs: 20 };
+        let idx = index(500);
+        lib.cache_frame_index(path, fp, &idx).unwrap();
+        let back = lib.load_frame_index(path, fp).unwrap().unwrap();
+        assert_eq!(back.entries, idx.entries);
+        // A changed file misses the cache.
+        let other = FileFingerprint { size: 11, modified_unix_secs: 20 };
+        assert!(lib.load_frame_index(path, other).unwrap().is_none());
+        // Rows written by older builds hold JSON text.
+        lib.conn
+            .execute(
+                "UPDATE frame_indexes SET index_json = ?1",
+                params![serde_json::to_string(&idx).unwrap()],
+            )
+            .unwrap();
+        let legacy = lib.load_frame_index(path, fp).unwrap().unwrap();
+        assert_eq!(legacy.entries, idx.entries);
+    }
 }

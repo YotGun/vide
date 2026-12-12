@@ -77,6 +77,7 @@ fn base_options(mode: RequestedExportMode, out: PathBuf) -> ExportOptions {
         requested_mode: mode,
         gif: GifSettings::default(),
         output_path: out,
+        edit_list: false,
     }
 }
 

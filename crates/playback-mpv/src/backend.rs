@@ -9,7 +9,7 @@ use crate::ffi::{
     MpvApi, mpv_event_end_file, mpv_event_property, mpv_handle, mpv_opengl_fbo,
     mpv_opengl_init_params, mpv_render_context, mpv_render_param,
 };
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use media_core::{
     ChapterInfo, PlaybackBackend, PlaybackCommand, PlaybackError, PlaybackEvent, PlaybackSnapshot,
     PlaybackState, SeekMode, StepDirection, TrackInfo, TrackKind, VideoFitMode,
@@ -43,9 +43,108 @@ unsafe impl Sync for SendRenderCtx {}
 
 struct UpdateCallbackState {
     frame_dirty: Arc<AtomicBool>,
-    seek_in_flight: Arc<AtomicBool>,
+    seeks: Arc<SeekGate>,
     wakeup: Box<dyn Fn() + Send + Sync>,
 }
+
+/// The one place that decides when a seek reaches mpv.
+///
+/// While a seek is decoding, newer targets replace each other in `pending`. The latest one goes
+/// out as soon as mpv reports the previous seek done (a new frame from the render callback, or
+/// `PLAYBACK_RESTART`), or once the previous seek is older than `stale_after`, so a seek mpv
+/// never reports can't stall scrubbing.
+struct SeekGate {
+    in_flight: AtomicBool,
+    pending: Mutex<Option<(f64, SeekMode)>>,
+    last_sent: Mutex<(Instant, SeekMode)>,
+}
+
+impl SeekGate {
+    fn new() -> Self {
+        Self {
+            in_flight: AtomicBool::new(false),
+            pending: Mutex::new(None),
+            last_sent: Mutex::new((Instant::now() - Duration::from_secs(1), SeekMode::Keyframe)),
+        }
+    }
+
+    /// How long a seek may stay unreported before the next one replaces it. Exact seeks decode
+    /// from the previous keyframe, so they get longer.
+    fn stale_after(mode: SeekMode) -> Duration {
+        match mode {
+            SeekMode::Keyframe => Duration::from_millis(24),
+            SeekMode::Accurate => Duration::from_millis(40),
+        }
+    }
+
+    fn can_send_now(&self) -> bool {
+        if !self.in_flight.load(Ordering::Acquire) {
+            return true;
+        }
+        let (at, mode) = *self.last_sent.lock();
+        at.elapsed() >= Self::stale_after(mode)
+    }
+
+    fn mark_sent(&self, mode: SeekMode) {
+        self.in_flight.store(true, Ordering::Release);
+        *self.last_sent.lock() = (Instant::now(), mode);
+    }
+
+    fn send(&self, api: &MpvApi, handle: *mut mpv_handle, target: f64, mode: SeekMode) -> Result<(), PlaybackError> {
+        self.mark_sent(mode);
+        dispatch_seek(api, handle, target, mode)
+    }
+
+    /// A new seek target from the UI: send it now, or keep it as the pending one.
+    fn submit(&self, api: &MpvApi, handle: *mut mpv_handle, target: f64, mode: SeekMode) -> Result<(), PlaybackError> {
+        if self.can_send_now() {
+            *self.pending.lock() = None;
+            self.send(api, handle, target, mode)
+        } else {
+            *self.pending.lock() = Some((target, mode));
+            // Wake the event thread so it switches to its short timeout and flushes on time.
+            unsafe { (api.wakeup)(handle) };
+            Ok(())
+        }
+    }
+
+    /// Send the pending seek if the previous one is done or stale. Returns true if one was sent.
+    fn flush(&self, api: &MpvApi, handle: *mut mpv_handle) -> bool {
+        if !self.can_send_now() {
+            return false;
+        }
+        match self.pending.lock().take() {
+            Some((target, mode)) => {
+                let _ = self.send(api, handle, target, mode);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// mpv finished the previous seek.
+    fn completed(&self, api: &MpvApi, handle: *mut mpv_handle) {
+        self.in_flight.store(false, Ordering::Release);
+        self.flush(api, handle);
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.lock().is_some()
+    }
+
+    fn busy(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) || self.has_pending()
+    }
+
+    fn reset(&self) {
+        *self.pending.lock() = None;
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+/// Called after events the UI must handle even when it isn't drawing (minimized or hidden):
+/// end of file and errors.
+type EventWake = Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 unsafe extern "C" fn on_mpv_render_update(cb_ctx: *mut c_void) {
     if cb_ctx.is_null() {
@@ -53,9 +152,9 @@ unsafe extern "C" fn on_mpv_render_update(cb_ctx: *mut c_void) {
     }
     let state = unsafe { &*(cb_ctx as *const UpdateCallbackState) };
     state.frame_dirty.store(true, Ordering::Release);
-    // Per libmpv render.h: NEVER call mpv API inside this callback (risk of deadlock).
-    // Clear in-flight flag and immediately wake the event loop so `flush_pending_seek()` runs at <1ms!
-    state.seek_in_flight.store(false, Ordering::Release);
+    // libmpv forbids calling the mpv API from this callback, so only mark the seek done here;
+    // the UI thread sends any pending seek from `flush_pending_seek` when it wakes.
+    state.seeks.in_flight.store(false, Ordering::Release);
     (state.wakeup)();
 }
 
@@ -93,9 +192,8 @@ pub struct MpvBackend {
     running: Arc<AtomicBool>,
     event_thread: Mutex<Option<JoinHandle<()>>>,
     api_version_str: String,
-    seek_in_flight: Arc<AtomicBool>,
-    pending_seek: Arc<Mutex<Option<(f64, SeekMode)>>>,
-    last_seek_sent: Arc<Mutex<Instant>>,
+    seeks: Arc<SeekGate>,
+    event_wake: EventWake,
 }
 
 impl MpvBackend {
@@ -120,19 +218,18 @@ impl MpvBackend {
             ));
         }
 
-        // Tuned for ultra-fast seek & scrub responsiveness while keeping smooth 4K playback
+        // Seek and scrub settings; decoding and cache sizes stay at mpv's spec-compliant defaults.
         let opts = [
             ("vo", vo),
             ("hwdec", "auto-safe"),
             ("vd-lavc-threads", "0"),
-            ("vd-lavc-fast", "yes"),
             ("keep-open", "yes"),
+            // Positions are relative to the container start; vide converts with that origin.
+            ("rebase-start-time", "yes"),
             ("hr-seek", "yes"),
             ("hr-seek-framedrop", "yes"),
             ("hr-seek-demuxer-offset", "0"),
             ("demuxer-seekable-cache", "yes"),
-            ("demuxer-max-bytes", "200MiB"),
-            ("demuxer-max-back-bytes", "100MiB"),
             ("cache", "yes"),
             ("audio-wait-open", "0"),
             ("sws-fast", "yes"),
@@ -174,15 +271,16 @@ impl MpvBackend {
         observe(&api, handle, 14, "track-list/count", MPV_FORMAT_INT64);
         observe(&api, handle, 15, "chapter-list/count", MPV_FORMAT_INT64);
 
-        let (event_tx, event_rx) = bounded(256);
+        // Unbounded: only state changes go through it (positions are an atomic), so it stays
+        // small, and an end-of-file or error must never be dropped while the UI isn't reading.
+        let (event_tx, event_rx) = unbounded();
         let snapshot = Arc::new(RwLock::new(PlaybackSnapshot::default()));
         let snapshot_version = Arc::new(AtomicU64::new(1));
         let position_bits = Arc::new(AtomicU64::new(0.0f64.to_bits()));
         let running = Arc::new(AtomicBool::new(true));
         let frame_dirty = Arc::new(AtomicBool::new(false));
-        let seek_in_flight = Arc::new(AtomicBool::new(false));
-        let pending_seek = Arc::new(Mutex::new(None));
-        let last_seek_sent = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+        let seeks = Arc::new(SeekGate::new());
+        let event_wake: EventWake = Arc::new(std::sync::OnceLock::new());
 
         let backend = Arc::new(Self {
             api: api.clone(),
@@ -199,9 +297,8 @@ impl MpvBackend {
             running: running.clone(),
             event_thread: Mutex::new(None),
             api_version_str,
-            seek_in_flight: seek_in_flight.clone(),
-            pending_seek: pending_seek.clone(),
-            last_seek_sent: last_seek_sent.clone(),
+            seeks: seeks.clone(),
+            event_wake: event_wake.clone(),
         });
 
         let thread_handle = SendHandle(handle);
@@ -216,9 +313,8 @@ impl MpvBackend {
                     position_bits,
                     event_tx,
                     running,
-                    seek_in_flight,
-                    pending_seek,
-                    last_seek_sent,
+                    seeks,
+                    event_wake,
                 );
             })
             .expect("spawn mpv-events thread");
@@ -243,7 +339,13 @@ impl MpvBackend {
 
     /// True while a seek is currently in flight or queued.
     pub fn is_seek_in_flight(&self) -> bool {
-        self.seek_in_flight.load(Ordering::Acquire) || self.pending_seek.lock().is_some()
+        self.seeks.busy()
+    }
+
+    /// Call `wake` after end-of-file and error events, so the app can handle them while it
+    /// isn't drawing (minimized or hidden). Only the first call has an effect.
+    pub fn set_event_wakeup(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.event_wake.set(wake);
     }
 
     /// Enable fast-decode optimizations while actively scrubbing (non-blocking async commands!).
@@ -257,16 +359,7 @@ impl MpvBackend {
     /// Immediately dispatch any coalesced scrub seek once the previous frame finishes decoding,
     /// eliminating wait latency on the mpv event thread.
     pub fn flush_pending_seek(&self) {
-        if self.seek_in_flight.load(Ordering::Acquire)
-            && self.last_seek_sent.lock().elapsed() < Duration::from_millis(22)
-        {
-            return;
-        }
-        if let Some((target, mode)) = self.pending_seek.lock().take() {
-            self.seek_in_flight.store(true, Ordering::Release);
-            *self.last_seek_sent.lock() = Instant::now();
-            let _ = dispatch_seek(&self.api, self.handle.0, target, mode);
-        }
+        self.seeks.flush(&self.api, self.handle.0);
     }
 
     /// Create the OpenGL render context. `native_display` passes the X11 `Display*` or Wayland
@@ -332,7 +425,7 @@ impl MpvBackend {
 
         let mut cb_state = Box::new(UpdateCallbackState {
             frame_dirty: self.frame_dirty.clone(),
-            seek_in_flight: self.seek_in_flight.clone(),
+            seeks: self.seeks.clone(),
             wakeup: Box::new(wakeup_ui),
         });
         let cb_ptr: *mut c_void = (&mut *cb_state as *mut UpdateCallbackState).cast();
@@ -497,8 +590,7 @@ impl PlaybackBackend for MpvBackend {
                 self.position_bits
                     .store(start_secs.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
                 self.bump_version();
-                *self.pending_seek.lock() = None;
-                self.seek_in_flight.store(false, Ordering::Release);
+                self.seeks.reset();
 
                 let _ = self.set_prop_flag("pause", start_paused);
                 if let Some(secs) = start_secs
@@ -541,19 +633,8 @@ impl PlaybackBackend for MpvBackend {
                 self.bump_version();
             }
             PlaybackCommand::Seek { target_secs, mode } => {
-                let target = target_secs.max(0.0);
-                let in_flight = self.seek_in_flight.load(Ordering::Acquire);
-                let timeout_ms = if mode == SeekMode::Keyframe { 24 } else { 40 };
-                let timed_out =
-                    self.last_seek_sent.lock().elapsed() >= Duration::from_millis(timeout_ms);
-                if !in_flight || timed_out {
-                    *self.pending_seek.lock() = None;
-                    self.seek_in_flight.store(true, Ordering::Release);
-                    *self.last_seek_sent.lock() = Instant::now();
-                    dispatch_seek(&self.api, self.handle.0, target, mode)?;
-                } else {
-                    *self.pending_seek.lock() = Some((target, mode));
-                }
+                self.seeks
+                    .submit(&self.api, self.handle.0, target_secs.max(0.0), mode)?;
             }
             PlaybackCommand::SeekRelative { delta_secs, mode } => {
                 let delta = format!("{delta_secs:.6}");
@@ -561,9 +642,8 @@ impl PlaybackBackend for MpvBackend {
                     SeekMode::Keyframe => "relative+keyframes",
                     SeekMode::Accurate => "relative+exact",
                 };
-                *self.pending_seek.lock() = None;
-                self.seek_in_flight.store(true, Ordering::Release);
-                *self.last_seek_sent.lock() = Instant::now();
+                *self.seeks.pending.lock() = None;
+                self.seeks.mark_sent(mode);
                 self.run_cmd(&["seek", &delta, flag])?;
             }
             PlaybackCommand::StepFrame(dir) => match dir {
@@ -798,25 +878,19 @@ fn run_event_loop(
     position_bits: Arc<AtomicU64>,
     event_tx: Sender<PlaybackEvent>,
     running: Arc<AtomicBool>,
-    seek_in_flight: Arc<AtomicBool>,
-    pending_seek: Arc<Mutex<Option<(f64, SeekMode)>>>,
-    last_seek_sent: Arc<Mutex<Instant>>,
+    seeks: Arc<SeekGate>,
+    event_wake: EventWake,
 ) {
-    let flush_pending = |api: &MpvApi| {
-        if let Some((target, mode)) = pending_seek.lock().take() {
-            seek_in_flight.store(true, Ordering::Release);
-            *last_seek_sent.lock() = Instant::now();
-            let _ = dispatch_seek(api, handle.0, target, mode);
-            true
-        } else {
-            seek_in_flight.store(false, Ordering::Release);
-            false
+    let wake = || {
+        if let Some(w) = event_wake.get() {
+            w();
         }
     };
 
     while running.load(Ordering::Relaxed) {
-        // Low 5ms poll timeout when a pending scrub seek exists so dispatch latency is minimal
-        let timeout = if pending_seek.lock().is_some() { 0.005 } else { 0.025 };
+        // Sleep until mpv has an event. With a seek pending, wake every 5 ms so it goes out as
+        // soon as the previous one turns stale (`SeekGate::submit` interrupts the long wait).
+        let timeout = if seeks.has_pending() { 0.005 } else { -1.0 };
         let ev_ptr = unsafe { (api.wait_event)(handle.0, timeout) };
         if ev_ptr.is_null() {
             continue;
@@ -824,11 +898,7 @@ fn run_event_loop(
         let ev = unsafe { &*ev_ptr };
         match ev.event_id {
             MPV_EVENT_NONE => {
-                let can_flush = !seek_in_flight.load(Ordering::Acquire)
-                    || last_seek_sent.lock().elapsed() >= Duration::from_millis(24);
-                if can_flush && pending_seek.lock().is_some() {
-                    flush_pending(&api);
-                }
+                seeks.flush(&api, handle.0);
                 continue;
             }
             MPV_EVENT_SHUTDOWN => break,
@@ -858,7 +928,7 @@ fn run_event_loop(
                 snapshot_version.fetch_add(1, Ordering::Release);
             }
             MPV_EVENT_PLAYBACK_RESTART => {
-                flush_pending(&api);
+                seeks.completed(&api, handle.0);
                 refresh_displayed_video(&api, handle.0, &snapshot, &snapshot_version, &event_tx);
                 let paused = get_prop_string(&api, handle.0, "pause")
                     .as_deref()
@@ -880,10 +950,12 @@ fn run_event_loop(
                         snapshot.write().state = PlaybackState::Failed(msg.clone());
                         snapshot_version.fetch_add(1, Ordering::Release);
                         let _ = event_tx.try_send(PlaybackEvent::Error(msg));
+                        wake();
                     } else if ef.reason == MPV_END_FILE_REASON_EOF {
                         snapshot.write().state = PlaybackState::Ended;
                         snapshot_version.fetch_add(1, Ordering::Release);
                         let _ = event_tx.try_send(PlaybackEvent::EndOfStream);
+                        wake();
                     }
                 }
             }
@@ -902,9 +974,8 @@ fn run_event_loop(
                     1 if prop.format == MPV_FORMAT_DOUBLE => {
                         let pos = unsafe { *(prop.data as *const f64) };
                         if pos.is_finite() {
-                            // Lock-free atomic update (zero contention on hot path!)
+                            // Readers poll this atomic; no event per frame.
                             position_bits.store(pos.to_bits(), Ordering::Relaxed);
-                            let _ = event_tx.try_send(PlaybackEvent::FrameDisplayed { pts_secs: pos });
                         }
                     }
                     2 if prop.format == MPV_FORMAT_DOUBLE => {
@@ -936,6 +1007,7 @@ fn run_event_loop(
                             snapshot.write().state = PlaybackState::Ended;
                             snapshot_version.fetch_add(1, Ordering::Release);
                             let _ = event_tx.try_send(PlaybackEvent::EndOfStream);
+                            wake();
                         }
                     }
                     5 if prop.format == MPV_FORMAT_FLAG => {

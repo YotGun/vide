@@ -1,10 +1,24 @@
-use std::path::PathBuf;
+//! One vide window per user session: later launches hand their files to the running instance.
+//!
+//! Which process is the primary instance is decided by a lock, never by whether a socket
+//! connects: Explorer's multi-select "Open" and Finder can start several processes at once.
+//! - Unix: `flock` on `vide.lock` next to the socket. The lock dies with the process, so a
+//!   crash never leaves a stale owner, and only the lock holder ever deletes the socket file.
+//! - Windows: a named mutex in the session's `Local\` namespace, and a pipe whose name carries
+//!   the session id and user name, created with `FILE_FLAG_FIRST_PIPE_INSTANCE` so no other
+//!   process can own it first.
+//!
+//! The primary binds its socket or pipe in `startup`, before the window exists; secondary
+//! launches that arrive meanwhile wait in the listen backlog (or retry the pipe).
 
-#[cfg(windows)]
-const PIPE_NAME: &str = r"\\.\pipe\vide_single_instance_v1";
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// How long a secondary launch keeps trying to reach a primary that holds the lock but hasn't
+/// started listening yet.
+const FORWARD_PATIENCE: Duration = Duration::from_secs(3);
 
 /// Newline-separated absolute paths, the wire format shared by every platform.
-#[cfg_attr(windows, allow(dead_code))]
 fn encode_paths(paths: &[PathBuf]) -> String {
     let mut payload = String::new();
     for p in paths {
@@ -24,7 +38,6 @@ fn encode_paths(paths: &[PathBuf]) -> String {
     payload
 }
 
-#[cfg_attr(windows, allow(dead_code))]
 fn decode_paths(data: &[u8]) -> Option<Vec<PathBuf>> {
     let text = std::str::from_utf8(data).ok()?;
     Some(
@@ -36,145 +49,350 @@ fn decode_paths(data: &[u8]) -> Option<Vec<PathBuf>> {
     )
 }
 
-/// Per-user socket path: `$XDG_RUNTIME_DIR/vide.sock` on Linux, `$TMPDIR/vide.sock` on macOS
-/// (both private to the user), falling back to a uid-suffixed name in /tmp.
-#[cfg(unix)]
-fn socket_path() -> PathBuf {
-    let dir = if cfg!(target_os = "macos") {
-        std::env::var_os("TMPDIR")
-    } else {
-        std::env::var_os("XDG_RUNTIME_DIR")
-    };
-    match dir {
-        Some(d) if !d.is_empty() => PathBuf::from(d).join("vide.sock"),
-        _ => {
-            // SAFETY: getuid never fails.
-            let uid = unsafe { libc_getuid() };
-            PathBuf::from(format!("/tmp/vide-{uid}.sock"))
+/// What `startup` decided.
+pub enum Startup {
+    /// The files went to the running instance; this process should exit.
+    Forwarded,
+    /// This process is the primary instance (or runs on its own when the primary can't be
+    /// reached). Call `Listener::start` once the event loop exists.
+    Primary(Listener),
+}
+
+/// The primary's endpoint, bound but not yet served.
+pub struct Listener {
+    #[cfg(unix)]
+    socket: Option<std::os::unix::net::UnixListener>,
+    /// Held for the life of the process; closing it releases the lock.
+    #[cfg(unix)]
+    _lock: Option<std::fs::File>,
+    #[cfg(windows)]
+    pipe: Option<windows_impl::Pipe>,
+}
+
+impl Listener {
+    fn standalone() -> Self {
+        Self {
+            #[cfg(unix)]
+            socket: None,
+            #[cfg(unix)]
+            _lock: None,
+            #[cfg(windows)]
+            pipe: None,
         }
     }
-}
 
-#[cfg(unix)]
-unsafe extern "C" {
-    #[link_name = "getuid"]
-    fn libc_getuid() -> u32;
-}
-
-/// If another `vide` instance is already running, forward `paths` to it (Win32 named pipe,
-/// Unix domain socket elsewhere) and return `true` so this secondary process can exit.
-pub fn try_forward_to_existing(paths: &[PathBuf]) -> bool {
-    #[cfg(windows)]
+    /// Serve file-open requests from later launches on a background thread.
+    pub fn start<F>(self, on_open: F)
+    where
+        F: Fn(Vec<PathBuf>) + Send + 'static,
     {
-        use std::fs::OpenOptions;
-        use std::io::Write;
-        use std::time::Duration;
-        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-
-        let wide_name: Vec<u16> = PIPE_NAME.encode_utf16().chain(Some(0)).collect();
-
-        for attempt in 0..8 {
-            match OpenOptions::new().write(true).open(PIPE_NAME) {
-                Ok(mut pipe) => {
-                    let mut payload = String::new();
-                    for p in paths {
-                        let abs = if p.is_absolute() {
-                            p.clone()
-                        } else {
-                            std::env::current_dir()
-                                .map(|cwd| cwd.join(p))
-                                .unwrap_or_else(|_| p.clone())
-                        };
-                        payload.push_str(&abs.to_string_lossy());
-                        payload.push('\n');
-                    }
-                    if payload.is_empty() {
-                        payload.push('\n');
-                    }
-                    let _ = pipe.write_all(payload.as_bytes());
-                    let _ = pipe.flush();
-                    return true;
-                }
-                Err(e) => {
-                    // ERROR_PIPE_BUSY (231): primary instance is momentarily handling another client.
-                    if e.raw_os_error() == Some(231) && attempt < 7 {
-                        unsafe {
-                            let _ = WaitNamedPipeW(wide_name.as_ptr(), 150);
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            // Keep the lock alive for the whole process.
+            std::mem::forget(self._lock);
+            let Some(listener) = self.socket else { return };
+            let _ = std::thread::Builder::new()
+                .name("vide-single-instance".into())
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(stream) = stream else { continue };
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut data = Vec::new();
+                        let _ = stream.take(512 * 1024).read_to_end(&mut data);
+                        if let Some(paths) = decode_paths(&data) {
+                            on_open(paths);
                         }
-                        std::thread::sleep(Duration::from_millis(15));
-                        continue;
                     }
-                    return false;
-                }
+                });
+        }
+        #[cfg(windows)]
+        {
+            if let Some(pipe) = self.pipe {
+                windows_impl::serve(pipe, on_open);
             }
         }
-        false
     }
+}
+
+/// Become the primary instance, or forward `paths` to the one already running.
+pub fn startup(paths: &[PathBuf]) -> Startup {
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
-        match UnixStream::connect(socket_path()) {
-            Ok(mut stream) => {
-                let _ = stream.write_all(encode_paths(paths).as_bytes());
-                let _ = stream.flush();
-                true
+        unix_impl::startup(paths)
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::startup(paths)
+    }
+}
+
+#[cfg(unix)]
+mod unix_impl {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+        fn getuid() -> u32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+
+    /// Per-user directory: `$XDG_RUNTIME_DIR` on Linux, `$TMPDIR` on macOS (both private to
+    /// the user), else a private `/tmp/vide-<uid>` directory.
+    fn runtime_dir() -> PathBuf {
+        let dir = if cfg!(target_os = "macos") {
+            std::env::var_os("TMPDIR")
+        } else {
+            std::env::var_os("XDG_RUNTIME_DIR")
+        };
+        match dir {
+            Some(d) if !d.is_empty() => PathBuf::from(d),
+            _ => {
+                // SAFETY: getuid never fails.
+                let uid = unsafe { getuid() };
+                let dir = PathBuf::from(format!("/tmp/vide-{uid}"));
+                let _ = std::fs::create_dir(&dir);
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                dir
             }
-            // No listener (or a stale socket file from a crash): we are the primary instance.
+        }
+    }
+
+    fn try_lock(path: &std::path::Path) -> std::io::Result<Option<File>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        // SAFETY: flock on a descriptor we own.
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+            Ok(Some(file))
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    fn send(socket: &std::path::Path, payload: &[u8]) -> bool {
+        match UnixStream::connect(socket) {
+            Ok(mut stream) => {
+                let ok = stream.write_all(payload).is_ok();
+                let _ = stream.flush();
+                ok
+            }
             Err(_) => false,
         }
     }
+
+    pub fn startup(paths: &[PathBuf]) -> Startup {
+        startup_in(&runtime_dir(), paths)
+    }
+
+    pub fn startup_in(dir: &std::path::Path, paths: &[PathBuf]) -> Startup {
+        let socket = dir.join("vide.sock");
+        let lock_path = dir.join("vide.lock");
+        let payload = encode_paths(paths);
+        let deadline = Instant::now() + FORWARD_PATIENCE;
+        let lock = loop {
+            match try_lock(&lock_path) {
+                Ok(Some(lock)) => break lock,
+                // Another process is the primary: hand it the files. If it is still starting
+                // (or shutting down) keep trying; once it exits the lock becomes ours.
+                Ok(None) => {
+                    if send(&socket, payload.as_bytes()) {
+                        return Startup::Forwarded;
+                    }
+                    if Instant::now() >= deadline {
+                        tracing::warn!("running vide instance did not answer; opening a separate window");
+                        return Startup::Primary(Listener::standalone());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    tracing::warn!("single-instance lock unavailable ({e}); running on its own");
+                    return Startup::Primary(Listener::standalone());
+                }
+            }
+        };
+        // We hold the lock, so any socket file is left over from a process that died.
+        let _ = std::fs::remove_file(&socket);
+        let listener = match UnixListener::bind(&socket) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::warn!("single-instance socket {}: {e}", socket.display());
+                None
+            }
+        };
+        Startup::Primary(Listener {
+            socket: listener,
+            _lock: Some(lock),
+        })
+    }
 }
 
-/// Start a lightweight background Win32 Named Pipe server that receives file-open requests
-/// from secondary `vide` launches (e.g. double-clicking another video in Explorer).
-pub fn start_listener<F>(on_open: F)
-where
-    F: Fn(Vec<PathBuf>) + Send + 'static,
-{
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE,
-        };
-        use windows_sys::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile};
-        use windows_sys::Win32::System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-        };
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, ReadFile,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        WaitNamedPipeW,
+    };
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+    use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
 
+    /// A pipe instance handle, moved to the listener thread.
+    pub struct Pipe {
+        handle: isize,
+        name: Vec<u16>,
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// `<session id>-<user name>`, with characters that aren't allowed in object names replaced.
+    fn scope() -> String {
+        let mut session = 0u32;
+        // SAFETY: plain out-parameter call.
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+        let mut buf = [0u16; 257];
+        let mut len = buf.len() as u32;
+        // SAFETY: buffer and length describe the same array.
+        let user = if unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) } != 0 && len > 1 {
+            String::from_utf16_lossy(&buf[..len as usize - 1])
+        } else {
+            std::env::var("USERNAME").unwrap_or_default()
+        };
+        let user: String = user
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        format!("{session}-{user}")
+    }
+
+    fn create_instance(name: &[u16], first: bool) -> HANDLE {
+        let flags = PIPE_ACCESS_INBOUND | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+        // SAFETY: valid NUL-terminated name; default security (owner and SYSTEM only).
+        unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                flags,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                0,
+                16 * 1024,
+                0,
+                std::ptr::null(),
+            )
+        }
+    }
+
+    fn forward(pipe_name: &str, payload: &[u8]) -> bool {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        let wide_name = wide(pipe_name);
+        let deadline = Instant::now() + FORWARD_PATIENCE;
+        loop {
+            match OpenOptions::new().write(true).open(pipe_name) {
+                Ok(mut pipe) => {
+                    let ok = pipe.write_all(payload).is_ok();
+                    let _ = pipe.flush();
+                    if ok {
+                        return true;
+                    }
+                }
+                Err(e) => {
+                    // ERROR_PIPE_BUSY (231): every instance is serving another launch.
+                    if e.raw_os_error() == Some(231) {
+                        // SAFETY: valid NUL-terminated name.
+                        unsafe { WaitNamedPipeW(wide_name.as_ptr(), 200) };
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            // Not created yet (the primary is still starting) or busy: try again shortly.
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn startup(paths: &[PathBuf]) -> Startup {
+        let scope = scope();
+        let mutex_name = wide(&format!("Local\\vide-single-instance-{scope}"));
+        let pipe_name = format!(r"\\.\pipe\vide-single-instance-{scope}");
+        // SAFETY: valid NUL-terminated name. The handle is kept for the life of the process
+        // on purpose: the mutex existing is what marks the primary instance.
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+        let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if mutex.is_null() {
+            tracing::warn!("single-instance mutex unavailable; running on its own");
+            return Startup::Primary(Listener::standalone());
+        }
+        if already {
+            // SAFETY: our own handle to the existing mutex; the primary keeps it alive.
+            unsafe { CloseHandle(mutex) };
+            if forward(&pipe_name, encode_paths(paths).as_bytes()) {
+                return Startup::Forwarded;
+            }
+            tracing::warn!("running vide instance did not answer; opening a separate window");
+            return Startup::Primary(Listener::standalone());
+        }
+        let name = wide(&pipe_name);
+        let first = create_instance(&name, true);
+        if first == INVALID_HANDLE_VALUE {
+            tracing::warn!("single-instance pipe is owned by another process; not listening");
+            return Startup::Primary(Listener::standalone());
+        }
+        Startup::Primary(Listener {
+            pipe: Some(Pipe {
+                handle: first as isize,
+                name,
+            }),
+        })
+    }
+
+    pub fn serve<F>(pipe: Pipe, on_open: F)
+    where
+        F: Fn(Vec<PathBuf>) + Send + 'static,
+    {
         let _ = std::thread::Builder::new()
             .name("vide-single-instance".into())
             .spawn(move || {
-                let wide_name: Vec<u16> = PIPE_NAME.encode_utf16().chain(Some(0)).collect();
+                let mut handle = pipe.handle as HANDLE;
                 loop {
-                    let handle = unsafe {
-                        CreateNamedPipeW(
-                            wide_name.as_ptr(),
-                            PIPE_ACCESS_INBOUND,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                            PIPE_UNLIMITED_INSTANCES,
-                            0,
-                            16 * 1024,
-                            0,
-                            std::ptr::null(),
-                        )
-                    };
-                    if handle == INVALID_HANDLE_VALUE {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                        continue;
-                    }
-
+                    // SAFETY: a pipe instance we created; blocking connect on this thread.
                     let connected = unsafe {
-                        let ok = ConnectNamedPipe(handle, std::ptr::null_mut());
-                        ok != 0 || GetLastError() == ERROR_PIPE_CONNECTED
+                        ConnectNamedPipe(handle, std::ptr::null_mut()) != 0
+                            || GetLastError() == ERROR_PIPE_CONNECTED
                     };
-
                     if connected {
                         let mut data = Vec::new();
                         let mut chunk = [0u8; 4096];
                         loop {
                             let mut read: u32 = 0;
+                            // SAFETY: buffer pointer and length match.
                             let ok = unsafe {
                                 ReadFile(
                                     handle,
@@ -184,58 +402,83 @@ where
                                     std::ptr::null_mut(),
                                 )
                             };
-                            if ok == 0 || read == 0 {
+                            if ok == 0 || read == 0 || data.len() > 512 * 1024 {
                                 break;
                             }
                             data.extend_from_slice(&chunk[..read as usize]);
-                            if data.len() > 512 * 1024 {
-                                break;
-                            }
                         }
-
-                        if let Ok(text) = String::from_utf8(data) {
-                            let paths: Vec<PathBuf> = text
-                                .lines()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(PathBuf::from)
-                                .collect();
+                        if let Some(paths) = decode_paths(&data) {
                             on_open(paths);
                         }
-
-                        unsafe {
-                            let _ = DisconnectNamedPipe(handle);
-                        }
+                        // SAFETY: our instance.
+                        unsafe { DisconnectNamedPipe(handle) };
                     }
-
-                    unsafe {
-                        let _ = CloseHandle(handle);
+                    // SAFETY: our instance; a fresh one replaces it (the first instance flag
+                    // is only needed once, to claim the name).
+                    unsafe { CloseHandle(handle) };
+                    loop {
+                        handle = create_instance(&pipe.name, false);
+                        if handle != INVALID_HANDLE_VALUE {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
                     }
                 }
             });
     }
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        use std::os::unix::net::UnixListener;
+}
 
-        let path = socket_path();
-        // `try_forward_to_existing` already failed to connect, so any file here is stale.
-        let _ = std::fs::remove_file(&path);
-        let Ok(listener) = UnixListener::bind(&path) else {
-            return;
-        };
-        let _ = std::thread::Builder::new()
-            .name("vide-single-instance".into())
-            .spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else { continue };
-                    let mut data = Vec::new();
-                    let _ = stream.take(512 * 1024).read_to_end(&mut data);
-                    if let Some(paths) = decode_paths(&data) {
-                        on_open(paths);
-                    }
-                }
-            });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_round_trip() {
+        let paths = vec![PathBuf::from("/a/b c.mp4"), PathBuf::from("/d/é.mkv")];
+        let decoded = decode_paths(encode_paths(&paths).as_bytes()).unwrap();
+        assert_eq!(decoded, paths);
+        assert!(decode_paths(encode_paths(&[]).as_bytes()).unwrap().is_empty());
+    }
+
+    /// Several launches at once: exactly one becomes primary and receives every other file.
+    #[cfg(unix)]
+    #[test]
+    fn simultaneous_launches_elect_one_primary() {
+        let dir = std::env::temp_dir().join(format!("vide-si-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let results: Vec<_> = (0..6)
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let path = PathBuf::from(format!("/clip{i}.mp4"));
+                    (i, unix_impl::startup_in(&dir, &[path]))
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        // Every thread returned; the forwarded ones connected to the bound (not yet served)
+        // socket's backlog. Serve it now.
+        let mut primaries = 0;
+        for (i, r) in results {
+            if let Startup::Primary(listener) = r {
+                primaries += 1;
+                assert!(listener.socket.is_some(), "launch {i} became primary without a socket");
+                let tx = tx.clone();
+                listener.start(move |paths| {
+                    let _ = tx.send(paths);
+                });
+            }
+        }
+        assert_eq!(primaries, 1);
+        let mut got: Vec<PathBuf> = (0..5)
+            .flat_map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        got.sort();
+        assert_eq!(got.len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

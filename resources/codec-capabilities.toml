@@ -54,3 +54,86 @@ copy_trim = true
 trust_keyframe_flag = true
 smart_render = false
 encode = true
+
+# Intra-only codecs: every frame is a keyframe, so any cut is a lossless stream copy.
+[[codecs]]
+name = "mjpeg"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = false
+
+[[codecs]]
+name = "dnxhd"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = false
+
+[[codecs]]
+name = "cfhd"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = false
+
+[[codecs]]
+name = "ffv1"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = false
+
+[[codecs]]
+name = "utvideo"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = false
+
+[[codecs]]
+name = "huffyuv"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = false
+
+[[codecs]]
+name = "rawvideo"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = false
+
+# Inter codecs with reliable keyframe flags: copy when the cut starts on a keyframe.
+[[codecs]]
+name = "vp8"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = false
+
+[[codecs]]
+name = "mpeg4"
+decode = true
+hardware_decode = false
+copy_trim = true
+trust_keyframe_flag = true
+smart_render = false
+encode = false

@@ -5,9 +5,10 @@
 #   scripts/release.sh macos      # one or more of: macos windows linux
 #
 # Host requirements (Homebrew): rustup, cargo-zigbuild, zig, mpv, ffmpeg, dylibbundler, makensis,
-# sevenzip. Windows runtime binaries (libmpv-2.dll, ffmpeg.exe, ffprobe.exe) are taken from
-# runtime/ if present, otherwise downloaded once into target/pkg-cache/ from the sources the README
-# lists (shinchiro/mpv-winbuild-cmake, BtbN/FFmpeg-Builds).
+# sevenzip. Windows runtime binaries (libmpv-2.dll, ffmpeg.exe, ffprobe.exe) are downloaded once
+# into target/pkg-cache/ from pinned, checksum-verified builds (WIN_* below).
+# Each platform also writes dist/vide-<ver>-<platform>-third-party-sources.tar: the corresponding
+# source of the bundled GPL binaries. Upload it to the GitHub release next to the packages.
 #
 # Output: dist/
 #   vide-<ver>-macos-arm64.dmg
@@ -29,22 +30,135 @@ VIDEO_EXTS=(mp4 m4v mov mkv webm avi mpg mpeg ts m2ts mts flv wmv)
 
 log() { printf '\033[1;36m==> %s\033[0m\n' "$*"; }
 
-notices() { # $1 = destination file
-  cat > "$1" <<EOF
+# ---------------------------------------------------------------- licensing
+# Pinned Windows runtime builds. Bump these together with their SHA-256 (GitHub shows it on the
+# release asset). Never point at a moving "latest" asset: we must be able to name, and hand out,
+# the exact source of every binary we ship.
+WIN_MPV_URL="https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
+WIN_MPV_SHA256="9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
+WIN_MPV_COMMIT="afd386480c"                # mpv-player/mpv commit of that build
+WIN_FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip"
+WIN_FFMPEG_SHA256="27eb5461e1ac4375b491de664a405882d1fb60186f4ed74f21cb180847379780"
+WIN_FFMPEG_COMMIT="0cad0744d7"             # FFmpeg/FFmpeg commit of that build (n9.1-34)
+
+# Download $1 to $2 and refuse anything whose SHA-256 is not $3.
+fetch_pinned() { # $1 = url, $2 = output, $3 = sha256
+  if [ ! -f "$2" ] || ! echo "$3  $2" | shasum -a 256 -c - >/dev/null 2>&1; then
+    curl -fsSL -o "$2" "$1"
+  fi
+  if ! echo "$3  $2" | shasum -a 256 -c - >/dev/null 2>&1; then
+    echo "error: checksum mismatch for $1" >&2; rm -f "$2"; exit 1
+  fi
+}
+
+# THIRD-PARTY-NOTICES with the exact versions shipped and where their source is.
+notices() { # $1 = destination file, $2 = macos | windows | linux
+  {
+    cat <<EOF
 vide $VERSION
 https://github.com/YotGun/vide
-Licensed under GPL-2.0-or-later.
+Copyright (C) YotGun and vide contributors.
 
-Bundled third-party software:
-  - mpv / libmpv (https://mpv.io), GPL-2.0-or-later
-  - FFmpeg: ffmpeg, ffprobe and libraries (https://ffmpeg.org), GPL build, GPL-3.0-or-later
-    Source: https://ffmpeg.org/download.html
-  - Inter (https://rsms.me/inter), SIL Open Font License 1.1
-  - JetBrains Mono (https://www.jetbrains.com/lp/mono), SIL Open Font License 1.1
+vide is free software; you can redistribute it and/or modify it under the terms of the GNU
+General Public License as published by the Free Software Foundation; either version 2 of the
+License, or (at your option) any later version. See LICENSE.txt for the full text.
+vide source for this exact release: https://github.com/YotGun/vide/archive/refs/tags/v$VERSION.tar.gz
+
+Bundled third-party software
+----------------------------
 EOF
+    case "$2" in
+      macos)
+        cat <<EOF
+  - mpv / libmpv $(brew list --versions mpv | awk '{print $2}') (https://mpv.io), GPL-2.0-or-later
+  - FFmpeg $(brew list --versions ffmpeg | awk '{print $2}'): ffmpeg, ffprobe and libraries (https://ffmpeg.org),
+    built with --enable-gpl, therefore distributed under the GPL
+  - Further shared libraries in Contents/Frameworks (codecs, libass, etc.), each under its own
+    free-software license; their exact source archives are published with this release
+    (vide-$VERSION-macos-third-party-sources.tar), see below.
+EOF
+        ;;
+      windows)
+        cat <<EOF
+  - libmpv-2.dll: mpv commit $WIN_MPV_COMMIT (https://github.com/mpv-player/mpv/commit/$WIN_MPV_COMMIT),
+    GPL-2.0-or-later, built by https://github.com/shinchiro/mpv-winbuild-cmake
+    (binary: $WIN_MPV_URL, sha256 $WIN_MPV_SHA256)
+  - ffmpeg.exe, ffprobe.exe and av*/sw*.dll: FFmpeg n9.1 commit $WIN_FFMPEG_COMMIT
+    (https://github.com/FFmpeg/FFmpeg/commit/$WIN_FFMPEG_COMMIT), GPL build,
+    built by https://github.com/BtbN/FFmpeg-Builds (binary: $WIN_FFMPEG_URL, sha256 $WIN_FFMPEG_SHA256)
+  - The libraries statically linked into those builds are listed in the build recipes above;
+    the mpv and FFmpeg source archives are published with this release.
+EOF
+        ;;
+      linux)
+        echo "  - none: libmpv and FFmpeg are used from your distribution's packages."
+        ;;
+    esac
+    cat <<EOF
+  - Inter (https://rsms.me/inter), SIL Open Font License 1.1 (embedded in the vide binary)
+  - JetBrains Mono (https://www.jetbrains.com/lp/mono), SIL Open Font License 1.1 (embedded)
+
+Corresponding source / written offer
+------------------------------------
+The complete corresponding source code of every GPL component shipped in this package is
+published next to the binaries on https://github.com/YotGun/vide/releases/tag/v$VERSION .
+In addition, for at least three years from the date of this release, YotGun will provide
+anyone a complete machine-readable copy of that source code, for no more than the cost of
+physically performing the distribution, on request via https://github.com/YotGun/vide/issues .
+EOF
+  } > "$1"
+}
+
+# License texts that must travel with every package.
+license_files() { # $1 = destination directory
+  cp LICENSE "$1/LICENSE.txt"
+  cp resources/fonts/Inter-OFL.txt resources/fonts/JetBrainsMono-OFL.txt "$1/"
+}
+
+# Corresponding source of the GPL binaries we bundle, for upload next to the release.
+collect_sources() { # $1 = macos | windows
+  local out="$STAGE/sources-$1"; rm -rf "$out"; mkdir -p "$out"
+  # The source the binaries are built from: the working tree (tracked and new, non-ignored
+  # files), not HEAD, so uncommitted changes are included.
+  git ls-files -z --cached --others --exclude-standard \
+    | tar --null -T - -czf "$out/vide-$VERSION.tar.gz" -s "|^|vide-$VERSION/|"
+  case "$1" in
+    macos)
+      # Every Homebrew formula that can end up in the bundle: mpv, ffmpeg and their runtime deps.
+      local f url
+      for f in mpv ffmpeg $(brew deps --installed --union mpv ffmpeg); do
+        url="$(brew info --json=v2 "$f" | python3 -c 'import json,sys;print(json.load(sys.stdin)["formulae"][0]["urls"]["stable"]["url"])')"
+        if [ -z "$url" ] || ! curl -fsSL -o "$out/$(basename "$url")" "$url"; then
+          echo "error: could not download the source of $f ($url)" >&2
+          exit 1
+        fi
+      done
+      ;;
+    windows)
+      curl -fsSL -o "$out/mpv-$WIN_MPV_COMMIT.tar.gz" "https://github.com/mpv-player/mpv/archive/$WIN_MPV_COMMIT.tar.gz"
+      curl -fsSL -o "$out/ffmpeg-$WIN_FFMPEG_COMMIT.tar.gz" "https://github.com/FFmpeg/FFmpeg/archive/$WIN_FFMPEG_COMMIT.tar.gz"
+      ;;
+  esac
+  tar -C "$STAGE" -cf "$DIST/vide-$VERSION-$1-third-party-sources.tar" "sources-$1"
 }
 
 # ---------------------------------------------------------------- macOS
+# a > b for dotted versions ("26.0" > "15.4").
+version_gt() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" = "$1" ]
+}
+
+# Highest LC_BUILD_VERSION minos (or legacy LC_VERSION_MIN_MACOSX) among a bundle's Mach-O files.
+macos_bundle_minos() {
+  local app="$1" max="11.0" f v
+  for f in "$app"/Contents/MacOS/* "$app"/Contents/Frameworks/*.dylib; do
+    [ -f "$f" ] || continue
+    v="$( (otool -l "$f" 2>/dev/null || true) | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit} /LC_VERSION_MIN_MACOSX/{m=1} m&&/version/{print $2; exit}')"
+    [ -n "$v" ] && version_gt "$v" "$max" && max="$v"
+  done
+  echo "$max"
+}
+
 build_macos() {
   log "macOS: building aarch64-apple-darwin"
   cargo build --release -p vide --target aarch64-apple-darwin
@@ -81,6 +195,24 @@ build_macos() {
     exit 1
   fi
 
+  # The real minimum macOS is the highest deployment target of anything in the bundle: dyld
+  # refuses to load a dylib built for a newer macOS. Homebrew bottles target the build host's
+  # macOS, so a bundle from Homebrew only runs on that version or newer. Set MACOS_MIN to the
+  # version you promise (e.g. 11.0, with dependencies rebuilt using MACOSX_DEPLOYMENT_TARGET)
+  # to fail the build instead of shipping binaries that won't load there.
+  local minos
+  minos="$(macos_bundle_minos "$app")"
+  log "macOS: highest deployment target in the bundle is $minos"
+  if [ -n "${MACOS_MIN:-}" ] && version_gt "$minos" "$MACOS_MIN"; then
+    echo "error: bundle needs macOS $minos but MACOS_MIN=$MACOS_MIN; binaries above it:" >&2
+    for f in "$app"/Contents/MacOS/* "$app"/Contents/Frameworks/*.dylib; do
+      [ -f "$f" ] || continue
+      local v; v="$( (otool -l "$f" 2>/dev/null || true) | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')"
+      [ -n "$v" ] && version_gt "$v" "$MACOS_MIN" && echo "  $v  ${f#"$app"/}" >&2
+    done
+    exit 1
+  fi
+
   log "macOS: icon and Info.plist"
   local iconset="$STAGE/macos/vide.iconset"; mkdir -p "$iconset"
   for s in 16 32 128 256 512; do
@@ -103,7 +235,7 @@ build_macos() {
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>LSMinimumSystemVersion</key><string>$minos</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>GPL-2.0-or-later</string>
@@ -120,7 +252,8 @@ build_macos() {
   </dict></array>
 </dict></plist>
 EOF
-  notices "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+  notices "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt" macos
+  license_files "$app/Contents/Resources"
 
   log "macOS: ad-hoc signing"
   # Inner code first, then the bundle (install_name_tool invalidates arm64 signatures).
@@ -136,31 +269,35 @@ EOF
   ln -s /Applications "$dmgroot/Applications"
   local dmg="$DIST/vide-$VERSION-macos-arm64.dmg"; rm -f "$dmg"
   hdiutil create -volname "vide $VERSION" -srcfolder "$dmgroot" -fs HFS+ -format UDZO -ov "$dmg" >/dev/null
+  collect_sources macos
   log "macOS: $dmg"
 }
 
 # ---------------------------------------------------------------- Windows
 fetch_windows_runtime() {
-  local rt="$CACHE/windows"; mkdir -p "$rt"
+  # Extracted files live in a folder named after the pinned archives, so a stale or unpinned
+  # binary can never be packaged under notices that describe a different build.
+  local rt="$CACHE/windows-${WIN_MPV_SHA256:0:12}-${WIN_FFMPEG_SHA256:0:12}"; mkdir -p "$rt"
   for f in libmpv-2.dll ffmpeg.exe ffprobe.exe; do
-    [ -f "runtime/$f" ] && cp "runtime/$f" "$rt/$f"
+    if [ -f "runtime/$f" ]; then
+      echo "error: runtime/$f would override the pinned build that THIRD-PARTY-NOTICES describes;" >&2
+      echo "       remove it, or update the WIN_* pins and notices for your binary." >&2
+      exit 1
+    fi
   done
   if [ ! -f "$rt/libmpv-2.dll" ]; then
-    log "Windows: downloading libmpv (shinchiro/mpv-winbuild-cmake)"
-    local url
-    url="$(curl -fsSL https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest \
-      | grep -o '"browser_download_url": *"[^"]*mpv-dev-x86_64-[0-9][^"]*\.7z"' | grep -v v3 | head -1 | cut -d'"' -f4)"
-    curl -fL --sS -o "$CACHE/mpv-dev.7z" "$url"
+    log "Windows: downloading pinned libmpv (shinchiro/mpv-winbuild-cmake)"
+    fetch_pinned "$WIN_MPV_URL" "$CACHE/mpv-dev.7z" "$WIN_MPV_SHA256"
     7zz e -y -o"$rt" "$CACHE/mpv-dev.7z" libmpv-2.dll >/dev/null
   fi
   if [ ! -f "$rt/ffmpeg.exe" ] || [ ! -f "$rt/ffprobe.exe" ]; then
     # Shared build: ffmpeg.exe and ffprobe.exe share one set of DLLs (about half the size of two
     # static executables).
-    log "Windows: downloading FFmpeg (BtbN/FFmpeg-Builds, shared)"
-    curl -fL --sS -o "$CACHE/ffmpeg-win64.zip" \
-      https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip
+    log "Windows: downloading pinned FFmpeg n9.1 (BtbN/FFmpeg-Builds, shared)"
+    fetch_pinned "$WIN_FFMPEG_URL" "$CACHE/ffmpeg-win64.zip" "$WIN_FFMPEG_SHA256"
     7zz e -y -o"$rt" "$CACHE/ffmpeg-win64.zip" '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe' '*/bin/*.dll' >/dev/null
   fi
+  WIN_RT="$rt"
 }
 
 build_windows() {
@@ -170,8 +307,9 @@ build_windows() {
 
   local dir="$STAGE/windows/vide"; rm -rf "$STAGE/windows" && mkdir -p "$dir"
   cp target/x86_64-pc-windows-gnu/release/vide.exe "$dir/"
-  cp "$CACHE/windows/"*.dll "$CACHE/windows/"{ffmpeg.exe,ffprobe.exe} "$dir/"
-  notices "$dir/THIRD-PARTY-NOTICES.txt"
+  cp "$WIN_RT/"*.dll "$WIN_RT/"{ffmpeg.exe,ffprobe.exe} "$dir/"
+  notices "$dir/THIRD-PARTY-NOTICES.txt" windows
+  license_files "$dir"
 
   log "Windows: portable zip"
   local zip="$DIST/vide-$VERSION-windows-x64-portable.zip"; rm -f "$zip"
@@ -183,6 +321,7 @@ build_windows() {
     -DVERSION="$VERSION" -DSRCDIR="$dir" -DICON="$ROOT/resources/vide.ico" \
     -DOUTFILE="$DIST/vide-$VERSION-windows-x64-setup.exe" \
     "$ROOT/scripts/windows/vide.nsi"
+  collect_sources windows
   log "Windows: done"
 }
 
@@ -211,7 +350,8 @@ Terminal=false
 Categories=AudioVideo;Video;Player;
 MimeType=$mimes
 EOF
-  notices "$root/usr/share/doc/vide/copyright"
+  notices "$root/usr/share/doc/vide/copyright" linux
+  cat LICENSE >> "$root/usr/share/doc/vide/copyright"
   local size; size="$(du -sk "$root/usr" | cut -f1)"
   cat > "$root/DEBIAN/control" <<EOF
 Package: vide
@@ -219,7 +359,7 @@ Version: $VERSION
 Section: video
 Priority: optional
 Architecture: amd64
-Depends: libmpv2 | libmpv1, ffmpeg, libgl1, libxkbcommon0
+Depends: libmpv2, ffmpeg, libgl1, libxkbcommon0
 Installed-Size: $size
 Maintainer: YotGun <https://github.com/YotGun/vide>
 Homepage: https://github.com/YotGun/vide
@@ -234,7 +374,8 @@ EOF
   local tdir="$STAGE/linux/vide-$VERSION-linux-x64"; mkdir -p "$tdir"
   install -m755 "$bin" "$tdir/vide"
   cp "$root/usr/share/applications/vide.desktop" resources/logo.png "$tdir/"
-  notices "$tdir/THIRD-PARTY-NOTICES.txt"
+  notices "$tdir/THIRD-PARTY-NOTICES.txt" linux
+  license_files "$tdir"
   printf 'Requires system libmpv (libmpv2) and ffmpeg.\n  Debian/Ubuntu: sudo apt install libmpv2 ffmpeg\n  Fedora:        sudo dnf install mpv-libs ffmpeg\n  Arch:          sudo pacman -S mpv ffmpeg\n' > "$tdir/README.txt"
   tar -C "$STAGE/linux" -czf "$DIST/vide-$VERSION-linux-x64.tar.gz" "vide-$VERSION-linux-x64"
   log "Linux: done"

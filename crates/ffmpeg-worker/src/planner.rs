@@ -6,6 +6,15 @@ use media_core::{
 };
 use std::path::{Path, PathBuf};
 
+/// `eps`-adjusted PTS of the keyframe at or before `idx` (where a decoding seek must start).
+fn keyframe_seek(index: &FrameIndex, idx: usize, eps: i64) -> i64 {
+    let kf = index.last_keyframe_at_or_before(idx).unwrap_or(idx);
+    index
+        .timestamp(kf)
+        .map(|t| (t.to_micros() - eps).max(0))
+        .unwrap_or(0)
+}
+
 /// Compute `eps = min(1 ms, 10% of the shorter neighbouring frame interval)` in microseconds (Section 6.6).
 pub fn compute_eps_us(index: &FrameIndex, in_idx: usize, out_idx: usize) -> i64 {
     let d1 = index.shorter_neighbor_interval_us(in_idx);
@@ -369,6 +378,17 @@ fn plan_export_inner(
         .exclusive_end(out_idx)
         .map(|t| t.to_micros())
         .unwrap_or(pts_i);
+    let pts_out = index.timestamp(out_idx).map(|t| t.to_micros()).unwrap_or(pts_i);
+    let verify_point = |idx: usize, pts: i64| {
+        let kf = index
+            .last_keyframe_at_or_before(idx)
+            .and_then(|k| index.timestamp(k))
+            .map(|t| t.to_micros())
+            .unwrap_or(pts);
+        let seek = (kf - eps).max(0);
+        (seek, ((pts - eps).max(0) - seek).max(0))
+    };
+    let verify_seek_us = [verify_point(in_idx, pts_i), verify_point(out_idx, pts_out)];
 
     // Animated GIF
     if options.requested_mode == RequestedExportMode::Gif {
@@ -394,6 +414,7 @@ fn plan_export_inner(
                 start_us: pts_i,
                 end_us: pts_n,
                 seek_us,
+                keyframe_seek_us: keyframe_seek(index, in_idx, eps),
                 duration_us: dur_us,
             }],
             streams: vec![StreamPlan {
@@ -412,14 +433,24 @@ fn plan_export_inner(
             estimated_size_bytes: est_bytes,
             ui_label,
             probe: probe.cloned(),
+            verify_seek_us,
+            edit_list: None,
         };
     }
 
     let container = pick_output_container(&selection.source_path, probe, None);
     let keep_audio = container != "webm";
 
+    // Hardware encoders don't receive the HDR10 metadata; HDR sources use the software encoder.
+    let source_hdr = probe
+        .and_then(|p| p.video.as_ref())
+        .is_some_and(|v| matches!(v.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67")));
+    let dolby_vision = probe
+        .and_then(|p| p.video.as_ref())
+        .is_some_and(|v| v.dolby_vision);
+    let full_hw: &[String] = if source_hdr { &[] } else { available_hw };
     let build_full = |reason: &str| -> ExportPlan {
-        let (enc, enc_args) = pick_encoder(encoders, &video_codec, available_hw, false);
+        let (enc, enc_args) = pick_encoder(encoders, &video_codec, full_hw, false);
         let seek_us = (pts_i - eps).max(0);
         let end_adj = pts_n - eps;
         let dur_us = (end_adj - seek_us).max(1);
@@ -453,6 +484,7 @@ fn plan_export_inner(
             start_us: pts_i,
             end_us: pts_n,
             seek_us,
+            keyframe_seek_us: keyframe_seek(index, in_idx, eps),
             duration_us: dur_us,
         }];
         let est_bytes = estimate_export_bytes(
@@ -475,8 +507,17 @@ fn plan_export_inner(
             expected_frame_count: (out_idx + 1).saturating_sub(in_idx),
             expected_duration_us: (pts_n - pts_i).max(0),
             estimated_size_bytes: est_bytes,
-            ui_label: format!("CONSTANT QUALITY · {} · {reason}", rate_label(&enc_args)),
+            ui_label: if dolby_vision {
+                format!(
+                    "CONSTANT QUALITY · {} · {reason} · DOLBY VISION NOT KEPT",
+                    rate_label(&enc_args)
+                )
+            } else {
+                format!("CONSTANT QUALITY · {} · {reason}", rate_label(&enc_args))
+            },
             probe: probe.cloned(),
+            verify_seek_us,
+            edit_list: None,
         }
     };
 
@@ -516,6 +557,7 @@ fn plan_export_inner(
             start_us: pts_i,
             end_us: pts_n,
             seek_us,
+            keyframe_seek_us: keyframe_seek(index, in_idx, eps),
             duration_us: dur_us,
         }];
         let est_bytes = estimate_export_bytes(
@@ -540,7 +582,77 @@ fn plan_export_inner(
             estimated_size_bytes: est_bytes,
             ui_label: "LOSSLESS STREAM COPY".into(),
             probe: probe.cloned(),
+            verify_seek_us,
+            edit_list: None,
         };
+    }
+
+    // Edit-list exact cut: copy whole GOPs around the selection and hide the extra frames.
+    let mp4_family = matches!(container.as_str(), "mp4" | "m4v" | "mov")
+        && probe.is_some_and(|p| p.format_name.split(',').any(|f| f == "mov" || f == "mp4"));
+    if options.edit_list
+        && mp4_family
+        && index.reliable
+        && can_copy_codec
+        && let Some(k0) = index.last_keyframe_at_or_before(in_idx)
+    {
+        let k_end = index.first_keyframe_at_or_after(out_idx + 1).unwrap_or(index.len());
+        if index.is_copy_eligible_start(k0, trust_kf) && index.is_copy_eligible_end(k_end - 1) {
+            let start_us = index.timestamp(k0).map(|t| t.to_micros()).unwrap_or(pts_i);
+            let end_us = if k_end >= index.len() {
+                index.exclusive_end(index.len() - 1).map(|t| t.to_micros()).unwrap_or(pts_n)
+            } else {
+                index.timestamp(k_end).map(|t| t.to_micros()).unwrap_or(pts_n)
+            };
+            let seek_us = if k0 == 0 { start_us } else { start_us + eps };
+            let mut streams = vec![StreamPlan {
+                map_spec: "0:v:0".into(),
+                kind: "video".into(),
+                action: StreamAction::Copy,
+            }];
+            if probe.is_none_or(|p| !p.audio_streams.is_empty()) {
+                streams.push(StreamPlan {
+                    map_spec: "0:a?".into(),
+                    kind: "audio".into(),
+                    action: StreamAction::Copy,
+                });
+            }
+            let segments = vec![ExportSegment {
+                kind: SegmentKind::Copy,
+                start_frame: k0,
+                end_frame_exclusive: k_end,
+                start_us,
+                end_us,
+                seek_us,
+                keyframe_seek_us: keyframe_seek(index, k0, eps),
+                duration_us: (end_us - eps - seek_us).max(1),
+            }];
+            let est_bytes = estimate_export_bytes(
+                selection,
+                index,
+                probe,
+                (end_us - start_us).max(0) as f64 / 1_000_000.0,
+                &segments,
+                ExportMode::Copy,
+                true,
+            );
+            return ExportPlan {
+                mode: ExportMode::Copy,
+                segments,
+                streams,
+                container,
+                video_encoder: None,
+                encoder_args: Vec::new(),
+                gif: options.gif.clone(),
+                expected_frame_count: out_idx + 1 - in_idx,
+                expected_duration_us: (pts_n - pts_i).max(0),
+                estimated_size_bytes: est_bytes,
+                ui_label: "EXACT CUT · EDIT LIST · NO RE-ENCODE".into(),
+                probe: probe.cloned(),
+                verify_seek_us,
+                edit_list: Some((in_idx - k0, out_idx + 1 - in_idx)),
+            };
+        }
     }
 
     // Re-encode the open GOP ends and copy the middle. A single odd timestamp
@@ -577,6 +689,7 @@ fn plan_export_inner(
                     start_us: pts_i,
                     end_us: head_end_us,
                     seek_us: s,
+                    keyframe_seek_us: keyframe_seek(index, in_idx, eps),
                     duration_us: (e - s).max(1),
                 });
             }
@@ -601,6 +714,7 @@ fn plan_export_inner(
                     start_us: mid_start_us,
                     end_us: mid_end_us,
                     seek_us: mid_s,
+                    keyframe_seek_us: keyframe_seek(index, k1, eps),
                     duration_us: (mid_e - mid_s).max(1),
                 });
             }
@@ -618,6 +732,7 @@ fn plan_export_inner(
                     start_us: tail_start_us,
                     end_us: pts_n,
                     seek_us: s,
+                    keyframe_seek_us: keyframe_seek(index, k2, eps),
                     duration_us: (e - s).max(1),
                 });
             }
@@ -667,6 +782,8 @@ fn plan_export_inner(
                 estimated_size_bytes: est_bytes,
                 ui_label: format!("SMART RENDER · CRF {NATIVE_X264_CRF} EDGES · COPY MIDDLE"),
                 probe: probe.cloned(),
+            verify_seek_us,
+            edit_list: None,
             };
         }
     }
@@ -759,9 +876,13 @@ mod tests {
                 start_time: Some(0),
                 bit_rate: None,
                 rotation: 0,
+                hdr10: None,
+                dolby_vision: false,
+                has_b_frames: 2,
             }),
             audio_streams: Vec::new(),
             subtitle_streams: Vec::new(),
+            data_streams: Vec::new(),
             is_vfr: false,
         }
     }
@@ -790,6 +911,7 @@ mod tests {
             requested_mode: mode,
             gif: GifSettings::default(),
             output_path: PathBuf::from("out.mp4"),
+            edit_list: false,
         }
     }
 

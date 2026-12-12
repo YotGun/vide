@@ -132,6 +132,10 @@ pub struct ExportOptions {
     pub requested_mode: RequestedExportMode,
     pub gif: GifSettings,
     pub output_path: PathBuf,
+    /// MP4/MOV: cut exactly without re-encoding by copying whole GOPs and hiding the extra
+    /// frames behind an edit list. Players that ignore edit lists show those frames.
+    #[serde(default)]
+    pub edit_list: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +157,11 @@ pub struct ExportSegment {
     pub end_us: i64,
     /// Adjusted FFmpeg `-ss` value in microseconds (Section 6.6).
     pub seek_us: i64,
+    /// `eps`-adjusted PTS of the GOP keyframe at or before `start_frame`. Re-encodes seek the
+    /// input here and drop `seek_us - keyframe_seek_us` after decoding: demuxers such as MPEG-TS
+    /// do not land on a keyframe for a mid-GOP seek, and the decoder then skips to the next GOP.
+    #[serde(default)]
+    pub keyframe_seek_us: i64,
     /// Adjusted FFmpeg `-t` duration in microseconds (Section 6.6).
     pub duration_us: i64,
 }
@@ -185,6 +194,15 @@ pub struct ExportPlan {
     pub estimated_size_bytes: u64,
     pub ui_label: String,
     pub probe: Option<MediaProbeInfo>,
+    /// How to decode the first and last selected source frames, to compare them with the export:
+    /// `(keyframe seek, offset)` per frame, in µs of raw stream time (`eps`-adjusted). Decoding
+    /// starts at the frame's GOP keyframe and drops `offset` of output, which stays exact on
+    /// demuxers (MPEG-TS) that do not land on a keyframe for a mid-GOP seek.
+    pub verify_seek_us: [(i64, i64); 2],
+    /// Edit-list copy: the copied GOPs hold `count` selected frames after `skip` leading ones
+    /// (presentation order); the executor rewrites the MP4 edit list to show only those.
+    #[serde(default)]
+    pub edit_list: Option<(usize, usize)>,
 }
 
 impl ExportPlan {

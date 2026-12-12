@@ -111,7 +111,7 @@ pub fn paint_volume(
     ];
     painter.add(Shape::convex_polygon(body, color, Stroke::NONE));
 
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(1.5_f32, color);
     if muted || level <= 0.5 {
         let x0 = center.x + s * 0.32;
         let x1 = center.x + s * 0.94;
@@ -143,7 +143,7 @@ pub fn paint_volume(
 
 pub fn paint_scissors(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let s = size * 0.45;
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(1.5_f32, color);
     painter.circle_stroke(
         pos2(center.x - s * 0.58, center.y - s * 0.48),
         s * 0.27,
@@ -175,7 +175,7 @@ pub fn paint_fullscreen(painter: &Painter, center: Pos2, size: f32, is_fs: bool,
     let arm = (size * 0.26).round();
     let cx = snap(center.x);
     let cy = snap(center.y);
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(1.5_f32, color);
     if !is_fs {
         let tl = pos2(cx - s, cy - s);
         let tr = pos2(cx + s, cy - s);
@@ -227,7 +227,7 @@ pub fn paint_subtitles(painter: &Painter, center: Pos2, size: f32, color: Color3
         pos2(snap(center.x), snap(center.y)),
         Vec2::new((size * 0.92).round(), (size * 0.68).round()),
     );
-    let stroke = Stroke::new(1.4, color);
+    let stroke = Stroke::new(1.4_f32, color);
     // Sharp 0px ArtCraft box
     painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
     let y1 = snap(center.y + size * 0.04);
@@ -237,14 +237,14 @@ pub fn paint_subtitles(painter: &Painter, center: Pos2, size: f32, color: Color3
             pos2(snap(center.x - size * 0.27), y1),
             pos2(snap(center.x + size * 0.27), y1),
         ],
-        Stroke::new(1.3, color),
+        Stroke::new(1.3_f32, color),
     );
     painter.line_segment(
         [
             pos2(snap(center.x - size * 0.27), y2),
             pos2(snap(center.x + size * 0.10), y2),
         ],
-        Stroke::new(1.3, color),
+        Stroke::new(1.3_f32, color),
     );
 }
 
@@ -252,7 +252,7 @@ pub fn paint_sliders(painter: &Painter, center: Pos2, size: f32, color: Color32)
     let s = (size * 0.42).round();
     let cx = snap(center.x);
     let cy = snap(center.y);
-    let stroke = Stroke::new(1.3, color);
+    let stroke = Stroke::new(1.3_f32, color);
     for (dy, knob_x) in [(-4.0, -2.0), (0.0, 2.5), (4.0, -3.0)] {
         let y = cy + dy;
         painter.line_segment([pos2(cx - s, y), pos2(cx + s, y)], stroke);
@@ -270,14 +270,14 @@ pub fn paint_win_minimize(painter: &Painter, center: Pos2, color: Color32) {
     let cy = snap(center.y) + 0.5;
     painter.line_segment(
         [pos2(cx - 5.0, cy), pos2(cx + 5.0, cy)],
-        Stroke::new(1.25, color),
+        Stroke::new(1.25_f32, color),
     );
 }
 
 pub fn paint_win_maximize(painter: &Painter, center: Pos2, maximized: bool, color: Color32) {
     let cx = snap(center.x);
     let cy = snap(center.y);
-    let stroke = Stroke::new(1.25, color);
+    let stroke = Stroke::new(1.25_f32, color);
     if maximized {
         // Sharp 0px overlapping restore squares
         let front = Rect::from_center_size(pos2(cx - 1.0, cy + 1.0), vec2(8.0, 8.0));
@@ -296,7 +296,7 @@ pub fn paint_win_close(painter: &Painter, center: Pos2, color: Color32) {
     let cx = snap(center.x);
     let cy = snap(center.y);
     let d = 4.6;
-    let stroke = Stroke::new(1.35, color);
+    let stroke = Stroke::new(1.35_f32, color);
     painter.line_segment([pos2(cx - d, cy - d), pos2(cx + d, cy + d)], stroke);
     painter.line_segment([pos2(cx + d, cy - d), pos2(cx - d, cy + d)], stroke);
 }

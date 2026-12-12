@@ -64,6 +64,17 @@ enum BgMessage {
     OpenFilesPicked(Option<Vec<PathBuf>>),
     SubtitlePicked(Option<PathBuf>),
     ExportPathPicked(Option<PathBuf>),
+    /// The rename retried after stopping playback (Windows file locks) finished.
+    RenameRetried {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        new_filename: String,
+        saved_pos: f64,
+        was_paused: bool,
+        first_err: String,
+        /// `Ok`, or `Err(true)` when another file took the name, `Err(false)` when still locked.
+        result: Result<(), bool>,
+    },
 }
 
 pub struct AppState {
@@ -73,7 +84,12 @@ pub struct AppState {
     pub backend_error: Option<String>,
     pub snapshot: PlaybackSnapshot,
     last_snapshot_version: u64,
+    /// Read-only use on the UI thread (saved positions); every write goes through `persist`.
     pub library: Option<MediaLibrary>,
+    pub persist: crate::persist::Persist,
+    /// While a locked-file rename retries with playback stopped: the path and title to keep
+    /// showing, so the window doesn't flash back to the landing screen.
+    rename_hold: Option<(PathBuf, String)>,
     pub settings: AppSettings,
     pub recent_files: Vec<RecentItem>,
     pub folder: FolderContext,
@@ -98,6 +114,12 @@ pub struct AppState {
     pub indexing_in_progress: bool,
     index_cancel: Arc<AtomicBool>,
     pub current_frame_idx: usize,
+    /// Position (f64 bits) `current_frame_idx` was last looked up for during playback.
+    last_indexed_pos_bits: u64,
+    /// Container start time in microseconds. mpv reports positions relative to it
+    /// (`rebase-start-time`), while the frame index and FFmpeg exports use raw stream timestamps.
+    /// Every index <-> playback conversion goes through `pb_secs` / `frame_at` with this origin.
+    pub playback_origin_us: i64,
 
     // Aspect ratio sync
     last_fitted_dims: (u32, u32),
@@ -228,6 +250,8 @@ impl AppState {
         let (backend, backend_error) = match &tools.libmpv {
             Some(path) => match MpvBackend::new(path) {
                 Ok(b) => {
+                    let wake = wakeup.clone();
+                    b.set_event_wakeup(Box::new(move || wake()));
                     let _ = b.send(PlaybackCommand::SetVolume(settings.volume));
                     let _ = b.send(PlaybackCommand::SetMute(settings.muted));
                     let _ = b.send(PlaybackCommand::SetHardwareDecode(settings.hardware_decode));
@@ -273,9 +297,15 @@ impl AppState {
             snapshot,
             last_snapshot_version,
             library,
+            persist: crate::persist::Persist::start(),
+            rename_hold: None,
             settings,
             recent_files,
-            folder: FolderContext::new(),
+            folder: {
+                let mut folder = FolderContext::new();
+                folder.set_wakeup(wakeup.clone());
+                folder
+            },
             title_upper,
             folder_cache_gen: u64::MAX,
             folder_cache_wrap: false,
@@ -291,6 +321,8 @@ impl AppState {
             indexing_in_progress: false,
             index_cancel: Arc::new(AtomicBool::new(false)),
             current_frame_idx: 0,
+            last_indexed_pos_bits: u64::MAX,
+            playback_origin_us: 0,
             last_fitted_dims: (0, 0),
             pending_aspect_fit: None,
             aspect_lock_changed: false,
@@ -418,18 +450,14 @@ impl AppState {
 
     pub fn open_single_file(&mut self, path: PathBuf, _via_arrow: bool, update_folder: bool) {
         let path = ffmpeg_worker::clean_display_path(&path);
+        self.rename_hold = None;
         self.save_current_state_before_switch();
 
         if update_folder {
             self.folder.open_file(path.clone());
         }
 
-        if let Some(lib) = &self.library {
-            let _ = lib.record_recent(&path);
-            if let Ok(rec) = lib.recent_files(10) {
-                self.recent_files = rec;
-            }
-        }
+        self.note_recent(&path);
 
         let from_landing = self.snapshot.path.is_none() || self.loading_from_landing;
 
@@ -446,6 +474,7 @@ impl AppState {
         self.dragging_trim_handle = false;
         self.export_path_custom = false;
         self.current_frame_idx = 0;
+        self.playback_origin_us = 0;
         self.trim_mode = false;
         self.trim_in_idx = 0;
         self.trim_out_idx = 0;
@@ -479,11 +508,26 @@ impl AppState {
         self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
         self.poke_hud();
 
+        // Files start at 0 unless "Resume playback" is on. Positions are saved every 5 s and on
+        // switch/quit either way; a file watched to its last 3 s is saved as 0.
+        let resume_secs = if !self.settings.resume_playback {
+            None
+        } else {
+            self.library
+                .as_ref()
+                .and_then(|l| l.load_position(&path).ok().flatten())
+                .map(|p| p.position_secs)
+                .filter(|s| s.is_finite() && *s > 1.0)
+        };
+        if let Some(secs) = resume_secs {
+            self.snapshot.position_secs = secs;
+        }
+
         if let Some(b) = &self.backend
             && let Err(e) = b.send(PlaybackCommand::Open {
                 path: path.clone(),
                 start_paused: false,
-                start_secs: None,
+                start_secs: resume_secs,
             })
         {
             self.loading_from_landing = false;
@@ -620,55 +664,62 @@ impl AppState {
         };
         let new_path = ffmpeg_worker::clean_display_path(&parent.join(&new_filename));
 
-        if new_path.exists()
-            && new_path.to_string_lossy().to_lowercase()
-                != old_path.to_string_lossy().to_lowercase()
-        {
-            self.show_toast(
-                format!("FILE ALREADY EXISTS: {}", new_filename.to_uppercase()),
-                true,
-                None,
-            );
-            return;
-        }
+        let exists_toast = format!("FILE ALREADY EXISTS: {}", new_filename.to_uppercase());
 
-        // Fast path: try direct OS rename first
-        let mut reopened_after_unlock = false;
-        if let Err(first_err) = std::fs::rename(&old_path, &new_path) {
-            // On Windows, libmpv may hold a read handle without delete sharing -> stop briefly, rename, reopen!
-            let saved_pos = self.snapshot.position_secs;
-            let was_paused = self.snapshot.state != PlaybackState::Playing;
-            if let Some(b) = &self.backend {
-                let _ = b.send(PlaybackCommand::Stop);
-                let mut renamed = false;
-                for _ in 0..12 {
-                    std::thread::sleep(Duration::from_millis(15));
-                    if std::fs::rename(&old_path, &new_path).is_ok() {
-                        renamed = true;
-                        break;
-                    }
-                }
-                if !renamed {
-                    let _ = b.send(PlaybackCommand::Open {
-                        path: old_path,
-                        start_paused: was_paused,
-                        start_secs: Some(saved_pos),
-                    });
-                    self.show_toast(format!("RENAME FAILED: {first_err}"), true, None);
-                    return;
-                }
-                let _ = b.send(PlaybackCommand::Open {
-                    path: new_path.clone(),
-                    start_paused: was_paused,
-                    start_secs: Some(saved_pos),
-                });
-                reopened_after_unlock = true;
-            } else {
-                self.show_toast(format!("RENAME FAILED: {first_err}"), true, None);
+        // Fast path: try direct OS rename first. Never replaces another file (see fsutil).
+        if let Err(first_err) = crate::fsutil::rename_no_replace(&old_path, &new_path) {
+            if first_err.kind() == std::io::ErrorKind::AlreadyExists {
+                self.show_toast(exists_toast, true, None);
                 return;
             }
+            // On Windows, libmpv may hold the file open without delete sharing: stop playback,
+            // retry the rename on a worker thread (the handle closes asynchronously), then
+            // reopen whichever name is valid in `BgMessage::RenameRetried`.
+            let Some(b) = &self.backend else {
+                self.show_toast(format!("RENAME FAILED: {first_err}"), true, None);
+                return;
+            };
+            let saved_pos = self.snapshot.position_secs;
+            let was_paused = self.snapshot.state != PlaybackState::Playing;
+            let _ = b.send(PlaybackCommand::Stop);
+            self.rename_hold = Some((old_path.clone(), self.snapshot.title.clone()));
+            let tx = self.bg_tx.clone();
+            let wake = self.wakeup.clone();
+            let first_err = first_err.to_string();
+            std::thread::spawn(move || {
+                let mut result = Err(false);
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    match crate::fsutil::rename_no_replace(&old_path, &new_path) {
+                        Ok(()) => {
+                            result = Ok(());
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            result = Err(true);
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let _ = tx.send(BgMessage::RenameRetried {
+                    old_path,
+                    new_path,
+                    new_filename,
+                    saved_pos,
+                    was_paused,
+                    first_err,
+                    result,
+                });
+                wake();
+            });
+            return;
         }
+        self.finish_rename(new_path, new_filename, false);
+    }
 
+    /// Point every in-memory and saved reference at the renamed file.
+    fn finish_rename(&mut self, new_path: PathBuf, new_filename: String, reopened_after_unlock: bool) {
         // Update all in-memory & persisted references cleanly
         self.snapshot.path = Some(new_path.clone());
         self.snapshot.title = new_filename.clone();
@@ -676,11 +727,8 @@ impl AppState {
         self.folder.open_file(new_path.clone());
         let _ = self.folder.refresh_now();
         self.sync_folder_cache();
-        if let Some(lib) = &self.library {
-            let _ = lib.record_recent(&new_path);
-            if let Ok(rec) = lib.recent_files(10) {
-                self.recent_files = rec;
-            }
+        {
+            self.note_recent(&new_path);
         }
         if !reopened_after_unlock {
             self.refresh_default_output_path();
@@ -696,18 +744,19 @@ impl AppState {
             return;
         };
 
-        let cached_idx = self
-            .library
-            .as_ref()
-            .and_then(|l| l.load_frame_index(&path, fp).ok().flatten());
-
         let cancel = Arc::new(AtomicBool::new(false));
         self.index_cancel = cancel.clone();
         self.indexing_in_progress = true;
 
         let tx = self.bg_tx.clone();
         let wake = self.wakeup.clone();
+        let persist = self.persist.clone();
         std::thread::spawn(move || {
+            // The cache read (a blob of megabytes for long files) runs here, on its own
+            // connection, never on the UI thread.
+            let cached_idx = MediaLibrary::open_default()
+                .ok()
+                .and_then(|l| l.load_frame_index(&path, fp).ok().flatten());
             let probe = probe_media(&ffprobe, &path).ok();
             let (index, error) = if let Some(idx) = cached_idx {
                 (Some(idx), None)
@@ -715,7 +764,10 @@ impl AppState {
                 (None, None)
             } else {
                 match build_frame_index(&ffprobe, &path, &cancel) {
-                    Ok(idx) => (Some(idx), None),
+                    Ok(idx) => {
+                        persist.cache_frame_index(path.clone(), fp, idx.clone());
+                        (Some(idx), None)
+                    }
                     Err(media_index::IndexError::Cancelled) => return,
                     Err(e) => (None, Some(e.to_string())),
                 }
@@ -832,13 +884,13 @@ impl AppState {
             return None;
         }
         if !self.trim_bounds_set {
-            let end = idx.exclusive_end(idx.len() - 1)?.to_secs_f64();
-            return Some((idx.timestamp(0)?.to_secs_f64(), end));
+            let end = pb_end_secs(idx, idx.len() - 1, self.playback_origin_us)?;
+            return Some((pb_secs(idx, 0, self.playback_origin_us)?, end));
         }
         let in_i = self.trim_in_idx.min(idx.len() - 1);
         let out_i = self.trim_out_idx.clamp(in_i, idx.len() - 1);
-        let in_s = idx.timestamp(in_i)?.to_secs_f64();
-        let out_s = idx.timestamp(out_i)?.to_secs_f64();
+        let in_s = pb_secs(idx, in_i, self.playback_origin_us)?;
+        let out_s = pb_secs(idx, out_i, self.playback_origin_us)?;
         Some((in_s, out_s))
     }
 
@@ -941,8 +993,9 @@ impl AppState {
         self.seek_display_lock = Some((clamped, now));
 
         // Only run Accurate mid-drag when crawling very slowly AND close to a keyframe (avoid GOP stalls!)
+        let origin = self.playback_origin_us;
         let near_keyframe = self.current_index.as_ref().is_some_and(|idx| {
-            let Some(f) = idx.nearest_index_for_micros((clamped * 1_000_000.0).round() as i64)
+            let Some(f) = frame_at(idx, clamped, origin)
             else {
                 return false;
             };
@@ -1018,7 +1071,7 @@ impl AppState {
             mode,
         });
         if let Some(idx) = &self.current_index
-            && let Some(f) = idx.nearest_index_for_micros((clamped * 1_000_000.0).round() as i64)
+            && let Some(f) = frame_at(idx, clamped, self.playback_origin_us)
         {
             self.current_frame_idx = f;
         }
@@ -1026,10 +1079,9 @@ impl AppState {
 
     pub fn seek_to_frame(&mut self, frame_idx: usize, mode: SeekMode) {
         if let Some(idx) = &self.current_index
-            && let Some(ts) = idx.timestamp(frame_idx)
+            && let Some(secs) = pb_secs(idx, frame_idx, self.playback_origin_us)
         {
             self.current_frame_idx = frame_idx;
-            let secs = ts.to_secs_f64();
             if mode == SeekMode::Keyframe {
                 self.scrub_to_adaptive(secs);
             } else {
@@ -1049,15 +1101,25 @@ impl AppState {
             && idx.reliable
             && !idx.is_empty()
         {
-            let cur =
-                idx.nearest_index_for_micros(
-                    (self.snapshot.position_secs * 1_000_000.0).round() as i64
-                )
+            let cur = frame_at(idx, self.snapshot.position_secs, self.playback_origin_us)
                 .unwrap_or(self.current_frame_idx);
             let next = match dir {
                 StepDirection::Forward => (cur + 1).min(idx.len() - 1),
                 StepDirection::Backward => cur.saturating_sub(1),
             };
+            // Forward: mpv's `frame-step` decodes just the next frame, where an exact seek
+            // decodes again from the keyframe. Only when mpv already sits on `cur` (no seek in
+            // flight); backward steps need the seek either way.
+            let settled = self.backend.as_ref().is_some_and(|b| !b.is_seek_in_flight())
+                && self.seek_display_lock.is_none();
+            if dir == StepDirection::Forward
+                && next == cur + 1
+                && settled
+            {
+                self.current_frame_idx = next;
+                self.send_cmd(PlaybackCommand::StepFrame(StepDirection::Forward));
+                return;
+            }
             self.seek_to_frame(next, SeekMode::Accurate);
             return;
         }
@@ -1106,8 +1168,7 @@ impl AppState {
         if idx.is_empty() {
             return;
         }
-        let f = idx
-            .nearest_index_for_micros((self.snapshot.position_secs * 1_000_000.0).round() as i64)
+        let f = frame_at(idx, self.snapshot.position_secs, self.playback_origin_us)
             .unwrap_or(self.current_frame_idx);
         self.trim_in_idx = f.min(idx.len() - 1);
         if self.trim_out_idx < self.trim_in_idx {
@@ -1124,8 +1185,7 @@ impl AppState {
         if idx.is_empty() {
             return;
         }
-        let f = idx
-            .nearest_index_for_micros((self.snapshot.position_secs * 1_000_000.0).round() as i64)
+        let f = frame_at(idx, self.snapshot.position_secs, self.playback_origin_us)
             .unwrap_or(self.current_frame_idx);
         self.trim_out_idx = f.min(idx.len() - 1);
         if self.trim_in_idx > self.trim_out_idx {
@@ -1149,8 +1209,8 @@ impl AppState {
         self.trim_bounds_set = true;
         self.trim_in_idx = clamped;
         self.plan_dirty_while_dragging = true;
-        if let Some(ts) = idx.timestamp(clamped) {
-            self.scrub_to_adaptive(ts.to_secs_f64());
+        if let Some(secs) = pb_secs(idx, clamped, self.playback_origin_us) {
+            self.scrub_to_adaptive(secs);
         }
         if self.last_plan_recompute.elapsed() >= Duration::from_millis(160) {
             self.last_plan_recompute = Instant::now();
@@ -1172,8 +1232,8 @@ impl AppState {
         self.trim_bounds_set = true;
         self.trim_out_idx = clamped;
         self.plan_dirty_while_dragging = true;
-        if let Some(ts) = idx.timestamp(clamped) {
-            self.scrub_to_adaptive(ts.to_secs_f64());
+        if let Some(secs) = pb_secs(idx, clamped, self.playback_origin_us) {
+            self.scrub_to_adaptive(secs);
         }
         if self.last_plan_recompute.elapsed() >= Duration::from_millis(160) {
             self.last_plan_recompute = Instant::now();
@@ -1300,7 +1360,7 @@ impl AppState {
         let probe = self.current_probe.clone();
         let caps = self.capabilities.clone();
         let encs = self.encoders.clone();
-        let hw = self.available_hw_encoders.clone();
+        let hw = self.export_hw_encoders().to_vec();
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.export_cancel = cancel.clone();
@@ -1374,6 +1434,7 @@ impl AppState {
             requested_mode: self.export_requested_mode,
             gif: self.export_gif.clone(),
             output_path: self.export_output_path.clone(),
+            edit_list: self.settings.edit_list_cuts,
         }
     }
 
@@ -1394,7 +1455,7 @@ impl AppState {
             &opts,
             &self.capabilities,
             &self.encoders,
-            &self.available_hw_encoders,
+            self.export_hw_encoders(),
         ));
     }
 
@@ -1443,16 +1504,12 @@ impl AppState {
         }
 
         let mut eos = false;
-        let mut latest_pts = None;
         let mut backend_err = None;
         if let Some(rx) = &self.backend_event_rx {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     PlaybackEvent::EndOfStream => eos = true,
                     PlaybackEvent::Error(msg) => backend_err = Some(msg),
-                    PlaybackEvent::FrameDisplayed { pts_secs } => {
-                        latest_pts = Some(pts_secs);
-                    }
                     _ => {}
                 }
             }
@@ -1460,13 +1517,18 @@ impl AppState {
         if let Some(msg) = backend_err {
             self.show_toast(format!("PLAYBACK ERROR: {msg}"), true, None);
         }
-        // Coalesce frame index binary search to AT MOST ONCE per frame, and only when trim mode needs it!
+        // One frame-index lookup per poll, only in trim mode and only when the position moved.
         if self.trim_mode
-            && let Some(pts_secs) = latest_pts
+            && let Some(b) = &self.backend
             && let Some(idx) = &self.current_index
-            && let Some(f) = idx.nearest_index_for_micros((pts_secs * 1_000_000.0).round() as i64)
         {
-            self.current_frame_idx = f;
+            let pos = b.position_secs_fast();
+            if pos.to_bits() != self.last_indexed_pos_bits {
+                self.last_indexed_pos_bits = pos.to_bits();
+                if let Some(f) = frame_at(idx, pos, self.playback_origin_us) {
+                    self.current_frame_idx = f;
+                }
+            }
         }
 
         if let Some(b) = &self.backend {
@@ -1475,6 +1537,12 @@ impl AppState {
             if ver != self.last_snapshot_version {
                 self.last_snapshot_version = ver;
                 self.snapshot = b.snapshot();
+                if self.snapshot.path.is_none()
+                    && let Some((path, title)) = &self.rename_hold
+                {
+                    self.snapshot.path = Some(path.clone());
+                    self.snapshot.title = title.clone();
+                }
                 self.title_upper = self.snapshot.title.to_uppercase();
             } else {
                 self.snapshot.position_secs = b.position_secs_fast();
@@ -1581,9 +1649,7 @@ impl AppState {
             match msg {
                 BgMessage::HwEncodersReady(encs) => {
                     self.available_hw_encoders = encs.clone();
-                    if let Some(lib) = &self.library {
-                        let _ = lib.save_cached_encoders(&encs);
-                    }
+                    self.persist.save_encoders(encs.clone());
                     self.recompute_export_plan();
                 }
                 BgMessage::IndexReady {
@@ -1596,10 +1662,13 @@ impl AppState {
                     if self.snapshot.path.as_ref() == Some(&path) {
                         self.indexing_in_progress = false;
                         self.current_probe = probe.map(|b| *b);
+                        self.playback_origin_us = self
+                            .current_probe
+                            .as_ref()
+                            .and_then(|p| p.start_time_us)
+                            .unwrap_or(0);
+                        let _ = fingerprint;
                         if let Some(idx) = index {
-                            if let Some(lib) = &self.library {
-                                let _ = lib.cache_frame_index(&path, fingerprint, &idx);
-                            }
                             self.current_index = Some(idx);
                             if !self.trim_bounds_set {
                                 self.reset_trim_bounds();
@@ -1619,15 +1688,13 @@ impl AppState {
                     match res {
                         Ok(done) => {
                             self.save_sheet_open = false;
-                            if let Some(lib) = &self.library
-                                && let Some(src) = &self.snapshot.path
-                            {
-                                let _ = lib.record_export_job(
-                                    src,
-                                    &done.output_path,
-                                    &format!("{:?}", done.actual_mode),
+                            if let Some(src) = &self.snapshot.path {
+                                self.persist.record_export_job(
+                                    src.clone(),
+                                    done.output_path.clone(),
+                                    format!("{:?}", done.actual_mode),
                                     "ok",
-                                    done.fallback_note.as_deref(),
+                                    done.fallback_note.clone(),
                                 );
                             }
                             let name = done
@@ -1642,15 +1709,13 @@ impl AppState {
                             );
                         }
                         Err(err) => {
-                            if let Some(lib) = &self.library
-                                && let Some(src) = &self.snapshot.path
-                            {
-                                let _ = lib.record_export_job(
-                                    src,
-                                    &self.export_output_path,
-                                    "failed",
+                            if let Some(src) = &self.snapshot.path {
+                                self.persist.record_export_job(
+                                    src.clone(),
+                                    self.export_output_path.clone(),
+                                    "failed".into(),
                                     "error",
-                                    Some(&err),
+                                    Some(err.clone()),
                                 );
                             }
                             self.show_toast(format!("EXPORT FAILED: {err}"), true, None);
@@ -1669,6 +1734,54 @@ impl AppState {
                         && let Some(b) = &self.backend
                     {
                         let _ = b.send(PlaybackCommand::AddExternalSubtitle(f));
+                    }
+                }
+                BgMessage::RenameRetried {
+                    old_path,
+                    new_path,
+                    new_filename,
+                    saved_pos,
+                    was_paused,
+                    first_err,
+                    result,
+                } => {
+                    self.rename_hold = None;
+                    // The user may have opened another file meanwhile; then only the name
+                    // bookkeeping matters, not reopening.
+                    let still_current = self.snapshot.path.as_ref() == Some(&old_path)
+                        || self.snapshot.path.is_none();
+                    let reopen = |path: PathBuf, b: &Arc<MpvBackend>| {
+                        let _ = b.send(PlaybackCommand::Open {
+                            path,
+                            start_paused: was_paused,
+                            start_secs: Some(saved_pos),
+                        });
+                    };
+                    match result {
+                        Ok(()) => {
+                            if still_current && let Some(b) = &self.backend {
+                                reopen(new_path.clone(), b);
+                            }
+                            if still_current {
+                                self.finish_rename(new_path, new_filename, true);
+                            } else {
+                                self.flash_osd(format!("RENAMED  {}", new_filename.to_uppercase()));
+                            }
+                        }
+                        Err(clash) => {
+                            if still_current && let Some(b) = &self.backend {
+                                reopen(old_path, b);
+                            }
+                            if clash {
+                                self.show_toast(
+                                    format!("FILE ALREADY EXISTS: {}", new_filename.to_uppercase()),
+                                    true,
+                                    None,
+                                );
+                            } else {
+                                self.show_toast(format!("RENAME FAILED: {first_err}"), true, None);
+                            }
+                        }
                     }
                 }
                 BgMessage::ExportPathPicked(chosen) => {
@@ -1835,11 +1948,10 @@ impl AppState {
             // Ultra-snappy 45 ms dip while mpv decodes the new video in parallel
             self.load_fade_t = move_linear(self.load_fade_t, 1.0, dt_secs / 0.045);
         } else {
-            if let Some(until) = self.load_fade_hold_until {
-                if Instant::now() >= until {
+            if let Some(until) = self.load_fade_hold_until
+                && Instant::now() >= until {
                     self.load_fade_hold_until = None;
                 }
-            }
             if self.load_fade_hold_until.is_none() && self.load_fade_t > 0.0 {
                 self.load_fade_t = move_linear(self.load_fade_t, 0.0, dt_secs / 0.105);
             }
@@ -1889,9 +2001,13 @@ impl AppState {
                 // Tight 16ms polling while previewing a trim so playback stops dead-on at OUT!
                 return RepaintHint::Timed(Duration::from_millis(16));
             }
-            // Video frames are paced directly by `UserEvent::MpvFrameReady`!
-            // Keep a gentle 120ms timer purely for HUD auto-hide timeout, folder watch, and position saves.
-            return RepaintHint::Timed(Duration::from_millis(120));
+            // With video, every new frame already redraws (`UserEvent::MpvFrameReady`), so the
+            // timer is only a fallback. Audio-only files need it for the clock and HUD timeout.
+            return RepaintHint::Timed(Duration::from_millis(if self.snapshot.video_width > 0 {
+                1000
+            } else {
+                250
+            }));
         }
 
         // Check nearest pending one-shot timer (arrow intro hide, toast expiration)
@@ -1946,8 +2062,8 @@ impl AppState {
     }
 
     pub fn clear_recent_files(&mut self) {
-        if let Some(lib) = &self.library {
-            let _ = lib.clear_recent_files();
+        {
+            self.persist.clear_recent();
         }
         self.recent_files.clear();
     }
@@ -1956,16 +2072,47 @@ impl AppState {
         self.settings.volume = self.snapshot.volume;
         self.settings.muted = self.snapshot.muted;
         self.settings.hardware_decode = self.snapshot.hwdec_enabled;
-        if let Some(lib) = &self.library {
-            let _ = lib.save_settings(&self.settings);
+        self.persist.save_settings(self.settings.clone());
+    }
+
+    /// Record `path` as opened: saved in the background, and moved to the front of the
+    /// in-memory recent list right away.
+    fn note_recent(&mut self, path: &Path) {
+        self.persist.record_recent(path.to_path_buf());
+        let canonical = std::fs::canonicalize(path)
+            .map(|p| ffmpeg_worker::clean_display_path(&p))
+            .unwrap_or_else(|_| path.to_path_buf());
+        self.recent_files.retain(|r| r.path != canonical && r.path != path);
+        let display_name = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let opened_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.recent_files.insert(
+            0,
+            RecentItem {
+                path: canonical,
+                display_name,
+                opened_at,
+            },
+        );
+        self.recent_files.truncate(10);
+    }
+
+    /// Hardware encoders exports may use: none when the user chose quality first.
+    fn export_hw_encoders(&self) -> &[String] {
+        if self.settings.quality_first_encoding {
+            &[]
+        } else {
+            &self.available_hw_encoders
         }
     }
 
     pub fn save_current_position(&self) {
         let Some(path) = &self.snapshot.path else {
-            return;
-        };
-        let Some(lib) = &self.library else {
             return;
         };
         let pos = if self.snapshot.duration_secs > 10.0
@@ -1975,9 +2122,9 @@ impl AppState {
         } else {
             self.snapshot.position_secs
         };
-        let _ = lib.save_position(
-            path,
-            &SavedPlaybackPosition {
+        self.persist.save_position(
+            path.clone(),
+            SavedPlaybackPosition {
                 position_secs: pos,
                 audio_track: self
                     .snapshot
@@ -2009,8 +2156,9 @@ impl AppState {
             .unwrap_or_else(|| "unavailable".into());
         let ff_ver = self
             .tools
-            .ffmpeg_version
-            .clone()
+            .ffmpeg
+            .as_deref()
+            .and_then(ffmpeg_worker::discovery::ffmpeg_version)
             .unwrap_or_else(|| "missing".into());
         let hw = if self.available_hw_encoders.is_empty() {
             "none detected".into()
@@ -2031,7 +2179,8 @@ impl AppState {
             None => "none".into(),
         };
         format!(
-            "vide 0.1.0\nOS: {} ({})\nPlayback: {}\nActive hwdec: {}\nVideo codec: {} ({}x{})\nAudio codec: {}\nFFmpeg: {}\nHW encoders: {}\nFrame index: {}\n",
+            "vide {}\nOS: {} ({})\nPlayback: {}\nActive hwdec: {}\nVideo codec: {} ({}x{})\nAudio codec: {}\nFFmpeg: {}\nHW encoders: {}\nFrame index: {}\n",
+            env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
             mpv_ver,
@@ -2078,6 +2227,26 @@ impl AppState {
             self.flash_osd(format!("SUBTITLES  {label}"));
         }
     }
+}
+
+/// Playback position (seconds, as mpv reports it) of frame `i`.
+pub fn pb_secs(idx: &FrameIndex, i: usize, origin_us: i64) -> Option<f64> {
+    Some((idx.timestamp(i)?.to_micros() - origin_us) as f64 / 1_000_000.0)
+}
+
+/// Playback position of the exclusive end of frame `i`.
+pub fn pb_end_secs(idx: &FrameIndex, i: usize, origin_us: i64) -> Option<f64> {
+    Some((idx.exclusive_end(i)?.to_micros() - origin_us) as f64 / 1_000_000.0)
+}
+
+/// Playback micros of frame `i`, for display.
+pub fn pb_micros(idx: &FrameIndex, i: usize, origin_us: i64) -> Option<i64> {
+    Some(idx.timestamp(i)?.to_micros() - origin_us)
+}
+
+/// Frame nearest to a playback position in seconds.
+pub fn frame_at(idx: &FrameIndex, secs: f64, origin_us: i64) -> Option<usize> {
+    idx.nearest_index_for_micros((secs * 1_000_000.0).round() as i64 + origin_us)
 }
 
 #[inline]
@@ -2129,4 +2298,58 @@ fn enforce_extension_for_container(path: &Path, expected_ext: &str) -> PathBuf {
     os.push(".");
     os.push(&expected);
     PathBuf::from(os)
+}
+
+#[cfg(test)]
+mod playback_origin_tests {
+    use super::*;
+    use media_core::{FrameEntry, Rational};
+
+    /// MPEG-TS clip: 30 fps, first frame at raw PTS 1.4667 s, container start 1.4433 s (audio
+    /// starts first). mpv (`rebase-start-time`) shows time-pos 0 at the container start.
+    fn ts_index() -> FrameIndex {
+        let tb = Rational::new(1, 90_000).unwrap();
+        let entries = (0..60)
+            .map(|i| FrameEntry {
+                pts: 132_000 + i * 3_000,
+                duration: Some(3_000),
+                keyframe: i % 30 == 0,
+                size: 1000,
+            })
+            .collect();
+        FrameIndex {
+            time_base: tb,
+            start_time: Some(132_000),
+            entries,
+            has_reordering: true,
+            reliable: true,
+            version: 2,
+        }
+    }
+
+    const ORIGIN_US: i64 = 1_443_444;
+
+    #[test]
+    fn frame_times_are_relative_to_the_container_start() {
+        let idx = ts_index();
+        // Frame 0 is 23.2 ms after the container start, not 1.47 s in.
+        let t0 = pb_secs(&idx, 0, ORIGIN_US).unwrap();
+        assert!((t0 - 0.023_223).abs() < 1e-6, "{t0}");
+        let t30 = pb_secs(&idx, 30, ORIGIN_US).unwrap();
+        assert!((t30 - 1.023_223).abs() < 1e-6, "{t30}");
+        assert_eq!(pb_micros(&idx, 30, ORIGIN_US), Some(1_023_223));
+        let end = pb_end_secs(&idx, 59, ORIGIN_US).unwrap();
+        assert!((end - 2.023_223).abs() < 1e-6, "{end}");
+    }
+
+    #[test]
+    fn playback_position_maps_back_to_the_same_frame() {
+        let idx = ts_index();
+        for i in [0, 1, 29, 30, 59] {
+            let secs = pb_secs(&idx, i, ORIGIN_US).unwrap();
+            assert_eq!(frame_at(&idx, secs, ORIGIN_US), Some(i));
+        }
+        // Without the origin, an mpv position of 1.0233 s (frame 30) would resolve to frame 0.
+        assert_eq!(frame_at(&idx, 1.023_223, 0), Some(0));
+    }
 }
