@@ -401,7 +401,7 @@ fn plan_export_inner(
             None => "Original".into(),
         };
         let ui_label = format!(
-            "GIF · {} fps · {} · {} colors",
+            "GIF / {} fps / {} / {} colors",
             options.gif.fps, width_str, options.gif.max_colors
         );
         let est_bytes = estimate_gif_output_bytes(probe, clip_secs, &options.gif);
@@ -509,11 +509,11 @@ fn plan_export_inner(
             estimated_size_bytes: est_bytes,
             ui_label: if dolby_vision {
                 format!(
-                    "CONSTANT QUALITY · {} · {reason} · DOLBY VISION NOT KEPT",
+                    "CONSTANT QUALITY / {} / {reason} / DOLBY VISION NOT KEPT",
                     rate_label(&enc_args)
                 )
             } else {
-                format!("CONSTANT QUALITY · {} · {reason}", rate_label(&enc_args))
+                format!("CONSTANT QUALITY / {} / {reason}", rate_label(&enc_args))
             },
             probe: probe.cloned(),
             verify_seek_us,
@@ -647,7 +647,7 @@ fn plan_export_inner(
                 expected_frame_count: out_idx + 1 - in_idx,
                 expected_duration_us: (pts_n - pts_i).max(0),
                 estimated_size_bytes: est_bytes,
-                ui_label: "EXACT CUT · EDIT LIST · NO RE-ENCODE".into(),
+                ui_label: "EXACT CUT / EDIT LIST / NO RE-ENCODE".into(),
                 probe: probe.cloned(),
                 verify_seek_us,
                 edit_list: Some((in_idx - k0, out_idx + 1 - in_idx)),
@@ -780,7 +780,7 @@ fn plan_export_inner(
                 expected_frame_count: out_excl - in_idx,
                 expected_duration_us: (pts_n - pts_i).max(0),
                 estimated_size_bytes: est_bytes,
-                ui_label: format!("SMART RENDER · CRF {NATIVE_X264_CRF} EDGES · COPY MIDDLE"),
+                ui_label: format!("SMART RENDER / CRF {NATIVE_X264_CRF} EDGES / COPY MIDDLE"),
                 probe: probe.cloned(),
             verify_seek_us,
             edit_list: None,

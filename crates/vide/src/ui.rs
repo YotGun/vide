@@ -447,7 +447,7 @@ fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     let meta_txt = if state.loading_from_landing {
                         "LOADING VIDEO FRAME…"
                     } else {
-                        "MP4 · MKV · MOV · WEBM · GIF EXPORT"
+                        "MP4 / MKV / MOV / WEBM / GIF EXPORT"
                     };
                     let meta_col = if state.loading_from_landing {
                         INK_PRIMARY
@@ -1541,7 +1541,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     );
     rx = trim_rect.min.x;
     let trim_tip = if state.indexing_in_progress {
-        "TRIM  [T] · INDEXING…"
+        "TRIM  [T] / INDEXING…"
     } else {
         "TRIM & EXPORT  [T]"
     };
@@ -2709,7 +2709,7 @@ fn draw_active_popover(
                                 state.snapshot.video_codec.to_uppercase()
                             };
                             format!(
-                                "{}×{} · {} ({})",
+                                "{}×{} / {} ({})",
                                 state.snapshot.video_width,
                                 state.snapshot.video_height,
                                 codec,
@@ -2948,7 +2948,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                 let video_spec =
                                     match plan.probe.as_ref().and_then(|p| p.video.as_ref()) {
                                         Some(v) => format!(
-                                            "{}×{} · {}",
+                                            "{}×{} / {}",
                                             v.width,
                                             v.height,
                                             v.codec_name.to_uppercase()
@@ -2967,7 +2967,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                         .map(|s| &s.action)
                                     {
                                         Some(StreamAction::Copy) => {
-                                            format!("{} · COPY", a.codec_name.to_uppercase())
+                                            format!("{} / COPY", a.codec_name.to_uppercase())
                                         }
                                         Some(StreamAction::Reencode { encoder })
                                             if encoder.contains("opus") =>
@@ -3144,7 +3144,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                         Some(p) if !p.speed.is_empty() => (
                             p.fraction,
                             format!(
-                                "{}  {:.0}%  ·  {}",
+                                "{}  {:.0}%  /  {}",
                                 p.stage.to_uppercase(),
                                 p.fraction * 100.0,
                                 p.speed

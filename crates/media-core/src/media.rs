@@ -155,7 +155,7 @@ impl TrackInfo {
         if parts.is_empty() {
             format!("Track {}", self.id)
         } else {
-            parts.join(" · ")
+            parts.join(" / ")
         }
     }
 }

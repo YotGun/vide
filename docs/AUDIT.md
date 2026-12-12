@@ -14,7 +14,7 @@ recordings and rotated phone video.
 What was run: the release build passes, all 22 tests pass, and clippy reports 66 warnings. The
 ffmpeg, mpv and Apple AVFoundation experiments are described in the findings below.
 
-Legend: **[verified]** reproduced by experiment · **[code]** found by reading the code, not reproduced.
+Legend: **[verified]** reproduced by experiment / **[code]** found by reading the code, not reproduced.
 
 ---
 
