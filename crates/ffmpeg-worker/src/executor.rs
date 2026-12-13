@@ -892,17 +892,15 @@ fn run_smart_inner(
                                 // Encode the frames as stored, like the copied middle; the
                                 // display rotation is restored once on the final mux.
                                 "-noautorotate".into(),
-                                "-ss".into(),
-                                input_seek_arg(plan, seg.keyframe_seek_us.min(seg.seek_us)),
-                                "-i".into(),
-                                safe_input_arg(input),
-                                // Decode from the GOP keyframe and drop up to the IN frame (see ExportSegment).
-                                "-ss".into(),
-                                format_us_seconds(
-                                    seg.seek_us - seg.keyframe_seek_us.min(seg.seek_us),
-                                )
-                                .into(),
-                                "-an".into(),
+                            ];
+                            args.extend(video_seek_args(
+                                plan,
+                                input,
+                                seg.keyframe_seek_us.min(seg.seek_us),
+                                seg.seek_us,
+                            ));
+                            args.extend([
+                                OsString::from("-an"),
                                 "-sn".into(),
                                 "-map".into(),
                                 "0:v:0".into(),
@@ -912,7 +910,7 @@ fn run_smart_inner(
                                 count.to_string().into(),
                                 "-c:v".into(),
                                 enc.into(),
-                            ];
+                            ]);
                             for a in &plan.encoder_args {
                                 args.push(a.into());
                             }
@@ -946,11 +944,8 @@ fn run_smart_inner(
                                 input_seek_arg(plan, seg.seek_us + copy_seek_shift_us(plan)),
                                 "-i".into(),
                                 safe_input_arg(input),
-                                "-t".into(),
-                                format_us_seconds(
-                                    (seg.duration_us - copy_seek_shift_us(plan)).max(1),
-                                )
-                                .into(),
+                                // This segment is video-only. Limit by packet count alone:
+                                // a time limit can truncate TS with a nonzero start timestamp.
                                 "-an".into(),
                                 "-sn".into(),
                                 "-map".into(),
@@ -1238,6 +1233,37 @@ fn input_seek_arg(plan: &ExportPlan, raw_us: i64) -> OsString {
         .and_then(|p| p.start_time_us)
         .unwrap_or(0);
     format_us_seconds((raw_us - origin).max(0)).into()
+}
+
+/// Seek for video-only decoding. When audio is unmapped, FFmpeg 6 can rebase MPEG-TS
+/// against the video stream instead of the container. Keep raw timestamps for the output
+/// seek in that case. The input seek is always relative to the container start.
+pub(crate) fn video_seek_args(
+    plan: &ExportPlan,
+    input: &Path,
+    keyframe_us: i64,
+    target_us: i64,
+) -> Vec<OsString> {
+    let mut args = Vec::new();
+    let offset = if plan
+        .probe
+        .as_ref()
+        .is_some_and(|p| p.format_name == "mpegts")
+    {
+        args.push("-copyts".into());
+        target_us
+    } else {
+        target_us - keyframe_us
+    };
+    args.extend([
+        "-ss".into(),
+        input_seek_arg(plan, keyframe_us),
+        "-i".into(),
+        safe_input_arg(input),
+        "-ss".into(),
+        format_us_seconds(offset).into(),
+    ]);
+    args
 }
 
 /// FFmpeg's CLI moves an input `-ss` back by 3/23 s for demuxers that seek by DTS when a stream has B-frame delay, so a stream copy aimed at a keyframe lands one

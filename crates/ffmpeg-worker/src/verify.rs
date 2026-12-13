@@ -166,21 +166,19 @@ pub fn verify_export_frames(
             ));
         }
         // Every decoded frame must have one size (a spliced stream must not mix orientations).
-        if let Some(sizes) = distinct_decoded_sizes(ffprobe_path, output)
-            && sizes > 1
-        {
+        let sizes = distinct_decoded_sizes(ffprobe_path, output)
+            .ok_or("could not verify decoded frame dimensions")?;
+        if sizes > 1 {
             return Err("exported stream mixes frame sizes".into());
         }
     }
 
-    let origin = plan
-        .probe
-        .as_ref()
-        .and_then(|p| p.start_time_us)
-        .unwrap_or(0);
+    let source_frame = |keyframe_us, offset_us| {
+        decode_source_frame(ffmpeg_path, source, plan, keyframe_us, offset_us)
+    };
     let [(in_kf, in_off), (out_kf, out_off)] = plan.verify_seek_us;
-    let src_first = decode_source_frame(ffmpeg_path, source, in_kf - origin, in_off)?;
-    let src_last = decode_source_frame(ffmpeg_path, source, out_kf - origin, out_off)?;
+    let src_first = source_frame(in_kf, in_off)?;
+    let src_last = source_frame(out_kf, out_off)?;
     let out_first = decode_output_frame(ffmpeg_path, output, false)?;
     let out_last = decode_output_frame(ffmpeg_path, output, true)?;
 
@@ -218,7 +216,7 @@ pub fn verify_export_frames(
             output,
             (join + 90).min(plan.expected_frame_count),
         )?;
-        let src_join = decode_source_frame(ffmpeg_path, source, copy.keyframe_seek_us - origin, 0)?;
+        let src_join = source_frame(copy.keyframe_seek_us, 0)?;
         let out_join =
             decode_output_frame_n(ffmpeg_path, output, copy.start_frame - head.start_frame)?;
         let sim = normalized_similarity(&src_join, &out_join);
@@ -380,21 +378,22 @@ fn run_thumb(mut cmd: Command, what: &str) -> Result<Vec<u8>, String> {
     Ok(out.stdout[out.stdout.len() - want..].to_vec())
 }
 
-/// Source frame: seek to its GOP keyframe (start-relative µs), then decode `offset_us` further.
+/// Source frame: seek to its GOP keyframe (source PTS in µs), then decode `offset_us` further.
 fn decode_source_frame(
     ffmpeg_path: &Path,
     source: &Path,
+    plan: &ExportPlan,
     keyframe_us: i64,
     offset_us: i64,
 ) -> Result<Vec<u8>, String> {
-    let secs = |us: i64| format!("{}.{:06}", us.max(0) / 1_000_000, us.max(0) % 1_000_000);
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-ss"])
-        .arg(secs(keyframe_us))
-        .arg("-i")
-        .arg(safe_input_arg(source))
-        .arg("-ss")
-        .arg(secs(offset_us));
+    cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
+    cmd.args(crate::executor::video_seek_args(
+        plan,
+        source,
+        keyframe_us,
+        keyframe_us + offset_us,
+    ));
     run_thumb(cmd, "source frame")
 }
 
@@ -454,15 +453,31 @@ fn distinct_decoded_sizes(ffprobe_path: &Path, output: &Path) -> Option<usize> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut sizes: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    sizes.sort_unstable();
-    sizes.dedup();
-    Some(sizes.len())
+    if !out.status.success() {
+        return None;
+    }
+    decoded_size_count(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn decoded_size_count(csv: &str) -> Option<usize> {
+    // Older ffprobe versions append side data (e.g. H.264 SEI) to some frame rows.
+    // Only the first two CSV columns describe the dimensions.
+    let mut sizes = std::collections::HashSet::new();
+    for line in csv.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let mut fields = line.split(',');
+        let width = fields.next()?.parse::<u32>().ok()?;
+        let height = fields.next()?.parse::<u32>().ok()?;
+        sizes.insert((width, height));
+    }
+    (!sizes.is_empty()).then_some(sizes.len())
+}
+
+#[test]
+fn frame_dimensions_ignore_ffprobe_side_data() {
+    let csv = "320,180,H.26[45] User Data Unregistered SEI message\n\n320,180,\n320,180\n";
+    assert_eq!(decoded_size_count(""), None);
+    assert_eq!(decoded_size_count(csv), Some(1));
+    assert_eq!(decoded_size_count(&format!("{csv}180,320\n")), Some(2));
 }
 
 #[derive(Debug, Clone)]
