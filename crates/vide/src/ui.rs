@@ -978,8 +978,9 @@ fn draw_bottom_bar(
                 );
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| {
                     ui.set_clip_rect(bar_rect);
-                    ui.multiply_opacity(trim_a);
-                    draw_trim_bar_contents(ui, state, r, alpha);
+                    // Fade the entire trim UI once, including buttons with their own fill and text.
+                    ui.multiply_opacity(trim_a * alpha);
+                    draw_trim_bar_contents(ui, state, r);
                 });
             }
         });
@@ -1136,15 +1137,9 @@ fn draw_speed_badge(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: 
     }
 }
 
-fn paint_trim_spec(
-    painter: &egui::Painter,
-    origin: Pos2,
-    label: &str,
-    value: &str,
-    alpha: f32,
-) -> f32 {
-    let label_c = with_alpha(INK_FAINT, alpha);
-    let value_c = with_alpha(INK_PRIMARY, alpha);
+fn paint_trim_spec(painter: &egui::Painter, origin: Pos2, label: &str, value: &str) -> f32 {
+    let label_c = INK_FAINT;
+    let value_c = INK_PRIMARY;
     let label_g = painter.layout_no_wrap(label.to_string(), mono(T_LABEL), label_c);
     let value_g = painter.layout_no_wrap(value.to_string(), mono(T_CONTROL), value_c);
     painter.galley(
@@ -1777,7 +1772,7 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
 }
 
 /// ArtCraft FilmCraft-inspired inline Trim bar with precision ruler ticks & inverted white Export CTA.
-fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rect, alpha: f32) {
+fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rect) {
     let painter = ui.painter().clone();
     let pad_x = 18.0;
     let inner_x0 = bar_rect.min.x + pad_x;
@@ -1850,14 +1845,14 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
                     pos2(sep, row1.center().y - 5.0),
                     pos2(sep, row1.center().y + 5.0),
                 ],
-                Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha * 0.9)),
+                Stroke::new(1.0_f32, with_alpha(LINE_SOLID, 0.9)),
             );
             spec_x += 16.0;
         }
         if spec_x >= specs_right {
             break;
         }
-        spec_x += paint_trim_spec(&painter, pos2(spec_x, row1.center().y), label, value, alpha);
+        spec_x += paint_trim_spec(&painter, pos2(spec_x, row1.center().y), label, value);
     }
 
     if indexing {
@@ -1866,13 +1861,13 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
             Align2::RIGHT_CENTER,
             "INDEXING FRAMES…",
             mono(T_LABEL),
-            with_alpha(INK_MUTED, alpha),
+            INK_MUTED,
         );
     }
 
     // Row 2 (36px): Precision Sunken Trim Timeline (exact inner_x0..inner_x1 edges)
     let row2 = Rect::from_min_size(pos2(inner_x0, row1.max.y + 10.0), vec2(inner_w, 36.0));
-    draw_artcraft_trim_timeline(ui, state, row2, alpha);
+    draw_artcraft_trim_timeline(ui, state, row2);
 
     // Row 3: same center transport as playback. Marks on the left, speed + commit on the right.
     let ctx = ui.ctx().clone();
@@ -1914,14 +1909,14 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         state.set_trim_out_to_current();
     }
 
-    let back_resp = flat_icon_btn(ui, back_rect, "trim_step_b", alpha, false, |p, c, col| {
+    let back_resp = flat_icon_btn(ui, back_rect, "trim_step_b", 1.0, false, |p, c, col| {
         icons::paint_step_back(p, c, 12.0, col);
     });
     artcraft_hover_tip(&ctx, &back_resp, "trim_step_b", "PREVIOUS FRAME  [,]");
     if back_resp.clicked() {
         state.step_frame(StepDirection::Backward);
     }
-    let play_resp = flat_icon_btn(ui, play_rect, "trim_play", alpha, false, |p, c, col| {
+    let play_resp = flat_icon_btn(ui, play_rect, "trim_play", 1.0, false, |p, c, col| {
         if is_playing {
             icons::paint_pause(p, c, 16.0, col);
         } else {
@@ -1941,7 +1936,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     if play_resp.clicked() {
         state.toggle_play_pause();
     }
-    let fwd_resp = flat_icon_btn(ui, fwd_rect, "trim_step_f", alpha, false, |p, c, col| {
+    let fwd_resp = flat_icon_btn(ui, fwd_rect, "trim_step_f", 1.0, false, |p, c, col| {
         icons::paint_step_forward(p, c, 12.0, col);
     });
     artcraft_hover_tip(&ctx, &fwd_resp, "trim_step_f", "NEXT FRAME  [.]");
@@ -1952,9 +1947,9 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     let sep_x = (speed_rect.max.x + TRIM_SPEED_GAP * 0.5).round() + 0.5;
     painter.line_segment(
         [pos2(sep_x, cy - 7.0), pos2(sep_x, cy + 7.0)],
-        Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha)),
+        Stroke::new(1.0_f32, LINE_SOLID),
     );
-    draw_speed_badge(ui, state, speed_rect, alpha);
+    draw_speed_badge(ui, state, speed_rect, 1.0);
 
     if artcraft_secondary_btn_at(ui, done_rect, "trim_done", "DONE", true).clicked() {
         state.toggle_trim_mode();
@@ -1965,7 +1960,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     }
 }
 
-fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: f32) {
+fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Rect) {
     let handle_w = 11.0;
     let track_rect = Rect::from_min_max(
         pos2(rect.min.x, rect.center().y - 14.0),
@@ -1974,11 +1969,11 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     let painter = ui.painter();
 
     // Sunken #060607 technical well + crisp 1px border
-    painter.rect_filled(track_rect, 0.0, with_alpha(BG_SUNKEN, alpha));
+    painter.rect_filled(track_rect, 0.0, BG_SUNKEN);
     painter.rect_stroke(
         track_rect,
         0.0,
-        Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha)),
+        Stroke::new(1.0_f32, LINE_SOLID),
         StrokeKind::Inside,
     );
 
@@ -1996,7 +1991,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             ],
             Stroke::new(
                 1.0_f32,
-                with_alpha(if major { LINE_STRONG } else { LINE }, alpha * 0.75),
+                with_alpha(if major { LINE_STRONG } else { LINE }, 0.75),
             ),
         );
     }
@@ -2022,20 +2017,20 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         pos2(in_x, track_rect.min.y),
         pos2(out_x.max(in_x + 2.0), track_rect.max.y),
     );
-    painter.rect_filled(sel_rect, 0.0, with_alpha(ACCENT, alpha * 0.30));
+    painter.rect_filled(sel_rect, 0.0, with_alpha(ACCENT, 0.30));
     painter.line_segment(
         [
             pos2(in_x, track_rect.min.y + 1.0),
             pos2(out_x, track_rect.min.y + 1.0),
         ],
-        Stroke::new(2.0_f32, with_alpha(ACCENT, alpha)),
+        Stroke::new(2.0_f32, ACCENT),
     );
     painter.line_segment(
         [
             pos2(in_x, track_rect.max.y - 1.0),
             pos2(out_x, track_rect.max.y - 1.0),
         ],
-        Stroke::new(2.0_f32, with_alpha(ACCENT, alpha)),
+        Stroke::new(2.0_f32, ACCENT),
     );
 
     // Track body scrub — handle BEFORE painting playhead so clicks land on the exact same frame!
@@ -2124,7 +2119,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             pos2(play_x, track_rect.min.y - 3.0),
             pos2(play_x, track_rect.max.y + 3.0),
         ],
-        Stroke::new(1.8_f32, with_alpha(INK_STRONG, alpha)),
+        Stroke::new(1.8_f32, INK_STRONG),
     );
 
     // Keep handles separable even when IN and OUT sit very close together!
@@ -2159,13 +2154,13 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     } else {
         INVERT_BG
     };
-    painter.rect_filled(in_handle, 0.0, with_alpha(in_col, alpha));
+    painter.rect_filled(in_handle, 0.0, in_col);
     painter.line_segment(
         [
             pos2(in_handle.center().x, in_handle.min.y + 8.0),
             pos2(in_handle.center().x, in_handle.max.y - 8.0),
         ],
-        Stroke::new(1.5_f32, with_alpha(INVERT_FG, alpha)),
+        Stroke::new(1.5_f32, INVERT_FG),
     );
     if in_resp.drag_started() {
         let x = in_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(in_cx);
@@ -2231,13 +2226,13 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     } else {
         INVERT_BG
     };
-    painter.rect_filled(out_handle, 0.0, with_alpha(out_col, alpha));
+    painter.rect_filled(out_handle, 0.0, out_col);
     painter.line_segment(
         [
             pos2(out_handle.center().x, out_handle.min.y + 8.0),
             pos2(out_handle.center().x, out_handle.max.y - 8.0),
         ],
-        Stroke::new(1.5_f32, with_alpha(INVERT_FG, alpha)),
+        Stroke::new(1.5_f32, INVERT_FG),
     );
     if out_resp.drag_started() {
         let x = out_resp

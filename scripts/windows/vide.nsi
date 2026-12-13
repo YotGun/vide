@@ -16,6 +16,7 @@ BrandingText "vide ${VERSION}"
 !define MUI_UNICON "${ICON}"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\vide"
 !define PROGID "vide.Video"
+!define CAPABILITIES "Software\vide\Capabilities"
 
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -34,6 +35,7 @@ VIAddVersionKey "LegalCopyright" "GPL-2.0-or-later"
 
 ; Registers "Open with vide" for one extension.
 !macro AssocExt EXT
+  WriteRegStr HKCU "${CAPABILITIES}\FileAssociations" ".${EXT}" "${PROGID}"
   WriteRegStr HKCU "Software\Classes\.${EXT}\OpenWithProgids" "${PROGID}" ""
   WriteRegStr HKCU "Software\Classes\Applications\vide.exe\SupportedTypes" ".${EXT}" ""
 !macroend
@@ -66,6 +68,14 @@ Section "vide"
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 
+  ; Advertise supported formats in Default Apps without changing the user's defaults.
+  WriteRegStr HKCU "Software\RegisteredApplications" "vide" "${CAPABILITIES}"
+  WriteRegStr HKCU "${CAPABILITIES}" "ApplicationName" "vide"
+  WriteRegStr HKCU "${CAPABILITIES}" "ApplicationDescription" "Media player with frame-by-frame video trimming"
+  WriteRegStr HKCU "${CAPABILITIES}" "ApplicationIcon" "$INSTDIR\vide.exe,0"
+  WriteRegStr HKCU "Software\Classes\Applications\vide.exe" "FriendlyAppName" "vide"
+  WriteRegStr HKCU "Software\Classes\${PROGID}\Application" "ApplicationName" "vide"
+  WriteRegStr HKCU "Software\Classes\${PROGID}\Application" "ApplicationIcon" "$INSTDIR\vide.exe,0"
   WriteRegStr HKCU "Software\Classes\${PROGID}" "" "vide Video"
   WriteRegStr HKCU "Software\Classes\${PROGID}\DefaultIcon" "" "$INSTDIR\vide.exe,0"
   WriteRegStr HKCU "Software\Classes\${PROGID}\shell\open\command" "" '"$INSTDIR\vide.exe" "%1"'
@@ -124,6 +134,7 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Classes\${PROGID}"
   DeleteRegKey HKCU "Software\Classes\Applications\vide.exe"
   DeleteRegKey HKCU "${UNINST_KEY}"
+  DeleteRegValue HKCU "Software\RegisteredApplications" "vide"
   DeleteRegKey HKCU "Software\vide"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd

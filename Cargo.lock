@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "ffmpeg-worker"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "media-core",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "media-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "serde",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "media-index"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "media-core",
  "serde",
@@ -1599,7 +1599,7 @@ dependencies = [
 
 [[package]]
 name = "media-library"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "directories",
  "media-core",
@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "navigation"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "notify",
@@ -2186,7 +2186,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "playback-mpv"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "ffmpeg-worker",
@@ -3276,7 +3276,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vide"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "egui",
