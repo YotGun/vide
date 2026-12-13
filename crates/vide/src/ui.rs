@@ -539,7 +539,7 @@ fn landing_content(
         }
         painter.line_segment(
             [open.left_top(), open.right_top()],
-            Stroke::new(1.0, LINE_SOLID),
+            Stroke::new(1.0_f32, LINE_SOLID),
         );
 
         if let Some(message) = message {
@@ -556,7 +556,7 @@ fn landing_content(
             let (hdr, _) = ui.allocate_exact_size(vec2(width, LANDING_ROW_H), Sense::hover());
             painter.line_segment(
                 [hdr.left_top(), hdr.right_top()],
-                Stroke::new(1.0, LINE_SOLID),
+                Stroke::new(1.0_f32, LINE_SOLID),
             );
             painter.text(
                 pos2(hdr.min.x + LANDING_PAD, hdr.center().y),
@@ -584,7 +584,7 @@ fn landing_content(
             ui.painter().rect_stroke(
                 clr_rect,
                 0.0,
-                Stroke::new(1.0, lerp_color(LINE_SOLID, INVERT_BG, clr_ht)),
+                Stroke::new(1.0_f32, lerp_color(LINE_SOLID, INVERT_BG, clr_ht)),
                 StrokeKind::Inside,
             );
             ui.painter().text(
@@ -613,7 +613,7 @@ fn landing_content(
         }
     });
 
-    painter.rect_stroke(panel, 0.0, Stroke::new(1.0, LINE_SOLID), StrokeKind::Inside);
+    painter.rect_stroke(panel, 0.0, Stroke::new(1.0_f32, LINE_SOLID), StrokeKind::Inside);
     action
 }
 
