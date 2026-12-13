@@ -161,6 +161,7 @@ pub struct AppState {
 
     // Trim mode state (always resets from start to finish on new file or re-entering Trim)
     pub trim_mode: bool,
+    pub trim_time_edits: [Option<String>; 2],
     pub trim_in_idx: usize,
     pub trim_out_idx: usize,
     /// False until the frame index has placed the handles. Drawing treats this as the whole clip.
@@ -372,6 +373,7 @@ impl AppState {
             pending_aspect_fit: None,
             aspect_lock_changed: false,
             trim_mode: false,
+            trim_time_edits: [None, None],
             trim_in_idx: 0,
             trim_out_idx: 0,
             trim_bounds_set: false,
@@ -527,6 +529,7 @@ impl AppState {
         self.current_frame_idx = 0;
         self.playback_origin_us = 0;
         self.trim_mode = false;
+        self.trim_time_edits = [None, None];
         self.trim_in_idx = 0;
         self.trim_out_idx = 0;
         self.trim_bounds_set = false;
@@ -699,16 +702,6 @@ impl AppState {
         if new_stem.is_empty() {
             return;
         }
-        let illegal = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-        if new_stem
-            .chars()
-            .any(|c| illegal.contains(&c) || c.is_control())
-            || new_stem.ends_with('.')
-        {
-            self.show_toast("INVALID FILENAME CHARACTERS".into(), true, None);
-            return;
-        }
-
         let old_stem = old_path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -722,6 +715,10 @@ impl AppState {
             Some(ext) if !ext.is_empty() => format!("{new_stem}.{ext}"),
             _ => new_stem.clone(),
         };
+        if let Err(message) = crate::fsutil::validate_filename(&new_filename, std::env::consts::OS) {
+            self.show_toast(message.into(), true, None);
+            return;
+        }
         let new_path = ffmpeg_worker::clean_display_path(&parent.join(&new_filename));
 
         let exists_toast = format!("FILE ALREADY EXISTS: {}", new_filename.to_uppercase());
@@ -730,6 +727,16 @@ impl AppState {
         if let Err(first_err) = crate::fsutil::rename_no_replace(&old_path, &new_path) {
             if first_err.kind() == std::io::ErrorKind::AlreadyExists {
                 self.show_toast(exists_toast, true, None);
+                return;
+            }
+            if crate::fsutil::name_too_long(&first_err) {
+                self.show_toast(crate::fsutil::NAME_TOO_LONG.into(), true, None);
+                return;
+            }
+            // Only Windows access, sharing and lock failures can benefit from
+            // releasing the player's file handle. Keep playing on other errors.
+            if !cfg!(windows) || !matches!(first_err.raw_os_error(), Some(5 | 32 | 33)) {
+                self.show_toast(format!("RENAME FAILED: {first_err}"), true, None);
                 return;
             }
             // On Windows, libmpv may hold the file open without delete sharing: stop playback,
@@ -901,6 +908,35 @@ impl AppState {
         });
     }
 
+    /// Saved settings and backend events stay in mpv units so upgrading keeps
+    /// the same output level. Only the controls use linear amplitude below 100%.
+    pub fn volume_percent(&self) -> f64 {
+        let v = self.snapshot.volume;
+        if v < 100.0 {
+            100.0 * (v / 100.0).powi(3)
+        } else {
+            v
+        }
+    }
+
+    pub fn set_volume_percent(&mut self, percent: f64) {
+        let percent = percent.clamp(0.0, 150.0);
+        let mpv = if percent < 100.0 {
+            100.0 * (percent / 100.0).cbrt()
+        } else {
+            percent
+        };
+        self.send_cmd(PlaybackCommand::SetVolume(mpv));
+    }
+
+    pub fn adjust_volume(&mut self, delta: f64) {
+        if self.snapshot.muted && delta > 0.0 {
+            self.send_cmd(PlaybackCommand::SetMute(false));
+        }
+        self.set_volume_percent(self.volume_percent() + delta);
+        self.poke_hud();
+    }
+
     pub fn send_cmd(&mut self, cmd: PlaybackCommand) {
         let mut persist_audio = false;
         match &cmd {
@@ -1066,7 +1102,9 @@ impl AppState {
             if let Some(b) = &self.backend {
                 b.set_scrubbing_fast_mode(true);
             }
-            self.last_scrub_target = self.display_position_secs();
+            let cur = self.display_position_secs();
+            self.scrub_preview_secs = cur;
+            self.last_scrub_target = cur;
             self.last_scrub_instant = Instant::now();
             self.scrub_refine_at = None;
         }
@@ -1251,6 +1289,7 @@ impl AppState {
             return;
         }
         self.trim_mode = !self.trim_mode;
+        self.trim_time_edits = [None, None];
         self.ui_manually_hidden = false;
         self.hide_click_pos = None;
         if self.trim_mode {
@@ -1262,6 +1301,33 @@ impl AppState {
             self.reset_trim_bounds();
         }
         self.poke_hud();
+    }
+
+    pub fn commit_trim_time(&mut self, is_out: bool, text: &str) {
+        let Some(idx) = &self.current_index else {
+            return;
+        };
+        let other = if is_out {
+            self.trim_in_idx
+        } else {
+            self.trim_out_idx
+        };
+        let frame = match trim_time_frame(idx, self.playback_origin_us, text, is_out, other) {
+            Ok(frame) => frame,
+            Err(message) => {
+                self.show_toast(message.into(), true, None);
+                return;
+            }
+        };
+        if is_out {
+            self.trim_out_idx = frame;
+        } else {
+            self.trim_in_idx = frame;
+        }
+        self.trim_bounds_set = true;
+        self.recompute_export_plan();
+        self.send_cmd(PlaybackCommand::Pause);
+        self.seek_to_frame(frame, SeekMode::Accurate);
     }
 
     pub fn set_trim_in_to_current(&mut self) {
@@ -1579,20 +1645,6 @@ impl AppState {
     }
 
     pub fn poll(&mut self) {
-        // Release playhead display lock once mpv finishes seeking and catches up (or safety timeout)
-        if let Some((target, since)) = self.seek_display_lock {
-            let elapsed = since.elapsed();
-            let mpv_seeking = self.backend.as_ref().is_some_and(|b| b.is_seek_in_flight())
-                || self.snapshot.state == PlaybackState::Seeking
-                || self.scrub_refine_at.is_some();
-            let caught_up = !mpv_seeking
-                && elapsed >= Duration::from_millis(35)
-                && (self.snapshot.position_secs - target).abs() < 0.35;
-            if caught_up || elapsed >= Duration::from_millis(450) {
-                self.seek_display_lock = None;
-            }
-        }
-
         // Fire deferred exact-frame scrub refine if user steadied pointer
         if let Some(at) = self.scrub_refine_at
             && Instant::now() >= at
@@ -1666,9 +1718,32 @@ impl AppState {
             }
         }
 
+        // Release playhead display lock once mpv finishes seeking and catches up (or safety timeout).
+        // Evaluated AFTER reading the latest backend position so a stale pre-seek timestamp
+        // cannot unlock the playhead for a split second.
+        if let Some((target, since)) = self.seek_display_lock {
+            let elapsed = since.elapsed();
+            let mpv_seeking = self.backend.as_ref().is_some_and(|b| b.is_seek_in_flight())
+                || self.snapshot.state == PlaybackState::Seeking
+                || self.scrub_refine_at.is_some();
+            let dist = (self.snapshot.position_secs - target).abs();
+            let caught_up = !mpv_seeking
+                && elapsed >= Duration::from_millis(35)
+                && (dist < 0.08 || (elapsed >= Duration::from_millis(250) && dist < 0.35));
+            let timeout = if mpv_seeking {
+                Duration::from_millis(750)
+            } else {
+                Duration::from_millis(450)
+            };
+            if caught_up || elapsed >= timeout {
+                self.seek_display_lock = None;
+            }
+        }
+
         if self.is_audio_only() {
             // Audio has no frame bounds or aspect ratio, even after switching from video.
             self.trim_mode = false;
+            self.trim_time_edits = [None, None];
             if self.last_fitted_dims != (0, 0) {
                 self.last_fitted_dims = (0, 0);
                 self.pending_aspect_fit = None;
@@ -1985,6 +2060,7 @@ impl AppState {
         // With the cursor outside the window the HUD hides, paused or not, unless something in
         // it is in use (an open menu, the title editor, the export sheet, a drag).
         let in_use_outside = self.snapshot.path.is_none()
+            || self.trim_time_edits.iter().any(Option::is_some)
             || self.editing_title
             || self.delete_confirm_open
             || self.save_sheet_open
@@ -2321,6 +2397,7 @@ impl AppState {
     fn return_to_main_menu(&mut self) {
         self.index_cancel.store(true, Ordering::Relaxed);
         self.trim_mode = false;
+        self.trim_time_edits = [None, None];
         self.save_sheet_open = false;
         self.active_popover = ActivePopover::None;
         self.editing_title = false;
@@ -2538,6 +2615,64 @@ pub fn pb_micros(idx: &FrameIndex, i: usize, origin_us: i64) -> Option<i64> {
     Some(idx.timestamp(i)?.to_micros() - origin_us)
 }
 
+/// Accept seconds, M:SS or H:MM:SS, with optional millisecond precision.
+fn parse_trim_millis(text: &str) -> Option<i64> {
+    let number = |s: &str| {
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<i64>().ok()
+        } else {
+            None
+        }
+    };
+    let (whole, ms) = match text.trim().split_once('.') {
+        Some((whole, frac)) if (1..=3).contains(&frac.len()) => {
+            (whole, number(frac)? * 10_i64.pow(3 - frac.len() as u32))
+        }
+        Some(_) => return None,
+        None => (text.trim(), 0),
+    };
+    let mut parts = whole.split(':');
+    let mut seconds = number(parts.next()?)?;
+    for (i, part) in parts.enumerate() {
+        let n = number(part)?;
+        if i >= 2 || n >= 60 {
+            return None;
+        }
+        seconds = seconds.checked_mul(60)?.checked_add(n)?;
+    }
+    seconds.checked_mul(1000)?.checked_add(ms)
+}
+
+fn trim_time_frame(
+    idx: &FrameIndex,
+    origin: i64,
+    text: &str,
+    is_out: bool,
+    other: usize,
+) -> Result<usize, &'static str> {
+    let ms = parse_trim_millis(text).ok_or("Use seconds or HH:MM:SS.mmm")?;
+    let outside = "Time is outside the video";
+    let last = idx.len().checked_sub(1).ok_or(outside)?;
+    let end = idx.exclusive_end(last).ok_or(outside)?.to_micros() - origin;
+    let us = ms.checked_mul(1000).ok_or(outside)?;
+    if us >= end {
+        return Err(outside);
+    }
+    // Compare at display precision before snapping so crossed times cannot
+    // silently collapse to a single frame. Equal endpoints keep one frame.
+    let other_ms = (pb_micros(idx, other, origin).ok_or(outside)? + 500) / 1000;
+    if (is_out && ms < other_ms) || (!is_out && ms > other_ms) {
+        return Err("OUT cannot be earlier than IN");
+    }
+    let frame = idx
+        .nearest_index_for_micros(us.checked_add(origin).ok_or(outside)?)
+        .ok_or(outside)?;
+    if (is_out && frame < other) || (!is_out && frame > other) {
+        return Err("OUT cannot be earlier than IN");
+    }
+    Ok(frame)
+}
+
 /// Frame nearest to a playback position in seconds.
 pub fn frame_at(idx: &FrameIndex, secs: f64, origin_us: i64) -> Option<usize> {
     idx.nearest_index_for_micros((secs * 1_000_000.0).round() as i64 + origin_us)
@@ -2622,6 +2757,34 @@ mod playback_origin_tests {
     }
 
     const ORIGIN_US: i64 = 1_443_444;
+
+    #[test]
+    fn typed_trim_times_validate_before_snapping() {
+        let idx = ts_index();
+        let resolve = |text, out| trim_time_frame(&idx, ORIGIN_US, text, out, 30);
+        assert_eq!(parse_trim_millis("1:02:03.4"), Some(3_723_400));
+        assert_eq!(parse_trim_millis("2:03.04"), Some(123_040));
+        for invalid in [
+            "",
+            "-1",
+            "NaN",
+            "1:60",
+            "0:60:00",
+            "0::2",
+            "1.0001",
+            "1.2.3",
+            "9223372036854775807",
+        ] {
+            assert_eq!(parse_trim_millis(invalid), None);
+        }
+        assert_eq!(resolve("00:00:01.023", true), Ok(30));
+        assert_eq!(resolve("1.023", false), Ok(30));
+        assert_eq!(resolve("0.5", false), Ok(14));
+        assert_eq!(resolve("2", true), Ok(59));
+        assert!(resolve("1.022", true).is_err());
+        assert!(resolve("1.024", false).is_err());
+        assert!(resolve("2.024", true).is_err());
+    }
 
     #[test]
     fn frame_times_are_relative_to_the_container_start() {

@@ -83,6 +83,72 @@ fn ease_hover(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+const SCRUBBER_TAU_CLICK: f32 = 0.045;
+const SCRUBBER_TAU_DRAG: f32 = 0.022;
+const SCRUBBER_EPS: f32 = 0.00025;
+
+/// Frame-rate-independent exponential ease-out for scrubbers, trim handles, and progress bars.
+/// Keeps requesting repaints until settled within `SCRUBBER_EPS`, then snaps cleanly to idle.
+fn smooth_scrubber(
+    ctx: &egui::Context,
+    id: Id,
+    target: f32,
+    tau_secs: f32,
+    reset: bool,
+) -> f32 {
+    let prev = ctx.data(|d| d.get_temp::<f32>(id));
+    let next = match prev {
+        Some(cur) if !reset => {
+            let diff = target - cur;
+            if diff.abs() <= SCRUBBER_EPS {
+                target
+            } else {
+                let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.033);
+                let step = 1.0 - (-dt / tau_secs.max(0.001)).exp();
+                let v = cur + diff * step;
+                if (target - v).abs() <= SCRUBBER_EPS {
+                    target
+                } else {
+                    ctx.request_repaint();
+                    v
+                }
+            }
+        }
+        _ => target,
+    };
+    ctx.data_mut(|d| d.insert_temp(id, next));
+    next
+}
+
+fn path_hash(path: Option<&std::path::Path>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish()
+}
+
+fn clear_trim_handle_anims(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<f32>(Id::new("trim_in_anim"));
+        d.remove::<f32>(Id::new("trim_out_anim"));
+    });
+}
+
+fn clear_timeline_scrubber_anims(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<f32>(Id::new("timeline_playhead_anim"));
+        d.remove::<f32>(Id::new("trim_in_anim"));
+        d.remove::<f32>(Id::new("trim_out_anim"));
+    });
+}
+
+fn clear_hud_scrubber_anims(ctx: &egui::Context) {
+    clear_timeline_scrubber_anims(ctx);
+    ctx.data_mut(|d| {
+        d.remove::<f32>(Id::new("osc_vol_anim"));
+    });
+}
+
 pub struct UiOutput {
     pub pointer_over_controls: bool,
     pub pointer_in_left_edge: bool,
@@ -255,7 +321,7 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
         egui::Area::new(Id::new("video_load_fade_veil"))
             .fixed_pos(screen.min)
             .interactable(false)
-            .order(Order::Middle)
+            .order(Order::Background)
             .show(ctx, |ui| {
                 ui.painter()
                     .rect_filled(screen, 0.0, with_alpha(BG_CANVAS, state.load_fade_alpha));
@@ -292,8 +358,12 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
     }
 
     // Dynamic-width ArtCraft bottom control bar (smoothly morphs between Playback & Trim!)
-    if video_active && state.hud_alpha > 0.01 && draw_bottom_bar(ctx, state, screen, pointer_pos) {
-        out.pointer_over_controls = true;
+    if video_active && state.hud_alpha > 0.01 {
+        if draw_bottom_bar(ctx, state, screen, pointer_pos) {
+            out.pointer_over_controls = true;
+        }
+    } else {
+        clear_hud_scrubber_anims(ctx);
     }
     dismiss_popover_on_bar_click(ctx, state);
 
@@ -320,6 +390,11 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
         if state.save_sheet_open {
             out.pointer_over_controls = true;
         }
+    } else {
+        ctx.data_mut(|d| {
+            d.remove::<f32>(Id::new("export_progress_anim"));
+            d.remove::<String>(Id::new("export_progress_label"));
+        });
     }
 
     // Toast or subtle ephemeral keyboard/wheel OSD pill (never overlap!)
@@ -647,7 +722,8 @@ fn draw_top_overlay(
 ) {
     egui::Area::new(Id::new("top_overlay"))
         .fixed_pos(screen.min)
-        .order(Order::Foreground)
+        .interactable(!state.save_sheet_open)
+        .order(Order::Middle)
         .show(ctx, |ui| {
             let painter = ui.painter();
 
@@ -796,7 +872,7 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
 
     egui::Area::new(Id::new("folder_edge_arrows"))
         .fixed_pos(screen.min)
-        .order(Order::Foreground)
+        .order(Order::Middle)
         .show(ctx, |ui| {
             let painter = ui.painter();
 
@@ -920,10 +996,6 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
     hovered_any
 }
 
-fn paint_artcraft_tooltip(painter: &egui::Painter, anchor: Pos2, text: &str, align: Align2) {
-    paint_artcraft_tooltip_alpha(painter, anchor, text, align, 1.0);
-}
-
 fn paint_artcraft_tooltip_alpha(
     painter: &egui::Painter,
     anchor: Pos2,
@@ -1023,18 +1095,35 @@ fn draw_bottom_bar(
     let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * trim_anim;
     let bottom_margin = S_LG;
 
-    let bar_rect = Rect::from_min_size(
+    // Same 8px travel as the previous/next arrows, aimed down as the bar fades.
+    // Hover uses the docked rect so the sliding bar cannot catch the cursor in
+    // the bottom margin and bounce back up.
+    let slide = (1.0 - alpha) * 8.0;
+    let rest_rect = Rect::from_min_size(
         pos2(
             screen.center().x - bar_w * 0.5,
             screen.max.y - bar_h - bottom_margin,
         ),
         vec2(bar_w, bar_h),
     );
-    let is_hovered = pointer_pos.is_some_and(|p| bar_rect.expand(6.0).contains(p));
+    let bar_rect = rest_rect.translate(vec2(0.0, slide));
+    let is_hovered =
+        !state.save_sheet_open && pointer_pos.is_some_and(|p| rest_rect.expand(6.0).contains(p));
+
+    // Snap playhead/trim scrubbers when switching media files so a new file never
+    // slides from the previous file's position.
+    let cur_path_hash = path_hash(state.snapshot.path.as_deref());
+    let path_id = Id::new("scrubber_path_hash");
+    let prev_path_hash = ctx.data(|d| d.get_temp::<u64>(path_id));
+    if prev_path_hash != Some(cur_path_hash) {
+        clear_timeline_scrubber_anims(ctx);
+        ctx.data_mut(|d| d.insert_temp(path_id, cur_path_hash));
+    }
 
     egui::Area::new(Id::new("artcraft_bottom_bar"))
         .fixed_pos(bar_rect.min)
-        .order(Order::Foreground)
+        .interactable(!state.save_sheet_open)
+        .order(Order::Middle)
         .show(ctx, |ui| {
             let painter = ui.painter();
             painter.rect_filled(
@@ -1052,6 +1141,10 @@ fn draw_bottom_bar(
             // Cross-fade Playback bar <-> Trim bar smoothly inside the morphing container
             let normal_a = ((0.5 - trim_anim) / 0.5).clamp(0.0, 1.0);
             let trim_a = ((trim_anim - 0.5) / 0.5).clamp(0.0, 1.0);
+
+            if trim_a <= 0.01 {
+                clear_trim_handle_anims(ctx);
+            }
 
             if normal_a > 0.01 {
                 let shift_y = (1.0 - normal_a) * 4.0;
@@ -1233,23 +1326,132 @@ fn draw_speed_badge(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: 
     }
 }
 
-fn paint_trim_spec(painter: &egui::Painter, origin: Pos2, label: &str, value: &str) -> f32 {
-    let label_c = INK_FAINT;
-    let value_c = INK_PRIMARY;
-    let label_g = painter.layout_no_wrap(label.to_string(), mono(T_LABEL), label_c);
-    let value_g = painter.layout_no_wrap(value.to_string(), mono(T_CONTROL), value_c);
-    painter.galley(
-        pos2(origin.x, origin.y - label_g.size().y * 0.5),
-        label_g.clone(),
-        label_c,
-    );
+/// Keep the dim rule visible and sweep a highlight across it on hover or focus.
+fn underline_text(painter: &egui::Painter, ink: Rect, bottom: f32, progress: f32, alpha: f32) {
+    if !ink.is_positive() {
+        return;
+    }
+    let ppp = painter.ctx().pixels_per_point();
+    let y = (bottom * ppp).round() / ppp;
+    let left = (ink.left() * ppp).round() / ppp;
+    let right = (ink.right() * ppp).round() / ppp;
+    let mut line = Rect::from_min_max(pos2(left, y - 1.0 / ppp), pos2(right, y));
+    painter.rect_filled(line, 0.0, with_alpha(LINE_STRONG, alpha));
+    let width = ((right - left) * progress * ppp).round() / ppp;
+    if width > 0.0 {
+        line.set_width(width);
+        painter.rect_filled(line, 0.0, with_alpha(INK_PRIMARY, alpha));
+    }
+}
+
+fn trim_spec(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    origin: Pos2,
+    label: &str,
+    value: &str,
+    field: Option<usize>,
+) -> f32 {
+    let painter = ui.painter().clone();
+    let font = mono(T_CONTROL);
+    let label_g = painter.layout_no_wrap(label.to_string(), font.clone(), INK_FAINT);
+    let value_g = painter.layout_no_wrap(value.to_string(), font.clone(), INK_PRIMARY);
+    let y = origin.y - label_g.size().y * 0.5;
+    painter.galley(pos2(origin.x, y), label_g.clone(), INK_FAINT);
     let value_x = origin.x + label_g.size().x + 6.0;
-    painter.galley(
-        pos2(value_x, origin.y - value_g.size().y * 0.5),
-        value_g.clone(),
-        value_c,
+    let width = value_x - origin.x + value_g.size().x;
+    let Some(field) = field else {
+        painter.galley(pos2(value_x, y), value_g, INK_PRIMARY);
+        return width;
+    };
+
+    let id = Id::new(("trim_time", field));
+    let rect = Rect::from_min_size(
+        pos2(value_x, origin.y - 10.0),
+        vec2(value_g.size().x + 3.0, 20.0),
     );
-    label_g.size().x + 6.0 + value_g.size().x
+    let label_rect = Rect::from_min_max(pos2(origin.x, rect.top()), rect.left_bottom());
+    let label_resp = ui
+        .interact(label_rect, id.with("label"), Sense::click())
+        .on_hover_cursor(CursorIcon::Text);
+    let label_click = label_resp.clicked();
+    let draft = &mut state.trim_time_edits[field];
+    let mut text = draft.take().unwrap_or_else(|| value.to_owned());
+    let mut edit = ui
+        .allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                egui::TextEdit::singleline(&mut text)
+                    .id(id)
+                    .font(font)
+                    .frame(false)
+                    .margin(0.0)
+                    .text_color(INK_PRIMARY)
+                    .desired_width(rect.width())
+                    .vertical_align(Align::Center)
+                    .show(ui)
+            },
+        )
+        .inner;
+    if label_click {
+        edit.response.request_focus();
+    }
+    if label_click || edit.response.gained_focus() {
+        use egui::text::{CCursor, CCursorRange};
+        edit.state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new(text.chars().count()),
+        )));
+        edit.state.store(ui.ctx(), id);
+    }
+    let focused = edit.response.has_focus();
+    let progress = ease_hover(ui.ctx().animate_bool_with_time(
+        id.with("underline"),
+        focused || label_resp.hovered() || edit.response.hovered(),
+        ICON_HOVER_SECS,
+    ));
+    let ink = edit
+        .galley
+        .mesh_bounds
+        .translate(edit.galley_pos.to_vec2())
+        .intersect(edit.text_clip_rect);
+    underline_text(&painter, ink, rect.bottom(), progress, 1.0);
+    let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if cancel {
+        edit.response.surrender_focus();
+    } else if focused {
+        *draft = Some(text);
+    } else if edit.response.lost_focus() && text != value {
+        state.commit_trim_time(field == 1, &text);
+    }
+    width
+}
+
+/// Keep the final extension (including its dot) outside the rename target.
+fn split_playback_title(title: &str) -> (&str, &str) {
+    match std::path::Path::new(title).extension() {
+        Some(ext) if !ext.is_empty() => title.split_at(title.len() - ext.len() - 1),
+        _ => (title, ""),
+    }
+}
+
+/// Only shorten the painted label. The rename editor reads the original path.
+fn playback_title(painter: &egui::Painter, title: &str, max_width: f32) -> std::sync::Arc<egui::Galley> {
+    let layout = |text| painter.layout_no_wrap(text, mono(T_CONTROL), INK_PRIMARY);
+    let full = layout(title.to_owned());
+    if full.size().x <= max_width {
+        return full;
+    }
+    let available = max_width - layout("...".into()).size().x;
+    let prefix: String = full.rows[0]
+        .glyphs
+        .iter()
+        .take_while(|glyph| glyph.max_x() <= available)
+        .map(|glyph| glyph.chr)
+        .collect();
+    layout(format!("{}...", prefix.trim_end_matches([' ', '.'])))
 }
 
 fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rect, alpha: f32) {
@@ -1271,26 +1473,33 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let delete_slot = 26.0;
     let max_title_w = (inner_w - right_reserved - delete_slot).max(80.0);
 
+    let (stem, extension) = split_playback_title(&state.title_upper);
+    const EXTENSION_GAP: f32 = 2.0;
+    let suffix = painter.layout_no_wrap(extension.to_owned(), mono(T_CONTROL), INK_FAINT);
+    let ext_w = if extension.is_empty() {
+        0.0
+    } else {
+        (EXTENSION_GAP + suffix.size().x).min(max_title_w - 80.0)
+    };
+    let draw_suffix = |x: f32| {
+        if ext_w > 0.0 {
+            let clip = Rect::from_min_size(pos2(x, meta_row.top()), vec2(ext_w, meta_row.height()));
+            painter.with_clip_rect(clip).galley_with_override_text_color(
+                pos2(x + EXTENSION_GAP, meta_row.center().y - suffix.size().y * 0.5),
+                suffix.clone(),
+                with_alpha(INK_FAINT, alpha),
+            );
+        }
+    };
+    let label_width = ((inner_w * 0.5).min(300.0).min(max_title_w) - ext_w).max(80.0);
+    let galley = playback_title(&painter, stem, label_width);
+
     if state.editing_title || state.title_edit_alpha > 0.01 {
         let ta = state.title_edit_alpha.clamp(0.0, 1.0);
-        let ext_suffix = state
-            .snapshot
-            .path
-            .as_ref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .filter(|e| !e.is_empty())
-            .map(|e| format!(".{}", e.to_uppercase()))
-            .unwrap_or_default();
-        let ext_w = if ext_suffix.is_empty() {
-            0.0
-        } else {
-            (ext_suffix.len() as f32) * 7.0 + 8.0
-        };
-        let text_galley =
-            painter.layout_no_wrap(state.title_upper.clone(), mono(T_CONTROL), INK_PRIMARY);
-        let start_w = (text_galley.size().x + 12.0).clamp(80.0, (max_title_w - ext_w).max(80.0));
-        let full_w = (max_title_w - ext_w).clamp(start_w, 420.0);
+        // Bound the editor before measuring its animation start. Long names
+        // scroll inside the text field, including while the editor closes.
+        let full_w = (max_title_w - ext_w).clamp(80.0, 420.0);
+        let start_w = (galley.size().x + 12.0).clamp(80.0, full_w);
         let input_w = start_w + (full_w - start_w) * ta;
         let box_rect = Rect::from_min_size(
             pos2(meta_row.min.x, meta_row.min.y - 1.0),
@@ -1332,11 +1541,13 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
             // Smoothly settle title text back to left edge as edit box closes
             let title_clip =
                 Rect::from_min_size(meta_row.min, vec2(max_title_w, meta_row.height()));
-            painter.with_clip_rect(title_clip).text(
-                pos2(meta_row.min.x + 6.0 * ta, meta_row.center().y),
-                Align2::LEFT_CENTER,
-                &state.title_upper,
-                mono(T_CONTROL),
+            let pos = pos2(
+                meta_row.min.x + 6.0 * ta,
+                meta_row.center().y - galley.size().y * 0.5,
+            );
+            painter.with_clip_rect(title_clip).galley_with_override_text_color(
+                pos,
+                galley.clone(),
                 with_alpha(INK_PRIMARY, alpha),
             );
         }
@@ -1347,19 +1558,15 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
             Stroke::new(1.0_f32, with_alpha(ACCENT, alpha * ta)),
             StrokeKind::Inside,
         );
-        if state.editing_title && !ext_suffix.is_empty() {
-            painter.text(
-                pos2(box_rect.max.x + 5.0, meta_row.center().y),
-                Align2::LEFT_CENTER,
-                &ext_suffix,
-                mono(T_LABEL),
-                with_alpha(INK_FAINT, alpha * ta),
-            );
-        }
+        let label_end = meta_row.left() + galley.size().x;
+        let suffix_x = if state.editing_title {
+            box_rect.right()
+        } else {
+            egui::lerp(label_end..=box_rect.right(), ta)
+        };
+        draw_suffix(suffix_x);
     } else if !state.title_upper.is_empty() {
-        let galley =
-            painter.layout_no_wrap(state.title_upper.clone(), mono(T_CONTROL), INK_PRIMARY);
-        let hit_w = (galley.size().x + 6.0).min(max_title_w);
+        let hit_w = galley.size().x;
         let title_hit = Rect::from_min_size(meta_row.min, vec2(hit_w, meta_row.height()));
         let title_resp = ui
             .interact(title_hit, Id::new("osc_title_rename"), Sense::click())
@@ -1375,28 +1582,27 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
             with_alpha(INK_STRONG, alpha),
             title_ht,
         );
-        painter.with_clip_rect(title_clip).text(
-            pos2(meta_row.min.x, meta_row.center().y),
-            Align2::LEFT_CENTER,
-            &state.title_upper,
-            mono(T_CONTROL),
-            title_col,
-        );
-        if title_ht > 0.02 {
-            let uy = meta_row.max.y.round() - 0.5;
-            painter.line_segment(
-                [pos2(title_hit.min.x, uy), pos2(title_hit.max.x - 4.0, uy)],
-                Stroke::new(1.0_f32, with_alpha(LINE_STRONG, alpha * title_ht)),
-            );
-        }
+        let title_pos = pos2(meta_row.min.x, meta_row.center().y - galley.size().y * 0.5);
+        painter
+            .with_clip_rect(title_clip)
+            .galley_with_override_text_color(title_pos, galley.clone(), title_col);
+        // Include the full first and last character cells, even for narrow glyphs.
+        let title_bounds = galley
+            .rect
+            .union(galley.mesh_bounds)
+            .translate(title_pos.to_vec2())
+            .intersect(title_clip);
+        underline_text(&painter, title_bounds, meta_row.max.y, title_ht, alpha);
         artcraft_hover_tip(&ctx, &title_resp, "title_rename", "CLICK TO RENAME");
         if title_resp.clicked() {
             state.begin_title_edit();
         }
 
+        draw_suffix(title_hit.right());
+
         // Delete: icon button right after the title; turns red on hover and while confirming.
         let del_rect = Rect::from_center_size(
-            pos2(title_hit.max.x + 4.0 + 10.0, meta_row.center().y),
+            pos2(title_hit.right() + ext_w + 20.0, meta_row.center().y),
             vec2(20.0, 20.0),
         );
         let del_resp = ui
@@ -1459,10 +1665,10 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let back_rect = Rect::from_center_size(pos2(cx - 39.0, cy), vec2(H_BAR_BTN, H_BAR_BTN));
     let fwd_rect = Rect::from_center_size(pos2(cx + 39.0, cy), vec2(H_BAR_BTN, H_BAR_BTN));
 
-    let back_resp = flat_icon_btn(ui, back_rect, "osc_back", alpha, false, |p, c, col| {
-        icons::paint_skip_back(p, c, 13.0, col);
-    });
     let skip_secs = state.settings.skip_interval_secs.max(1);
+    let back_resp = flat_icon_btn(ui, back_rect, "osc_back", alpha, false, |p, c, col| {
+        icons::paint_time_jump(p, c, false, skip_secs, col);
+    });
     artcraft_hover_tip(&ctx, &back_resp, "osc_back", &format!("BACK {skip_secs}S"));
     if back_resp.clicked() {
         state.send_cmd(PlaybackCommand::SeekRelative {
@@ -1494,7 +1700,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     }
 
     let fwd_resp = flat_icon_btn(ui, fwd_rect, "osc_fwd", alpha, false, |p, c, col| {
-        icons::paint_skip_forward(p, c, 13.0, col);
+        icons::paint_time_jump(p, c, true, skip_secs, col);
     });
     artcraft_hover_tip(&ctx, &fwd_resp, "osc_fwd", &format!("FORWARD {skip_secs}S"));
     if fwd_resp.clicked() {
@@ -1510,7 +1716,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         vec2(H_BAR_BTN, H_BAR_BTN),
     );
     let mute_resp = flat_icon_btn(ui, vol_btn_rect, "osc_mute", alpha, false, |p, c, col| {
-        icons::paint_volume(p, c, 16.0, state.snapshot.muted, state.snapshot.volume, col);
+        icons::paint_volume(p, c, 16.0, state.snapshot.muted, state.volume_percent(), col);
     });
     artcraft_hover_tip(
         &ctx,
@@ -1541,14 +1747,35 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     } else {
         CursorIcon::PointingHand
     });
+    // Handle click/drag BEFORE painting so volume changes start gliding on the exact same frame.
+    if (vol_resp.drag_started() || vol_resp.dragged() || vol_resp.clicked())
+        && let Some(pos) = vol_resp.interact_pointer_pos()
+    {
+        let frac = ((pos.x - vol_track.min.x) / vol_track.width()).clamp(0.0, 1.0);
+        if state.snapshot.muted && frac > 0.0 {
+            state.send_cmd(PlaybackCommand::SetMute(false));
+        }
+        state.set_volume_percent(f64::from(frac) * 100.0);
+    }
     let vol_active = vol_resp.hovered() || vol_resp.dragged();
     let vol_ht =
         ease_hover(ctx.animate_bool_with_time(Id::new("osc_vol_ht"), vol_active, ICON_HOVER_SECS));
     let cur_vol_frac = if state.snapshot.muted {
         0.0
     } else {
-        (state.snapshot.volume / 100.0).clamp(0.0, 1.0) as f32
+        (state.volume_percent() / 100.0).clamp(0.0, 1.0) as f32
     };
+    let disp_vol_frac = smooth_scrubber(
+        &ctx,
+        Id::new("osc_vol_anim"),
+        cur_vol_frac,
+        if vol_dragged {
+            SCRUBBER_TAU_DRAG
+        } else {
+            SCRUBBER_TAU_CLICK
+        },
+        false,
+    );
     let vh = 2.5 + 1.5 * vol_ht;
     let vbar = Rect::from_min_size(
         pos2(vol_track.min.x, cy - vh * 0.5),
@@ -1556,42 +1783,35 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     );
     painter.rect_filled(vbar, 0.0, with_alpha(LINE_STRONG, alpha * 0.7));
     painter.rect_filled(
-        Rect::from_min_size(vbar.min, vec2(vbar.width() * cur_vol_frac, vh)),
+        Rect::from_min_size(vbar.min, vec2(vbar.width() * disp_vol_frac, vh)),
         0.0,
         with_alpha(INK_STRONG, alpha),
     );
-    let vx = vbar.min.x + vbar.width() * cur_vol_frac;
+    let vx = vbar.min.x + vbar.width() * disp_vol_frac;
     let needle_h = 9.0 + 4.0 * vol_ht;
     painter.rect_filled(
         Rect::from_center_size(pos2(vx, cy), vec2(3.0, needle_h)),
         0.0,
         with_alpha(INK_STRONG, alpha),
     );
-    if vol_ht > 0.02 {
+    let vol_tip_a = vol_ht * alpha;
+    if vol_tip_a > 0.02 {
         let vol_label = if state.snapshot.muted {
             "MUTE".to_string()
         } else {
-            format!("{}%", state.snapshot.volume.round() as i32)
+            format!("{}%", state.volume_percent().round() as i32)
         };
+        let tip_slide = (1.0 - vol_ht) * 3.0;
         paint_artcraft_tooltip_alpha(
             &painter,
             pos2(
                 vx.clamp(vbar.min.x + 14.0, vbar.max.x - 14.0),
-                vbar.min.y - 10.0,
+                vbar.min.y - 10.0 + tip_slide,
             ),
             &vol_label,
             Align2::CENTER_BOTTOM,
-            vol_ht,
+            vol_tip_a,
         );
-    }
-    if (vol_resp.clicked() || vol_resp.dragged())
-        && let Some(pos) = vol_resp.interact_pointer_pos()
-    {
-        let frac = ((pos.x - vbar.min.x) / vbar.width()).clamp(0.0, 1.0);
-        if state.snapshot.muted && frac > 0.01 {
-            state.send_cmd(PlaybackCommand::SetMute(false));
-        }
-        state.send_cmd(PlaybackCommand::SetVolume((frac * 100.0) as f64));
     }
 
     // --- Right utility controls (uniform 4px rhythm + subtle 1px hairline separator before Speed) ---
@@ -1821,7 +2041,22 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
     }
 
     let hovered = resp.hovered() || resp.dragged() || state.scrubbing_seek;
-    let ht = ctx.animate_bool_with_time(Id::new("osc_seek_ht"), hovered, HOVER_ANIM_SECS);
+    let ht = ease_hover(ctx.animate_bool_with_time(
+        Id::new("osc_seek_ht"),
+        hovered,
+        HOVER_ANIM_SECS,
+    ));
+    let disp_frac = smooth_scrubber(
+        &ctx,
+        Id::new("timeline_playhead_anim"),
+        frac,
+        if state.scrubbing_seek {
+            SCRUBBER_TAU_DRAG
+        } else {
+            SCRUBBER_TAU_CLICK
+        },
+        false,
+    );
     let bar_h = 2.5 + 2.0 * ht;
     let bar_rect = Rect::from_min_size(
         pos2(track_outer.min.x, cy - bar_h * 0.5),
@@ -1835,7 +2070,7 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
         with_alpha(Color32::from_rgb(56, 56, 62), alpha),
     );
     painter.rect_filled(
-        Rect::from_min_size(bar_rect.min, vec2(bar_rect.width() * frac, bar_h)),
+        Rect::from_min_size(bar_rect.min, vec2(bar_rect.width() * disp_frac, bar_h)),
         0.0,
         with_alpha(INK_STRONG, alpha),
     );
@@ -1852,7 +2087,7 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
     }
 
     // Crisp animated ArtCraft vertical scrubber needle
-    let knob_x = bar_rect.min.x + bar_rect.width() * frac;
+    let knob_x = bar_rect.min.x + bar_rect.width() * disp_frac;
     let needle_h = 10.0 + 4.0 * ht;
     painter.rect_filled(
         Rect::from_center_size(pos2(knob_x, cy), vec2(3.0, needle_h)),
@@ -1861,13 +2096,16 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
     );
 
     let tip_x_id = Id::new("osc_seek_tip_x");
-    if resp.hovered()
-        && let Some(hp) = resp.hover_pos()
+    let show_tip = resp.hovered() || state.scrubbing_seek;
+    if show_tip
+        && let Some(hp) = resp
+            .hover_pos()
+            .or_else(|| resp.interact_pointer_pos())
     {
         ctx.data_mut(|d| d.insert_temp(tip_x_id, hp.x));
     }
     let tip_raw =
-        ctx.animate_bool_with_time(Id::new("osc_seek_tip_a"), resp.hovered(), HOVER_ANIM_SECS);
+        ctx.animate_bool_with_time(Id::new("osc_seek_tip_a"), show_tip, HOVER_ANIM_SECS);
     let tip_a = ease_hover(tip_raw) * alpha;
     if tip_a > 0.01
         && let Some(hx) = ctx.data(|d| d.get_temp::<f32>(tip_x_id))
@@ -1976,7 +2214,20 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         if spec_x >= specs_right {
             break;
         }
-        spec_x += paint_trim_spec(&painter, pos2(spec_x, row1.center().y), label, value);
+        let field = (i < 2
+            && !indexing
+            && state.trim_mode
+            && state.trim_handles_placed()
+            && !state.save_sheet_open)
+            .then_some(i);
+        spec_x += trim_spec(
+            ui,
+            state,
+            pos2(spec_x, row1.center().y),
+            label,
+            value,
+            field,
+        );
     }
 
     if indexing {
@@ -2034,7 +2285,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     }
 
     let back_resp = flat_icon_btn(ui, back_rect, "trim_step_b", 1.0, false, |p, c, col| {
-        icons::paint_step_back(p, c, 12.0, col);
+        icons::paint_frame_step(p, c, false, col);
     });
     artcraft_hover_tip(&ctx, &back_resp, "trim_step_b", "PREVIOUS FRAME  [,]");
     if back_resp.clicked() {
@@ -2061,18 +2312,13 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         state.toggle_play_pause();
     }
     let fwd_resp = flat_icon_btn(ui, fwd_rect, "trim_step_f", 1.0, false, |p, c, col| {
-        icons::paint_step_forward(p, c, 12.0, col);
+        icons::paint_frame_step(p, c, true, col);
     });
     artcraft_hover_tip(&ctx, &fwd_resp, "trim_step_f", "NEXT FRAME  [.]");
     if fwd_resp.clicked() {
         state.step_frame(StepDirection::Forward);
     }
 
-    let sep_x = (speed_rect.max.x + TRIM_SPEED_GAP * 0.5).round() + 0.5;
-    painter.line_segment(
-        [pos2(sep_x, cy - 7.0), pos2(sep_x, cy + 7.0)],
-        Stroke::new(1.0_f32, LINE_SOLID),
-    );
     draw_speed_badge(ui, state, speed_rect, 1.0);
 
     if artcraft_secondary_btn_at(ui, done_rect, "trim_done", "DONE", true).clicked() {
@@ -2090,75 +2336,62 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         pos2(rect.min.x, rect.center().y - 14.0),
         pos2(rect.max.x, rect.center().y + 14.0),
     );
-    let painter = ui.painter();
-
-    // Sunken #060607 technical well + crisp 1px border
-    painter.rect_filled(track_rect, 0.0, BG_SUNKEN);
-    painter.rect_stroke(
-        track_rect,
-        0.0,
-        Stroke::new(1.0_f32, LINE_SOLID),
-        StrokeKind::Inside,
-    );
-
-    // Architectural ruler ticks across timeline
-    let tick_count = ((track_rect.width() / 24.0) as usize).clamp(12, 60);
-    for i in 1..tick_count {
-        let t = i as f32 / tick_count as f32;
-        let x = (track_rect.min.x + track_rect.width() * t).round() + 0.5;
-        let major = i % 5 == 0;
-        let th = if major { 7.0 } else { 4.0 };
-        painter.line_segment(
-            [
-                pos2(x, track_rect.max.y - th),
-                pos2(x, track_rect.max.y - 1.0),
-            ],
-            Stroke::new(
-                1.0_f32,
-                with_alpha(if major { LINE_STRONG } else { LINE }, 0.75),
-            ),
-        );
-    }
-
+    let ctx = ui.ctx().clone();
     let total_frames = state.current_index.as_ref().map(|i| i.len()).unwrap_or(0);
     let max_idx = total_frames.saturating_sub(1).max(1) as f32;
-    // Until the index places the handles, keep them on the whole clip.
-    // Both indices start at 0, which would otherwise stack the end handle on 0:00.
-    let (in_f, out_f) = if state.trim_handles_placed() && total_frames > 1 {
+    let dur = state.snapshot.duration_secs.max(0.001);
+
+    let handle_centers = |in_f: f32, out_f: f32| -> (f32, f32) {
+        let lo = track_rect.min.x + handle_w * 0.5;
+        let hi = track_rect.max.x - handle_w * 0.5;
+        let mut in_cx = (track_rect.min.x + track_rect.width() * in_f).clamp(lo, hi);
+        let mut out_cx = (track_rect.min.x + track_rect.width() * out_f).clamp(lo, hi);
+        if out_cx - in_cx < handle_w {
+            let mid = (in_cx + out_cx) * 0.5;
+            in_cx = (mid - handle_w * 0.5).max(lo);
+            out_cx = (in_cx + handle_w).min(hi);
+        }
+        (in_cx, out_cx)
+    };
+
+    // --- 1. Process handle & track interactions BEFORE painting so handles, selection,
+    //        and playhead update in lockstep on the exact same frame with zero jump! ---
+    let (prev_in_f, prev_out_f) = if state.trim_handles_placed() && total_frames > 1 {
         let in_f = (state.trim_in_idx as f32 / max_idx).clamp(0.0, 1.0);
         let out_f = (state.trim_out_idx as f32 / max_idx).clamp(in_f, 1.0);
         (in_f, out_f)
     } else {
         (0.0, 1.0)
     };
-    let dur = state.snapshot.duration_secs.max(0.001);
+    let anim_in_f = ctx
+        .data(|d| d.get_temp::<f32>(Id::new("trim_in_anim")))
+        .unwrap_or(prev_in_f);
+    let anim_out_f = ctx
+        .data(|d| d.get_temp::<f32>(Id::new("trim_out_anim")))
+        .unwrap_or(prev_out_f)
+        .max(anim_in_f);
+    let (hit_in_cx_t, hit_out_cx_t) = handle_centers(prev_in_f, prev_out_f);
+    let (hit_in_cx_a, hit_out_cx_a) = handle_centers(anim_in_f, anim_out_f);
+    let in_hit_rect = Rect::from_center_size(
+        pos2(hit_in_cx_a, track_rect.center().y),
+        vec2(handle_w, track_rect.height()),
+    )
+    .union(Rect::from_center_size(
+        pos2(hit_in_cx_t, track_rect.center().y),
+        vec2(handle_w, track_rect.height()),
+    ))
+    .expand2(vec2(4.0, 4.0));
+    let out_hit_rect = Rect::from_center_size(
+        pos2(hit_out_cx_a, track_rect.center().y),
+        vec2(handle_w, track_rect.height()),
+    )
+    .union(Rect::from_center_size(
+        pos2(hit_out_cx_t, track_rect.center().y),
+        vec2(handle_w, track_rect.height()),
+    ))
+    .expand2(vec2(4.0, 4.0));
 
-    let in_x = track_rect.min.x + track_rect.width() * in_f;
-    let out_x = track_rect.min.x + track_rect.width() * out_f;
-
-    // Purple selection, the same violet as the app icon.
-    let sel_rect = Rect::from_min_max(
-        pos2(in_x, track_rect.min.y),
-        pos2(out_x.max(in_x + 2.0), track_rect.max.y),
-    );
-    painter.rect_filled(sel_rect, 0.0, with_alpha(ACCENT, 0.30));
-    painter.line_segment(
-        [
-            pos2(in_x, track_rect.min.y + 1.0),
-            pos2(out_x, track_rect.min.y + 1.0),
-        ],
-        Stroke::new(2.0_f32, ACCENT),
-    );
-    painter.line_segment(
-        [
-            pos2(in_x, track_rect.max.y - 1.0),
-            pos2(out_x, track_rect.max.y - 1.0),
-        ],
-        Stroke::new(2.0_f32, ACCENT),
-    );
-
-    // Track body scrub — handle BEFORE painting playhead so clicks land on the exact same frame!
-    let ctx = ui.ctx().clone();
+    // Register track first, handles after with click_and_drag so handles always win hits & clicks.
     let track_resp = ui
         .interact(
             track_rect,
@@ -2170,6 +2403,136 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         } else {
             CursorIcon::PointingHand
         });
+    let in_resp = ui
+        .interact(
+            in_hit_rect,
+            Id::new("trim_in_handle"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+    let out_resp = ui
+        .interact(
+            out_hit_rect,
+            Id::new("trim_out_handle"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+
+    let handle_claimed = in_resp.drag_started()
+        || in_resp.dragged()
+        || in_resp.drag_stopped()
+        || in_resp.clicked()
+        || out_resp.drag_started()
+        || out_resp.dragged()
+        || out_resp.drag_stopped()
+        || out_resp.clicked();
+
+    if in_resp.drag_started() {
+        let x = ctx
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| in_resp.interact_pointer_pos())
+            .map(|p| p.x)
+            .unwrap_or(hit_in_cx_t);
+        remember_trim_drag(&ctx, "trim_in_drag", x, state.trim_in_idx);
+        state.begin_scrub();
+        state.dragging_trim_handle = true;
+        if let Some(secs) = state
+            .current_index
+            .as_ref()
+            .and_then(|i| crate::state::pb_secs(i, state.trim_in_idx, state.playback_origin_us))
+        {
+            state.scrub_preview_secs = secs;
+            state.seek_display_lock = Some((secs, std::time::Instant::now()));
+        }
+    }
+    if in_resp.dragged()
+        && total_frames > 0
+        && let Some(p) = in_resp.interact_pointer_pos()
+    {
+        let target = trim_drag_index(
+            &ctx,
+            "trim_in_drag",
+            p.x,
+            track_rect.width(),
+            max_idx,
+            state.trim_in_idx,
+        );
+        state.drag_trim_in(target);
+    }
+    if in_resp.drag_stopped() {
+        if ctx.input(|i| i.pointer.primary_clicked()) {
+            note_control_click(&ctx);
+        }
+        let exact = state
+            .current_index
+            .as_ref()
+            .and_then(|i| crate::state::pb_secs(i, state.trim_in_idx, state.playback_origin_us));
+        state.end_scrub(exact);
+    } else if in_resp.clicked() {
+        note_control_click(&ctx);
+        if let Some(exact) = state
+            .current_index
+            .as_ref()
+            .and_then(|i| crate::state::pb_secs(i, state.trim_in_idx, state.playback_origin_us))
+        {
+            state.current_frame_idx = state.trim_in_idx;
+            state.click_seek_timeline(exact);
+        }
+    }
+
+    if out_resp.drag_started() {
+        let x = ctx
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| out_resp.interact_pointer_pos())
+            .map(|p| p.x)
+            .unwrap_or(hit_out_cx_t);
+        remember_trim_drag(&ctx, "trim_out_drag", x, state.trim_out_idx);
+        state.begin_scrub();
+        state.dragging_trim_handle = true;
+        if let Some(secs) = state
+            .current_index
+            .as_ref()
+            .and_then(|i| crate::state::pb_secs(i, state.trim_out_idx, state.playback_origin_us))
+        {
+            state.scrub_preview_secs = secs;
+            state.seek_display_lock = Some((secs, std::time::Instant::now()));
+        }
+    }
+    if out_resp.dragged()
+        && total_frames > 0
+        && let Some(p) = out_resp.interact_pointer_pos()
+    {
+        let target = trim_drag_index(
+            &ctx,
+            "trim_out_drag",
+            p.x,
+            track_rect.width(),
+            max_idx,
+            state.trim_out_idx,
+        );
+        state.drag_trim_out(target);
+    }
+    if out_resp.drag_stopped() {
+        if ctx.input(|i| i.pointer.primary_clicked()) {
+            note_control_click(&ctx);
+        }
+        let exact = state
+            .current_index
+            .as_ref()
+            .and_then(|i| crate::state::pb_secs(i, state.trim_out_idx, state.playback_origin_us));
+        state.end_scrub(exact);
+    } else if out_resp.clicked() {
+        note_control_click(&ctx);
+        if let Some(exact) = state
+            .current_index
+            .as_ref()
+            .and_then(|i| crate::state::pb_secs(i, state.trim_out_idx, state.playback_origin_us))
+        {
+            state.current_frame_idx = state.trim_out_idx;
+            state.click_seek_timeline(exact);
+        }
+    }
+
     let trim_press_id = Id::new("trim_track_press_x");
     let seek_trim_at = |state: &mut AppState, px: f32, is_drag: bool| {
         let f = ((px - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
@@ -2204,80 +2567,170 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             }
         }
     };
-    if track_resp.drag_started()
-        && let Some(p) = track_resp.interact_pointer_pos()
-    {
-        ctx.data_mut(|d| d.insert_temp(trim_press_id, p.x));
-        seek_trim_at(state, p.x, false);
-    }
-    if track_resp.dragged()
-        && let Some(p) = track_resp.interact_pointer_pos()
-    {
-        let origin_x = ctx
-            .data(|d| d.get_temp::<f32>(trim_press_id))
-            .unwrap_or(p.x);
-        if state.dragging_trim_handle || (p.x - origin_x).abs() >= 3.0 {
-            if !state.dragging_trim_handle {
-                state.begin_scrub();
-                state.dragging_trim_handle = true;
+    if !handle_claimed {
+        if track_resp.drag_started()
+            && let Some(p) = track_resp.interact_pointer_pos()
+        {
+            ctx.data_mut(|d| d.insert_temp(trim_press_id, p.x));
+            seek_trim_at(state, p.x, false);
+        }
+        if track_resp.dragged()
+            && let Some(p) = track_resp.interact_pointer_pos()
+        {
+            let origin_x = ctx
+                .data(|d| d.get_temp::<f32>(trim_press_id))
+                .unwrap_or(p.x);
+            if state.dragging_trim_handle || (p.x - origin_x).abs() >= 3.0 {
+                if !state.dragging_trim_handle {
+                    state.begin_scrub();
+                    state.dragging_trim_handle = true;
+                }
+                seek_trim_at(state, p.x, true);
             }
-            seek_trim_at(state, p.x, true);
+        } else if track_resp.drag_stopped() {
+            ctx.data_mut(|d| d.remove::<f32>(trim_press_id));
+            if state.dragging_trim_handle {
+                let target = state.scrub_preview_secs;
+                state.end_scrub(Some(target));
+            }
+        } else if track_resp.clicked()
+            && let Some(p) = track_resp.interact_pointer_pos()
+        {
+            seek_trim_at(state, p.x, false);
         }
-    } else if track_resp.drag_stopped() {
-        ctx.data_mut(|d| d.remove::<f32>(trim_press_id));
-        if state.dragging_trim_handle {
-            let target = state.scrub_preview_secs;
-            state.end_scrub(Some(target));
-        }
-    } else if track_resp.clicked()
-        && let Some(p) = track_resp.interact_pointer_pos()
-    {
-        seek_trim_at(state, p.x, false);
     }
+
+    // --- 2. Paint track, violet range, playhead, handles, and tooltips from updated state ---
+    let painter = ui.painter();
+
+    // Sunken #060607 technical well + crisp 1px border
+    painter.rect_filled(track_rect, 0.0, BG_SUNKEN);
+    painter.rect_stroke(
+        track_rect,
+        0.0,
+        Stroke::new(1.0_f32, LINE_SOLID),
+        StrokeKind::Inside,
+    );
+
+    // Architectural ruler ticks across timeline
+    let tick_count = ((track_rect.width() / 24.0) as usize).clamp(12, 60);
+    for i in 1..tick_count {
+        let t = i as f32 / tick_count as f32;
+        let x = (track_rect.min.x + track_rect.width() * t).round() + 0.5;
+        let major = i % 5 == 0;
+        let th = if major { 7.0 } else { 4.0 };
+        painter.line_segment(
+            [
+                pos2(x, track_rect.max.y - th),
+                pos2(x, track_rect.max.y - 1.0),
+            ],
+            Stroke::new(
+                1.0_f32,
+                with_alpha(if major { LINE_STRONG } else { LINE }, 0.75),
+            ),
+        );
+    }
+
+    // Until the index places the handles, keep them on the whole clip.
+    // Both indices start at 0, which would otherwise stack the end handle on 0:00.
+    let (in_f, out_f) = if state.trim_handles_placed() && total_frames > 1 {
+        let in_f = (state.trim_in_idx as f32 / max_idx).clamp(0.0, 1.0);
+        let out_f = (state.trim_out_idx as f32 / max_idx).clamp(in_f, 1.0);
+        (in_f, out_f)
+    } else {
+        (0.0, 1.0)
+    };
+    let disp_in_f = smooth_scrubber(
+        &ctx,
+        Id::new("trim_in_anim"),
+        in_f,
+        if in_resp.dragged() {
+            SCRUBBER_TAU_DRAG
+        } else {
+            SCRUBBER_TAU_CLICK
+        },
+        false,
+    );
+    let disp_out_f = smooth_scrubber(
+        &ctx,
+        Id::new("trim_out_anim"),
+        out_f,
+        if out_resp.dragged() {
+            SCRUBBER_TAU_DRAG
+        } else {
+            SCRUBBER_TAU_CLICK
+        },
+        false,
+    )
+    .max(disp_in_f);
+
+    let in_x = track_rect.min.x + track_rect.width() * disp_in_f;
+    let out_x = track_rect.min.x + track_rect.width() * disp_out_f;
+
+    // Purple selection, the same violet as the app icon.
+    let sel_rect = Rect::from_min_max(
+        pos2(in_x, track_rect.min.y),
+        pos2(out_x.max(in_x + 2.0), track_rect.max.y),
+    );
+    painter.rect_filled(sel_rect, 0.0, with_alpha(ACCENT, 0.30));
+    painter.line_segment(
+        [
+            pos2(in_x, track_rect.min.y + 1.0),
+            pos2(out_x, track_rect.min.y + 1.0),
+        ],
+        Stroke::new(2.0_f32, ACCENT),
+    );
+    painter.line_segment(
+        [
+            pos2(in_x, track_rect.max.y - 1.0),
+            pos2(out_x, track_rect.max.y - 1.0),
+        ],
+        Stroke::new(2.0_f32, ACCENT),
+    );
 
     // Playhead vertical indicator (reads unified display_position_secs — ZERO 1-frame snap-back!)
     let play_f = (state.playhead_position_secs() / dur).clamp(0.0, 1.0) as f32;
-    let play_x = track_rect.min.x + track_rect.width() * play_f;
+    let disp_play_f = smooth_scrubber(
+        &ctx,
+        Id::new("timeline_playhead_anim"),
+        play_f,
+        if state.dragging_trim_handle {
+            SCRUBBER_TAU_DRAG
+        } else {
+            SCRUBBER_TAU_CLICK
+        },
+        false,
+    );
+    let track_active = (track_resp.hovered() && !in_resp.hovered() && !out_resp.hovered())
+        || (state.dragging_trim_handle && !in_resp.dragged() && !out_resp.dragged());
+    let track_ht = ease_hover(ctx.animate_bool_with_time(
+        Id::new("trim_track_ht"),
+        track_active,
+        HOVER_ANIM_SECS,
+    ));
+    let play_x = track_rect.min.x + track_rect.width() * disp_play_f;
     painter.line_segment(
         [
-            pos2(play_x, track_rect.min.y - 3.0),
-            pos2(play_x, track_rect.max.y + 3.0),
+            pos2(play_x, track_rect.min.y - 3.0 - track_ht),
+            pos2(play_x, track_rect.max.y + 3.0 + track_ht),
         ],
-        Stroke::new(1.8_f32, INK_STRONG),
+        Stroke::new(1.8_f32 + 0.8 * track_ht, INK_STRONG),
     );
 
     // Keep handles separable even when IN and OUT sit very close together!
-    let mut in_cx = in_x.clamp(
-        track_rect.min.x + handle_w * 0.5,
-        track_rect.max.x - handle_w * 0.5,
-    );
-    let mut out_cx = out_x.clamp(
-        track_rect.min.x + handle_w * 0.5,
-        track_rect.max.x - handle_w * 0.5,
-    );
-    if out_cx - in_cx < handle_w {
-        let mid = (in_cx + out_cx) * 0.5;
-        in_cx = (mid - handle_w * 0.5).max(track_rect.min.x + handle_w * 0.5);
-        out_cx = (in_cx + handle_w).min(track_rect.max.x - handle_w * 0.5);
-    }
+    let (in_cx, out_cx) = handle_centers(disp_in_f, disp_out_f);
 
     // Sharp inverted white IN handle
     let in_handle = Rect::from_center_size(
         pos2(in_cx, track_rect.center().y),
         vec2(handle_w, track_rect.height()),
     );
-    let in_resp = ui
-        .interact(
-            in_handle.expand2(vec2(4.0, 4.0)),
-            Id::new("trim_in_handle"),
-            Sense::drag(),
-        )
-        .on_hover_cursor(CursorIcon::ResizeHorizontal);
-    let in_col = if in_resp.hovered() || in_resp.dragged() {
-        INK_STRONG
-    } else {
-        INVERT_BG
-    };
+    let in_ht = ease_hover(ctx.animate_bool_with_time(
+        Id::new("trim_in_ht"),
+        in_resp.hovered() || in_resp.dragged(),
+        HOVER_ANIM_SECS,
+    ));
+    let in_col = lerp_color(INVERT_BG, INK_STRONG, in_ht);
     painter.rect_filled(in_handle, 0.0, in_col);
     painter.line_segment(
         [
@@ -2286,50 +2739,22 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         ],
         Stroke::new(1.5_f32, INVERT_FG),
     );
-    if in_resp.drag_started() {
-        let x = in_resp.interact_pointer_pos().map(|p| p.x).unwrap_or(in_cx);
-        remember_trim_drag(&ctx, "trim_in_drag", x, state.trim_in_idx);
-        state.begin_scrub();
-        state.dragging_trim_handle = true;
-    }
-    if in_resp.dragged()
-        && total_frames > 0
-        && let Some(p) = in_resp.interact_pointer_pos()
-    {
-        let target = trim_drag_index(
-            &ctx,
-            "trim_in_drag",
-            p.x,
-            track_rect.width(),
-            max_idx,
-            state.trim_in_idx,
-        );
-        state.drag_trim_in(target);
-    }
-    if in_resp.drag_stopped() {
-        if ctx.input(|i| i.pointer.primary_clicked()) {
-            note_control_click(&ctx);
-        }
-        let exact = state
-            .current_index
-            .as_ref()
-            .and_then(|i| crate::state::pb_secs(i, state.trim_in_idx, state.playback_origin_us));
-        state.end_scrub(exact);
-    }
-    if (in_resp.hovered() || in_resp.dragged())
+    if in_ht > 0.02
         && let Some(us) = state
             .current_index
             .as_ref()
             .and_then(|i| crate::state::pb_micros(i, state.trim_in_idx, state.playback_origin_us))
     {
-        paint_artcraft_tooltip(
+        let tip_slide = (1.0 - in_ht) * 3.0;
+        paint_artcraft_tooltip_alpha(
             painter,
             pos2(
                 in_cx.clamp(track_rect.min.x + 52.0, track_rect.max.x - 52.0),
-                track_rect.min.y - 10.0,
+                track_rect.min.y - 10.0 + tip_slide,
             ),
             &format!("IN {}", format_micros_hms_ms(us)),
             Align2::CENTER_BOTTOM,
+            in_ht,
         );
     }
 
@@ -2338,18 +2763,12 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         pos2(out_cx, track_rect.center().y),
         vec2(handle_w, track_rect.height()),
     );
-    let out_resp = ui
-        .interact(
-            out_handle.expand2(vec2(4.0, 4.0)),
-            Id::new("trim_out_handle"),
-            Sense::drag(),
-        )
-        .on_hover_cursor(CursorIcon::ResizeHorizontal);
-    let out_col = if out_resp.hovered() || out_resp.dragged() {
-        INK_STRONG
-    } else {
-        INVERT_BG
-    };
+    let out_ht = ease_hover(ctx.animate_bool_with_time(
+        Id::new("trim_out_ht"),
+        out_resp.hovered() || out_resp.dragged(),
+        HOVER_ANIM_SECS,
+    ));
+    let out_col = lerp_color(INVERT_BG, INK_STRONG, out_ht);
     painter.rect_filled(out_handle, 0.0, out_col);
     painter.line_segment(
         [
@@ -2358,53 +2777,22 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         ],
         Stroke::new(1.5_f32, INVERT_FG),
     );
-    if out_resp.drag_started() {
-        let x = out_resp
-            .interact_pointer_pos()
-            .map(|p| p.x)
-            .unwrap_or(out_cx);
-        remember_trim_drag(&ctx, "trim_out_drag", x, state.trim_out_idx);
-        state.begin_scrub();
-        state.dragging_trim_handle = true;
-    }
-    if out_resp.dragged()
-        && total_frames > 0
-        && let Some(p) = out_resp.interact_pointer_pos()
-    {
-        let target = trim_drag_index(
-            &ctx,
-            "trim_out_drag",
-            p.x,
-            track_rect.width(),
-            max_idx,
-            state.trim_out_idx,
-        );
-        state.drag_trim_out(target);
-    }
-    if out_resp.drag_stopped() {
-        if ctx.input(|i| i.pointer.primary_clicked()) {
-            note_control_click(&ctx);
-        }
-        let exact = state
-            .current_index
-            .as_ref()
-            .and_then(|i| crate::state::pb_secs(i, state.trim_out_idx, state.playback_origin_us));
-        state.end_scrub(exact);
-    }
-    if (out_resp.hovered() || out_resp.dragged())
+    if out_ht > 0.02
         && let Some(us) = state
             .current_index
             .as_ref()
             .and_then(|i| crate::state::pb_micros(i, state.trim_out_idx, state.playback_origin_us))
     {
-        paint_artcraft_tooltip(
+        let tip_slide = (1.0 - out_ht) * 3.0;
+        paint_artcraft_tooltip_alpha(
             painter,
             pos2(
                 out_cx.clamp(track_rect.min.x + 56.0, track_rect.max.x - 56.0),
-                track_rect.min.y - 10.0,
+                track_rect.min.y - 10.0 + tip_slide,
             ),
             &format!("OUT {}", format_micros_hms_ms(us)),
             Align2::CENTER_BOTTOM,
+            out_ht,
         );
     }
 }
@@ -3105,12 +3493,13 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
 
     egui::Area::new(Id::new("export_sheet_backdrop"))
         .fixed_pos(screen.min)
+        .movable(false)
         .interactable(interactive)
-        .order(Order::Middle)
+        .order(Order::Foreground)
         .show(ctx, |ui| {
-            let resp = ui.interact(screen, Id::new("export_backdrop_sense"), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(
-                screen,
+                rect,
                 0.0,
                 Color32::from_rgba_unmultiplied(6, 6, 7, (175.0 * a).round() as u8),
             );
@@ -3119,8 +3508,9 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
             }
         });
 
-    egui::Area::new(Id::new("export_sheet_modal"))
+    let modal_resp = egui::Area::new(Id::new("export_sheet_modal"))
         .anchor(Align2::CENTER_CENTER, vec2(0.0, -6.0 + slide_y))
+        .movable(false)
         .interactable(interactive)
         .order(Order::Foreground)
         .show(ctx, |ui| {
@@ -3436,26 +3826,68 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     state.pick_export_output_path();
                 }
 
-                // Inline Progress Bar
-                if state.export_running {
-                    ui.add_space(14.0);
-                    let (frac, text) = match &state.export_progress {
-                        Some(p) if !p.speed.is_empty() => (
-                            p.fraction,
-                            format!(
-                                "{}  {:.0}%  /  {}",
-                                p.stage.to_uppercase(),
-                                p.fraction * 100.0,
-                                p.speed
+                // Inline Progress Bar (smoothly expands & glides as ffmpeg reports progress)
+                let prog_open = state.export_running && state.save_sheet_open;
+                let prog_a = ease_hover(ctx.animate_bool_with_time(
+                    Id::new("export_prog_open"),
+                    prog_open,
+                    0.14,
+                ));
+                let prog_anim_id = Id::new("export_progress_anim");
+                let prog_label_id = Id::new("export_progress_label");
+                if prog_a > 0.01 {
+                    let (disp_frac, text) = if state.export_running {
+                        let (frac, label) = match &state.export_progress {
+                            Some(p) if !p.speed.is_empty() => (
+                                p.fraction,
+                                format!(
+                                    "{}  {:.0}%  /  {}",
+                                    p.stage.to_uppercase(),
+                                    p.fraction * 100.0,
+                                    p.speed
+                                ),
                             ),
-                        ),
-                        Some(p) => (
-                            p.fraction,
-                            format!("{}  {:.0}%", p.stage.to_uppercase(), p.fraction * 100.0),
-                        ),
-                        None => (0.0, "PREPARING…".into()),
+                            Some(p) => (
+                                p.fraction,
+                                format!("{}  {:.0}%", p.stage.to_uppercase(), p.fraction * 100.0),
+                            ),
+                            None => (0.0, "PREPARING…".into()),
+                        };
+                        ctx.data_mut(|d| d.insert_temp(prog_label_id, label.clone()));
+                        let disp = smooth_scrubber(
+                            ctx,
+                            prog_anim_id,
+                            frac.clamp(0.0, 1.0),
+                            0.065,
+                            false,
+                        );
+                        (disp, label)
+                    } else {
+                        let disp = ctx.data(|d| d.get_temp::<f32>(prog_anim_id)).unwrap_or(0.0);
+                        let label = ctx
+                            .data(|d| d.get_temp::<String>(prog_label_id))
+                            .unwrap_or_else(|| "PREPARING…".into());
+                        (disp, label)
                     };
-                    draw_artcraft_progress(ui, sheet_w, frac, &text);
+                    let total_h = 42.0;
+                    let (prog_slot, _) =
+                        ui.allocate_exact_size(vec2(sheet_w, total_h * prog_a), Sense::hover());
+                    let prog_slide = (1.0 - prog_a) * 4.0;
+                    let prog_rect = Rect::from_min_size(
+                        pos2(prog_slot.min.x, prog_slot.min.y + prog_slide),
+                        vec2(sheet_w, total_h),
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(prog_rect), |ui| {
+                        ui.set_clip_rect(prog_slot);
+                        ui.multiply_opacity(prog_a);
+                        ui.add_space(14.0);
+                        draw_artcraft_progress(ui, sheet_w, disp_frac, &text);
+                    });
+                } else {
+                    ctx.data_mut(|d| {
+                        d.remove::<f32>(prog_anim_id);
+                        d.remove::<String>(prog_label_id);
+                    });
                 }
 
                 ui.add_space(S_LG);
@@ -3491,6 +3923,9 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                 );
             });
         });
+    // Always keep the export modal strictly above its backdrop even if the user clicks
+    // the backdrop while an export is running.
+    ctx.move_to_top(modal_resp.response.layer_id);
 }
 
 /// Subtle, unobtrusive ArtCraft OSD readout for keyboard/wheel shortcuts (VOL, PLAY/PAUSE, SEEK, SPEED).
@@ -3593,7 +4028,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
             };
 
             let tag_galley = tag_opt.map(|t| {
-                p.layout_no_wrap(t.to_string(), mono(T_LABEL), with_alpha(INK_FAINT, alpha))
+                p.layout_no_wrap(t.to_string(), mono(T_CONTROL), with_alpha(INK_FAINT, alpha))
             });
             let tag_space = tag_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
 
@@ -4425,5 +4860,425 @@ mod landing_tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn smooth_scrubber_glides_and_resets() {
+        let ctx = egui::Context::default();
+        let id = Id::new("test_scrubber");
+        let mut t = 0.0;
+        let run_step = |ctx: &egui::Context, time: f64, target: f32, reset: bool| -> f32 {
+            let mut val = 0.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    ..Default::default()
+                },
+                |ctx| {
+                    val = smooth_scrubber(ctx, id, target, SCRUBBER_TAU_CLICK, reset);
+                },
+            );
+            val
+        };
+
+        // Initial value snaps immediately.
+        assert_eq!(run_step(&ctx, t, 0.1, false), 0.1);
+
+        // Jumping to 0.9 glides monotonically without teleporting.
+        let mut prev = 0.1;
+        for _ in 0..5 {
+            t += 1.0 / 60.0;
+            let cur = run_step(&ctx, t, 0.9, false);
+            assert!(cur > prev && cur < 0.9, "expected glide between {prev} and 0.9, got {cur}");
+            prev = cur;
+        }
+
+        // Settling converges cleanly to exact target.
+        for _ in 0..40 {
+            t += 1.0 / 60.0;
+            prev = run_step(&ctx, t, 0.9, false);
+        }
+        assert_eq!(prev, 0.9);
+
+        // Explicit reset snaps immediately to the new value.
+        t += 1.0 / 60.0;
+        assert_eq!(run_step(&ctx, t, 0.0, true), 0.0);
+    }
+
+    #[test]
+    fn export_backdrop_covers_and_blocks_bottom_bar() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut state = AppState::new(std::sync::Arc::new(|| {}));
+        state.snapshot.path = Some("clip.mp4".into());
+        state.snapshot.duration_secs = 100.0;
+        state.snapshot.position_secs = 20.0;
+        state.snapshot.video_width = 1920;
+        state.snapshot.video_height = 1080;
+        state.hud_alpha = 1.0;
+        state.trim_mode = true;
+        state.trim_anim = 1.0;
+        state.save_sheet_open = true;
+        state.export_running = true;
+        state.sheet_alpha = 1.0;
+
+        // First frame lays out bottom bar, backdrop, and export modal.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                draw_ui(ctx, &mut state);
+            },
+        );
+
+        let bar_rect = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new("osc_bar_rect")))
+            .expect("bottom bar rect recorded");
+        let bar_click_pos = bar_rect.center();
+
+        // Click directly on the darkened bottom timeline bar while export is running.
+        let mut last_output = None;
+        for (i, pressed) in [(1, true), (2, false)] {
+            last_output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(i as f64 / 60.0),
+                    events: vec![
+                        egui::Event::PointerMoved(bar_click_pos),
+                        egui::Event::PointerButton {
+                            pos: bar_click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_ui(ctx, &mut state);
+                },
+            ));
+        }
+
+        // Playhead must NOT have been changed by clicking over the darkened timeline.
+        assert_eq!(state.display_position_secs(), 20.0);
+        assert!(state.save_sheet_open);
+
+        // Hit-testing confirms the backdrop intercepts the bottom bar and the modal stays on top.
+        assert_eq!(
+            ctx.layer_id_at(bar_click_pos).map(|l| l.id),
+            Some(Id::new("export_sheet_backdrop")),
+            "backdrop must intercept pointer over bottom bar"
+        );
+        assert_eq!(
+            ctx.layer_id_at(screen.center()).map(|l| l.id),
+            Some(Id::new("export_sheet_modal")),
+            "export modal must remain above backdrop even after clicking backdrop"
+        );
+
+        // Paint order confirms the full-screen backdrop draws after the bottom bar
+        // and before the export modal header.
+        let shapes = last_output.expect("frame output").shapes;
+        let bar_idx = shapes
+            .iter()
+            .position(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == bar_rect))
+            .expect("bottom bar shape");
+        let backdrop_idx = shapes
+            .iter()
+            .position(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == screen))
+            .expect("full-screen backdrop shape");
+        let modal_idx = shapes
+            .iter()
+            .position(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "EXPORT CLIP")
+            })
+            .expect("export modal title shape");
+        assert!(
+            bar_idx < backdrop_idx,
+            "backdrop ({backdrop_idx}) must paint over bottom bar ({bar_idx})"
+        );
+        assert!(
+            backdrop_idx < modal_idx,
+            "export modal ({modal_idx}) must paint over backdrop ({backdrop_idx})"
+        );
+    }
+
+    #[test]
+    fn only_the_final_extension_is_separate_from_the_rename_target() {
+        assert_eq!(split_playback_title("CLIP.V2.MP4"), ("CLIP.V2", ".MP4"));
+        assert_eq!(split_playback_title("夏の映像.MOV"), ("夏の映像", ".MOV"));
+        assert_eq!(split_playback_title("CLIP"), ("CLIP", ""));
+        assert_eq!(split_playback_title(".HIDDEN"), (".HIDDEN", ""));
+    }
+
+    #[test]
+    fn playback_title_reserves_space_for_all_three_dots() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.debug_painter();
+            let short = "CLIP.MP4";
+            assert_eq!(playback_title(&painter, short, 300.0).text(), short);
+            for width in [160.0, 231.5, 300.0] {
+                let title = playback_title(&painter, &"ÉTÉ 2026 ".repeat(20), width);
+                assert!(title.text().ends_with("..."));
+                assert!(title.size().x <= width);
+            }
+        });
+    }
+
+    #[test]
+    fn long_title_can_be_edited_and_closed_at_any_window_width() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let mut state = trim_test_state();
+        state.trim_mode = false;
+        state.trim_anim = 0.0;
+        let title = format!("{}.mp4", "abcdefghij".repeat(14));
+        state.snapshot.path = Some(title.clone().into());
+        state.title_upper = title.to_uppercase();
+        for width in [1280.0, 540.0] {
+            state.begin_title_edit();
+            for alpha in [0.0, 0.5, 1.0, 0.5] {
+                state.title_edit_alpha = alpha;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 720.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        draw_ui(ctx, &mut state);
+                    },
+                );
+                if alpha == 1.0 {
+                    assert_eq!(state.title_edit_buf, "abcdefghij".repeat(14));
+                    state.cancel_title_edit();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn volume_controls_compensate_for_mpv_gain_and_preserve_boost() {
+        let mut state = AppState::new(std::sync::Arc::new(|| {}));
+        state.snapshot.volume = 50.0;
+        assert_eq!(state.volume_percent(), 12.5);
+        for percent in [0.0, 1.0, 25.0, 50.0, 75.0, 100.0] {
+            state.set_volume_percent(percent);
+            let gain = (state.snapshot.volume / 100.0).powi(3);
+            assert!((gain * 100.0 - percent).abs() < 1e-9);
+            assert!((state.volume_percent() - percent).abs() < 1e-9);
+        }
+        state.adjust_volume(5.0);
+        assert_eq!(state.snapshot.volume, 105.0);
+        state.adjust_volume(-10.0);
+        assert!((state.volume_percent() - 95.0).abs() < 1e-9);
+        state.adjust_volume(100.0);
+        assert_eq!(state.snapshot.volume, 150.0);
+        state.adjust_volume(-200.0);
+        assert_eq!(state.snapshot.volume, 0.0);
+    }
+
+    fn trim_test_state() -> AppState {
+        let mut state = AppState::new(std::sync::Arc::new(|| {}));
+        let tb = media_core::Rational::new(1, 30).unwrap();
+        let entries = (0..300)
+            .map(|i| media_core::FrameEntry {
+                pts: i,
+                duration: Some(1),
+                keyframe: i % 30 == 0,
+                size: 1000,
+            })
+            .collect();
+        state.current_index = Some(media_core::FrameIndex {
+            time_base: tb,
+            start_time: Some(0),
+            entries,
+            has_reordering: false,
+            reliable: true,
+            version: 2,
+        });
+        state.snapshot.path = Some("clip.mp4".into());
+        state.snapshot.duration_secs = 10.0;
+        state.snapshot.position_secs = 0.0;
+        state.snapshot.video_width = 1920;
+        state.snapshot.video_height = 1080;
+        state.hud_alpha = 1.0;
+        state.trim_mode = true;
+        state.trim_anim = 1.0;
+        state.reset_trim_bounds();
+        state
+    }
+
+    #[test]
+    fn trim_time_fields_commit_cancel_and_reject_crossed_times() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let mut state = trim_test_state();
+        let run = |state: &mut AppState, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_ui(ctx, state);
+                },
+            );
+        };
+        run(&mut state, vec![]);
+        run(&mut state, vec![]);
+        let bar = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new("osc_bar_rect")))
+            .unwrap();
+        let click = |state: &mut AppState, x| {
+            let pos = bar.min + vec2(x, 21.0);
+            for pressed in [true, false] {
+                run(
+                    state,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        click(&mut state, 62.0);
+        run(&mut state, vec![egui::Event::Text("2.5".into())]);
+        run(&mut state, vec![key(egui::Key::Enter)]);
+        assert_eq!(state.trim_in_idx, 75);
+        click(&mut state, 170.0);
+        run(&mut state, vec![egui::Event::Text("1".into())]);
+        click(&mut state, 400.0);
+        assert_eq!((state.trim_in_idx, state.trim_out_idx), (75, 299));
+        assert!(state.toast.take().is_some_and(|t| t.is_error));
+        click(&mut state, 170.0);
+        run(&mut state, vec![egui::Event::Text("5".into())]);
+        run(&mut state, vec![key(egui::Key::Escape)]);
+        assert_eq!(state.trim_out_idx, 299);
+        assert!(state.toast.is_none());
+        click(&mut state, 145.0);
+        run(&mut state, vec![egui::Event::Text("5".into())]);
+        click(&mut state, 400.0);
+        assert_eq!(state.trim_out_idx, 150);
+    }
+
+    #[test]
+    fn quick_trim_in_drag_never_jumps_playhead() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut state = trim_test_state();
+        // Simulate stale scrub_preview_secs left behind from an earlier scrub near the end.
+        state.scrub_preview_secs = 8.5;
+
+        let track = Rect::from_min_size(pos2(100.0, 600.0), vec2(1000.0, 36.0));
+        let run_frame =
+            |ctx: &egui::Context, state: &mut AppState, t: f64, events: Vec<egui::Event>| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        predicted_dt: 1.0 / 60.0,
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::Area::new(Id::new("trim_test_area"))
+                            .fixed_pos(track.min)
+                            .show(ctx, |ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(track.size(), Sense::hover());
+                                draw_artcraft_trim_timeline(ui, state, r);
+                            });
+                    },
+                );
+            };
+
+        // Warm up layout so egui's Area records its rect before pointer events arrive.
+        run_frame(&ctx, &mut state, 0.0, vec![]);
+        let in_pos = pos2(track.min.x + 5.5, track.center().y);
+        run_frame(
+            &ctx,
+            &mut state,
+            0.005,
+            vec![egui::Event::PointerMoved(in_pos)],
+        );
+
+        // Frame 1: press down on the start handle without moving yet — playhead must NOT
+        // jump to stale scrub_preview_secs (8.5s)!
+        run_frame(
+            &ctx,
+            &mut state,
+            1.0 / 60.0,
+            vec![
+                egui::Event::PointerMoved(in_pos),
+                egui::Event::PointerButton {
+                    pos: in_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            state.playhead_position_secs() < 0.05,
+            "playhead jumped to stale preview on handle press: {}",
+            state.playhead_position_secs()
+        );
+
+        // Frame 2: quick drag right by 250px (~2.5s) — playhead moves monotonically forward.
+        let drag_pos = pos2(in_pos.x + 250.0, in_pos.y);
+        run_frame(
+            &ctx,
+            &mut state,
+            2.0 / 60.0,
+            vec![egui::Event::PointerMoved(drag_pos)],
+        );
+        let mid_pos = state.playhead_position_secs();
+        assert!(
+            (2.0..=3.0).contains(&mid_pos),
+            "expected playhead near ~2.5s while dragging start handle, got {mid_pos} (trim_in_idx={}, dragging={}, dragged_id={:?}, layer={:?})",
+            state.trim_in_idx,
+            state.dragging_trim_handle,
+            ctx.dragged_id(),
+            ctx.layer_id_at(in_pos),
+        );
+
+        // Frame 3: release — playhead stays locked right at the released start mark.
+        run_frame(
+            &ctx,
+            &mut state,
+            3.0 / 60.0,
+            vec![egui::Event::PointerButton {
+                pos: drag_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            (state.playhead_position_secs() - mid_pos).abs() < 0.05,
+            "playhead jumped on release: before={mid_pos}, after={}",
+            state.playhead_position_secs()
+        );
     }
 }

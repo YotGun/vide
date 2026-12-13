@@ -8,6 +8,63 @@
 use std::io;
 use std::path::Path;
 
+pub const NAME_TOO_LONG: &str = "FILENAME OR PATH TOO LONG";
+
+/// Check the complete component, including the extension retained by the editor.
+/// The actual volume can impose additional limits, especially on network drives.
+pub fn validate_filename(name: &str, os: &str) -> Result<(), &'static str> {
+    let invalid = "INVALID FILENAME CHARACTERS";
+    if matches!(name, "" | "." | "..") || name.contains('/') || name.chars().any(char::is_control) {
+        return Err(invalid);
+    }
+    match os {
+        "windows" => {
+            if name.encode_utf16().count() > 255 {
+                return Err(NAME_TOO_LONG);
+            }
+            if name.contains(['<', '>', ':', '"', '\\', '|', '?', '*'])
+                || name.ends_with(['.', ' '])
+            {
+                return Err(invalid);
+            }
+            let base = name
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_uppercase();
+            let device = base
+                .strip_prefix("COM")
+                .or_else(|| base.strip_prefix("LPT"));
+            if matches!(
+                base.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            ) || device.is_some_and(|d| d.chars().count() == 1 && "123456789¹²³".contains(d))
+            {
+                return Err("RESERVED WINDOWS FILENAME");
+            }
+        }
+        "macos" => {
+            if name.starts_with('.') || name.contains(':') {
+                return Err(invalid);
+            }
+            // Don't apply a Windows UTF-16 or Linux byte limit to a Mac volume.
+            // Let renamex_np enforce its own encoding and normalization rules.
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn name_too_long(err: &io::Error) -> bool {
+    match std::env::consts::OS {
+        "windows" => err.raw_os_error() == Some(206), // ERROR_FILENAME_EXCED_RANGE
+        "macos" => err.raw_os_error() == Some(63),    // ENAMETOOLONG
+        "linux" => err.raw_os_error() == Some(36),    // ENAMETOOLONG
+        _ => false,
+    }
+}
+
 /// Rename `from` to `to`, failing with `ErrorKind::AlreadyExists` if `to` names another file.
 /// A rename onto the same file under a different spelling (case-only change) is allowed.
 pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
@@ -185,6 +242,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn rename_checks_the_complete_windows_component() {
+        let limit = format!("{}a.mp4", "🎥".repeat(125));
+        assert!(validate_filename(&limit, "windows").is_ok());
+        assert_eq!(
+            validate_filename(&format!("a{limit}"), "windows"),
+            Err(NAME_TOO_LONG)
+        );
+        for bad in [
+            "NUL.mp4",
+            "con.extra.mov",
+            "Lpt².mkv",
+            "com1 .mp4",
+            "a?.mov",
+            "a.",
+            "a:b",
+        ] {
+            assert!(validate_filename(bad, "windows").is_err(), "{bad}");
+        }
+        assert!(validate_filename("concert.mp4", "windows").is_ok());
+    }
+
+    #[test]
+    fn rename_uses_mac_filename_rules() {
+        for bad in ["a:b.mp4", "../clip.mp4", ".hidden.mp4", "a\0b.mp4"] {
+            assert!(validate_filename(bad, "macos").is_err(), "{bad}");
+        }
+        for valid in ["CON.mp4", "What?.mov", "撮影".repeat(80).as_str()] {
+            assert!(validate_filename(valid, "macos").is_ok());
+        }
+    }
+
+    #[test]
+    fn overlong_rename_preserves_the_original_file() {
+        let d = dir("long_name");
+        let original = d.join("original.mp4");
+        std::fs::write(&original, b"sample").unwrap();
+        let long = d.join(format!("{}.mp4", "abcdef".repeat(24)));
+        rename_no_replace(&original, &long).unwrap();
+
+        let invalid = format!("{}.mp4", "x".repeat(500));
+        match validate_filename(&invalid, std::env::consts::OS) {
+            Err(message) => assert_eq!(message, NAME_TOO_LONG),
+            Ok(()) => {
+                let err = rename_no_replace(&long, &d.join(invalid)).unwrap_err();
+                assert!(name_too_long(&err), "{err}");
+            }
+        }
+        assert_eq!(std::fs::read(&long).unwrap(), b"sample");
+        rename_no_replace(&long, &original).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

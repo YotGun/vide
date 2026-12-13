@@ -19,7 +19,7 @@
 
 Open a file, move through its folder and trim a clip without leaving playback. vide uses Rust, libmpv and OpenGL for playback, with FFmpeg for indexing and export.
 
-Audio files open with the VIDE logo and a full-size playback timeline. Supported formats include MP3, M4A, AAC, WAV, FLAC, Ogg, Opus, AIFF, ALAC and WMA. Frame stepping, trimming and export require video.
+Audio files open with the vide logo and a full-size playback timeline. Supported formats include MP3, M4A, AAC, WAV, FLAC, Ogg, Opus, AIFF, ALAC and WMA. Frame stepping, trimming and export require video.
 
 **Frame accuracy and lossless video are separate properties.** You choose the first and last frames to keep. When the codec and cut points allow it, vide copies the original video without re-encoding. Other cuts may need a partial or full re-encode. See [Trimming and export](#trimming-and-export) for the trade-offs.
 
@@ -54,6 +54,8 @@ Check [GitHub Releases](https://github.com/YotGun/vide/releases) for available b
 
 Press `T` to enter Trim mode. Step with `,` and `.`, mark the first frame with `I` and the last with `O`, then press `Ctrl+E`. Both marked frames are included.
 
+Click **IN** or **OUT** to enter seconds or a timestamp such as `01:23.500`. Press Enter to apply or Escape to cancel. vide snaps to the nearest frame and keeps the previous selection if the time is invalid.
+
 | Native export method | When vide uses it | Video quality |
 |---|---|---|
 | Stream copy | The index, codec and both boundaries allow copying. With reordered frames, the frame after OUT generally needs to be a keyframe or the clip must reach the end. | Original compressed video |
@@ -71,17 +73,17 @@ vide writes a temporary file before replacing the destination. For native export
 
 ## Screenshots
 
-### Main Menu
-![vide main menu](docs/screenshots/main-menu.png)
+### Borderless playback
+![vide playing a 4K clip with the timeline and playback controls visible](docs/screenshots/playback.png)
 
-### Borderless Playback
-![vide playback HUD](docs/screenshots/playback.png)
+### Frame-by-frame trimming
+![Trim handles marking an 8.27-second selection in the sample clip](docs/screenshots/trim-mode.png)
 
-### Frame-Exact Trim Timeline
-![vide trim mode](docs/screenshots/trim-mode.png)
+### Export as video or GIF
+![Export dialog showing the 248-frame selection, estimated file size, and MP4 output settings](docs/screenshots/export-sheet.png)
 
-### Native / GIF Export Sheet
-![vide export sheet](docs/screenshots/export-sheet.png)
+### Open a file
+![vide start screen with an Open File button and drag-and-drop instructions](docs/screenshots/main-menu.png)
 
 ---
 
@@ -118,7 +120,7 @@ vide writes a temporary file before replacing the destination. For native export
 
 ### Windows runtime for 0.2.0
 
-The installer and portable ZIP include the x64 Vulkan loader used by libmpv, FFmpeg, FFprobe and their shared libraries. Vide links the Visual C++ runtime statically. No separate runtime installer is needed on standard Windows 10/11 x64 with a working OpenGL 3.2 or newer graphics driver. The release scripts verify the downloaded archives against pinned SHA-256 hashes.
+The installer and portable ZIP include the x64 Vulkan loader used by libmpv, FFmpeg, FFprobe and their shared libraries. vide links the Visual C++ runtime statically. No separate runtime installer is needed on standard Windows 10/11 x64 with a working OpenGL 3.2 or newer graphics driver. The release scripts verify the downloaded archives against pinned SHA-256 hashes.
 
 | Component | Build |
 |---|---|
@@ -225,7 +227,7 @@ Windows and macOS packages include third-party notices. Linux uses system media 
 
 ## Known Limitations
 
-- **Mac compatibility** — The 0.2.0 DMG requires Apple Silicon and macOS 26.0 or later because of its bundled media libraries. Intel Macs and older macOS versions are unsupported.
+- **Mac compatibility** — The DMG requires Apple Silicon and macOS 26.0 or later because of its bundled media libraries. Intel Macs and older macOS versions are unsupported.
 - **First launch on Mac** — The app is ad-hoc signed and hasn’t been notarized by Apple. If Gatekeeper blocks it, verify the download came from this project’s GitHub release. If you trust it, open **System Settings → Privacy & Security** and choose **Open Anyway** for vide.
 - **HEVC** has no Smart Render path. Cuts that cannot use stream copy or an edit list require a full encode.
 - **HDR**: video is drawn through an 8-bit buffer, so HDR/EDR output isn't supported yet.

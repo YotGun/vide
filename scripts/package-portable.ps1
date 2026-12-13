@@ -1,6 +1,6 @@
 # Builds vide in release mode and packages a standalone portable ZIP under dist/.
 param(
-    [string]$Version = "0.3.0"
+    [string]$Version = "0.3.1"
 )
 
 $ErrorActionPreference = "Stop"

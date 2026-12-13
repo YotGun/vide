@@ -829,6 +829,13 @@ impl VideApp {
             return;
         }
 
+        if self.state.save_sheet_open {
+            if physical == PhysicalKey::Code(KeyCode::Escape) && !self.state.export_running {
+                self.state.save_sheet_open = false;
+            }
+            return;
+        }
+
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
 
@@ -885,17 +892,10 @@ impl VideApp {
                 self.state.poke_hud();
             }
             PhysicalKey::Code(KeyCode::ArrowUp) => {
-                let v = (self.state.snapshot.volume + 5.0).min(150.0);
-                if self.state.snapshot.muted {
-                    self.state.send_cmd(PlaybackCommand::SetMute(false));
-                }
-                self.state.send_cmd(PlaybackCommand::SetVolume(v));
-                self.state.poke_hud();
+                self.state.adjust_volume(5.0);
             }
             PhysicalKey::Code(KeyCode::ArrowDown) => {
-                let v = (self.state.snapshot.volume - 5.0).max(0.0);
-                self.state.send_cmd(PlaybackCommand::SetVolume(v));
-                self.state.poke_hud();
+                self.state.adjust_volume(-5.0);
             }
             PhysicalKey::Code(KeyCode::KeyM) => {
                 let next = !self.state.snapshot.muted;
@@ -1140,18 +1140,15 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     rt.window.request_redraw();
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } if !consumed_by_egui => {
+            WindowEvent::MouseWheel { delta, .. }
+                if !consumed_by_egui && !self.state.save_sheet_open =>
+            {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y as f64,
                     MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
                 };
                 if dy.abs() > 0.01 {
-                    let next = (self.state.snapshot.volume + dy * 5.0).clamp(0.0, 150.0);
-                    if self.state.snapshot.muted && dy > 0.0 {
-                        self.state.send_cmd(PlaybackCommand::SetMute(false));
-                    }
-                    self.state.send_cmd(PlaybackCommand::SetVolume(next));
-                    self.state.poke_hud();
+                    self.state.adjust_volume(dy * 5.0);
                     if let Some(rt) = &self.gl_rt {
                         rt.window.request_redraw();
                     }

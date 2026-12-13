@@ -94,30 +94,38 @@ pub fn paint_chevron_right(
     painter.add(Shape::line(vec![top, mid, bot], stroke));
 }
 
-pub fn paint_skip_back(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let r = size * 0.37;
-    for offset in [-r * 0.48, r * 0.52] {
-        let cx = center.x + offset;
-        let pts = vec![
-            pos2(cx + r * 0.5, center.y - r * 0.74),
-            pos2(cx - r * 0.58, center.y),
-            pos2(cx + r * 0.5, center.y + r * 0.74),
-        ];
-        painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-    }
-}
-
-pub fn paint_skip_forward(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let r = size * 0.37;
-    for offset in [-r * 0.52, r * 0.48] {
-        let cx = center.x + offset;
-        let pts = vec![
-            pos2(cx - r * 0.5, center.y - r * 0.74),
-            pos2(cx + r * 0.58, center.y),
-            pos2(cx - r * 0.5, center.y + r * 0.74),
-        ];
-        painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-    }
+/// Use the play button's antialiased edges and keep the numerals upright.
+pub fn paint_time_jump(
+    painter: &Painter,
+    center: Pos2,
+    forward: bool,
+    seconds: u32,
+    color: Color32,
+) {
+    let dir = if forward { 1.0 } else { -1.0 };
+    let hub = center + vec2(0.0, 1.0);
+    let arc = (0..=32)
+        .map(|i| {
+            let angle = (315.0 * i as f32 / 32.0).to_radians();
+            hub + vec2(-dir * angle.sin(), -angle.cos()) * 8.0
+        })
+        .collect();
+    painter.add(Shape::line(arc, Stroke::new(1.65, color)));
+    let head = hub - vec2(0.0, 8.0);
+    painter.add(Shape::convex_polygon(
+        vec![
+            head + vec2(-dir, -dir * 3.25),
+            head + vec2(dir * 3.25, 0.0),
+            head + vec2(-dir, dir * 3.25),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    // The proportional font has an open zero even at toolbar size.
+    let digits =
+        painter.layout_no_wrap(seconds.to_string(), egui::FontId::proportional(8.5), color);
+    let top_left = hub - digits.mesh_bounds.center().to_vec2();
+    painter.galley(top_left, digits, color);
 }
 
 pub fn paint_volume(
@@ -318,40 +326,21 @@ pub fn paint_win_close(painter: &Painter, center: Pos2, color: Color32) {
     painter.line_segment([pos2(cx + d, cy - d), pos2(cx - d, cy + d)], stroke);
 }
 
-pub fn paint_step_back(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let r = size * 0.38;
-    painter.rect_filled(
-        Rect::from_center_size(
-            pos2(snap(center.x - r * 0.68), snap(center.y)),
-            vec2(2.0, (r * 1.48).round()),
-        ),
-        0.0,
+pub fn paint_frame_step(painter: &Painter, center: Pos2, forward: bool, color: Color32) {
+    let dir = if forward { 1.0 } else { -1.0 };
+    let base = center - vec2(dir * 6.0, 0.0);
+    painter.add(Shape::convex_polygon(
+        vec![
+            base - vec2(0.0, dir * 6.0),
+            center + vec2(dir * 2.0, 0.0),
+            base + vec2(0.0, dir * 6.0),
+        ],
         color,
-    );
-    let pts = vec![
-        pos2(center.x + r * 0.74, center.y - r * 0.74),
-        pos2(center.x - r * 0.34, center.y),
-        pos2(center.x + r * 0.74, center.y + r * 0.74),
-    ];
-    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
-pub fn paint_step_forward(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let r = size * 0.38;
-    painter.rect_filled(
-        Rect::from_center_size(
-            pos2(snap(center.x + r * 0.68), snap(center.y)),
-            vec2(2.0, (r * 1.48).round()),
-        ),
-        0.0,
-        color,
-    );
-    let pts = vec![
-        pos2(center.x - r * 0.74, center.y - r * 0.74),
-        pos2(center.x + r * 0.34, center.y),
-        pos2(center.x - r * 0.74, center.y + r * 0.74),
-    ];
-    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        Stroke::NONE,
+    ));
+    // Snap the stop bar separately so the gap stays open at small sizes.
+    let x = if forward { 12 } else { 2 };
+    paint_pixel_rects(painter, center, 16.0, color, &[(x, 2, 2, 12)]);
 }
 
 /// Snap the drawn size to physical pixels while keeping the requested center.
