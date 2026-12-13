@@ -26,7 +26,7 @@ CACHE="$ROOT/target/pkg-cache"
 STAGE="$ROOT/target/pkg-stage"
 mkdir -p "$DIST" "$CACHE"
 
-VIDEO_EXTS=(mp4 m4v mov mkv webm avi mpg mpeg ts m2ts mts flv wmv)
+VIDEO_EXTS=(mp4 m4v mov mkv webm avi mpg mpeg ts m2ts mts flv wmv mp3 m4a aac wav flac ogg opus aiff aif alac wma)
 
 log() { printf '\033[1;36m==> %s\033[0m\n' "$*"; }
 
@@ -241,12 +241,12 @@ build_macos() {
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>GPL-2.0-or-later</string>
   <key>CFBundleDocumentTypes</key><array><dict>
-    <key>CFBundleTypeName</key><string>Video</string>
+    <key>CFBundleTypeName</key><string>Media</string>
     <key>CFBundleTypeRole</key><string>Viewer</string>
     <key>LSHandlerRank</key><string>Alternate</string>
     <key>CFBundleTypeExtensions</key><array>$exts</array>
     <key>LSItemContentTypes</key><array>
-      <string>public.movie</string><string>public.mpeg-4</string><string>com.apple.quicktime-movie</string>
+      <string>public.audio</string><string>public.movie</string><string>public.mpeg-4</string><string>com.apple.quicktime-movie</string>
       <string>org.matroska.mkv</string><string>org.webmproject.webm</string><string>public.avi</string>
       <string>public.mpeg</string><string>public.mpeg-2-transport-stream</string>
     </array>
@@ -360,7 +360,8 @@ build_linux() {
 
   local mimes=""
   for m in video/mp4 video/x-m4v video/quicktime video/x-matroska video/webm video/x-msvideo \
-           video/mpeg video/mp2t video/x-flv video/x-ms-wmv; do mimes+="$m;"; done
+           video/mpeg video/mp2t video/x-flv video/x-ms-wmv \
+           audio/mpeg audio/mp4 audio/aac audio/x-wav audio/flac audio/ogg audio/opus audio/x-aiff audio/x-ms-wma; do mimes+="$m;"; done
 
   local root="$STAGE/linux/deb"; rm -rf "$STAGE/linux" && mkdir -p "$root"/{DEBIAN,usr/bin,usr/share/applications,usr/share/icons/hicolor/512x512/apps,usr/share/doc/vide}
   install -m755 "$bin" "$root/usr/bin/vide"

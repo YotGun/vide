@@ -1,6 +1,6 @@
 name = "vide"
 productName = "vide"
-version = "0.2.1"
+version = "0.3.0"
 identifier = "io.github.yotgun.vide"
 publisher = "YotGun"
 homepage = "https://github.com/YotGun/vide"
@@ -25,6 +25,12 @@ main = true
 extensions = ["mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "m2ts", "mts", "flv", "wmv"]
 name = "vide Video"
 description = "Video file"
+role = "viewer"
+
+[[fileAssociations]]
+extensions = ["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff", "aif", "alac", "wma"]
+name = "vide Audio"
+description = "Audio file"
 role = "viewer"
 
 [nsis]

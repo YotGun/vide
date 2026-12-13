@@ -367,7 +367,9 @@ function Build-Linux {
     $bin = 'target/x86_64-unknown-linux-gnu/release/vide'
 
     $mimes = (@('video/mp4', 'video/x-m4v', 'video/quicktime', 'video/x-matroska', 'video/webm', 'video/x-msvideo',
-            'video/mpeg', 'video/mp2t', 'video/x-flv', 'video/x-ms-wmv') | ForEach-Object { "$_;" }) -join ''
+            'video/mpeg', 'video/mp2t', 'video/x-flv', 'video/x-ms-wmv',
+            'audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/x-wav', 'audio/flac', 'audio/ogg',
+            'audio/opus', 'audio/x-aiff', 'audio/x-ms-wma') | ForEach-Object { "$_;" }) -join ''
 
     $root = Join-Path $Stage 'linux/deb'
     if (Test-Path "$Stage/linux") { Remove-Item -Recurse -Force "$Stage/linux" }

@@ -19,6 +19,8 @@
 
 Open a file, move through its folder and trim a clip without leaving playback. vide uses Rust, libmpv and OpenGL for playback, with FFmpeg for indexing and export.
 
+Audio files open with the VIDE logo and a full-size playback timeline. Supported formats include MP3, M4A, AAC, WAV, FLAC, Ogg, Opus, AIFF, ALAC and WMA. Frame stepping, trimming and export require video.
+
 **Frame accuracy and lossless video are separate properties.** You choose the first and last frames to keep. When the codec and cut points allow it, vide copies the original video without re-encoding. Other cuts may need a partial or full re-encode. See [Trimming and export](#trimming-and-export) for the trade-offs.
 
 ---

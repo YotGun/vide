@@ -601,6 +601,14 @@ impl AppState {
         self.snapshot.path.is_some() && !self.loading_from_landing
     }
 
+    pub fn is_audio_only(&self) -> bool {
+        self.snapshot.path.is_some()
+            && self.current_probe.as_ref().map_or_else(
+                || self.snapshot.video_width == 0 && !self.snapshot.audio_codec.is_empty(),
+                |probe| probe.video.is_none() && !probe.audio_streams.is_empty(),
+            )
+    }
+
     /// Called by `main.rs` once libmpv has rendered an actual video frame into `VideoFbo`.
     /// Fits the window cleanly behind a brief flat `#121316` canvas, then performs a clean simple fade!
     pub fn notify_video_frame_rendered(&mut self) {
@@ -870,13 +878,7 @@ impl AppState {
         let wake = self.wakeup.clone();
         std::thread::spawn(move || {
             let files = rfd::FileDialog::new()
-                .add_filter(
-                    "Media Files",
-                    &[
-                        "mp4", "m4v", "mov", "mkv", "webm", "avi", "ts", "m2ts", "mpg", "mpeg",
-                        "flv", "wmv", "mp3", "m4a", "wav", "flac", "ogg", "opus",
-                    ],
-                )
+                .add_filter("Media Files", navigation::MEDIA_EXTENSIONS)
                 .pick_files();
             let _ = tx.send(BgMessage::OpenFilesPicked(files));
             wake();
@@ -1189,6 +1191,9 @@ impl AppState {
     }
 
     pub fn step_frame(&mut self, dir: StepDirection) {
+        if self.is_audio_only() {
+            return;
+        }
         if self.snapshot.state == PlaybackState::Playing {
             self.send_cmd(PlaybackCommand::Pause);
         }
@@ -1239,6 +1244,9 @@ impl AppState {
     }
 
     pub fn toggle_trim_mode(&mut self) {
+        if self.is_audio_only() {
+            return;
+        }
         if self.snapshot.path.is_none() {
             return;
         }
@@ -1337,6 +1345,9 @@ impl AppState {
     }
 
     pub fn open_save_sheet(&mut self) {
+        if self.is_audio_only() {
+            return;
+        }
         if self.snapshot.path.is_none() || self.current_index.is_none() {
             self.show_toast("Preparing exact frame index…".into(), false, None);
             return;
@@ -1652,6 +1663,16 @@ impl AppState {
             {
                 self.last_fitted_dims = dims;
                 self.pending_aspect_fit = Some(dims);
+            }
+        }
+
+        if self.is_audio_only() {
+            // Audio has no frame bounds or aspect ratio, even after switching from video.
+            self.trim_mode = false;
+            if self.last_fitted_dims != (0, 0) {
+                self.last_fitted_dims = (0, 0);
+                self.pending_aspect_fit = None;
+                self.aspect_lock_changed = true;
             }
         }
 
@@ -1973,12 +1994,13 @@ impl AppState {
             || self.dragging_trim_handle;
         let keep_hud_visible =
             if (self.ui_manually_hidden && !self.save_sheet_open && !self.export_running)
-                || (self.pointer_outside && !in_use_outside)
+                || (self.pointer_outside && !in_use_outside && !self.is_audio_only())
             {
                 false
             } else {
                 self.snapshot.path.is_none()
                     || self.snapshot.state != PlaybackState::Playing
+                    || self.is_audio_only()
                     || self.trim_mode
                     || self.editing_title
                     || self.delete_confirm_open

@@ -241,6 +241,8 @@ impl MpvBackend {
             ("hr-seek-demuxer-offset", "0"),
             ("demuxer-seekable-cache", "yes"),
             ("cache", "yes"),
+            // Attached album art should not create a video surface or trigger aspect fitting.
+            ("audio-display", "no"),
             ("audio-wait-open", "0"),
             ("sws-fast", "yes"),
             ("osc", "no"),
@@ -256,6 +258,10 @@ impl MpvBackend {
             set_opt(&api, handle, k, v);
         }
 
+        if vo == "null" {
+            // Headless playback tests must work without a sound device.
+            set_opt(&api, handle, "ao", "null");
+        }
         let init_rc = unsafe { (api.initialize)(handle) };
         if init_rc < 0 {
             let err = api.err_str(init_rc);

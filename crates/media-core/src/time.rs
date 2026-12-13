@@ -240,4 +240,15 @@ mod tests {
         assert_eq!(ts.format_hms_ms(), "00:00:12.345");
         assert_eq!(ts.format_compact(), "00:12");
     }
+
+    #[test]
+    fn timestamps_keep_hours_past_one_hour() {
+        assert_eq!(format_secs_compact(3599.0), "59:59");
+        assert_eq!(format_secs_compact(3600.0), "1:00:00");
+        assert_eq!(format_secs_compact(3661.0), "1:01:01");
+        assert_eq!(format_secs_compact(36000.0), "10:00:00");
+        assert_eq!(format_secs_hms_ms(3600.0), "01:00:00.000");
+        assert_eq!(format_secs_hms_ms(3661.25), "01:01:01.250");
+        assert_eq!(format_micros_compact(-3_600_000_000), "-1:00:00");
+    }
 }

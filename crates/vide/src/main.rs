@@ -258,7 +258,7 @@ impl VideApp {
             fs_veil_t: 0.0,
             was_maximized_before_fs: false,
             surface_size: (0, 0),
-            last_min_inner_size: (540, 480),
+            last_min_inner_size: (540, 340),
             maximized_dirty: true,
             #[cfg(target_os = "macos")]
             applied_aspect: None,
@@ -279,7 +279,7 @@ impl VideApp {
             .with_decorations(platform::NATIVE_DECORATIONS)
             .with_visible(false)
             .with_inner_size(LogicalSize::new(1240.0, 720.0))
-            .with_min_inner_size(LogicalSize::new(540.0, 480.0));
+            .with_min_inner_size(LogicalSize::new(540.0, 340.0));
         // Hide the menu bar and Dock outright in fullscreen (not auto-reveal on hover), matching
         // a Win32 borderless fullscreen window.
         #[cfg(target_os = "macos")]
@@ -449,26 +449,6 @@ impl VideApp {
         let Some(rt) = self.gl_rt.as_mut() else {
             return;
         };
-
-        // Keep window minimum size synchronized so the main menu NEVER crops content when resized
-        let desired_min = if !self.state.is_video_view_active() {
-            let recents = self.state.recent_files.len().min(5) as u32;
-            let min_h = if recents == 0 {
-                340
-            } else {
-                (316 + recents * 34).min(500)
-            };
-            (540u32, min_h)
-        } else {
-            (480u32, 270u32)
-        };
-        if desired_min != self.last_min_inner_size {
-            self.last_min_inner_size = desired_min;
-            rt.window.set_min_inner_size(Some(LogicalSize::new(
-                desired_min.0 as f64,
-                desired_min.1 as f64,
-            )));
-        }
 
         // Advance cinema-grade fullscreen darken/reveal transition (fixes maximized -> fullscreen glitch!)
         if self.state.req_toggle_fullscreen {
@@ -697,7 +677,7 @@ impl VideApp {
             }
         }
 
-        if self.state.is_video_view_active() && rt.video_fbo.valid {
+        if self.state.is_video_view_active() && !self.state.is_audio_only() && rt.video_fbo.valid {
             unsafe {
                 rt.gl.disable(glow::SCISSOR_TEST);
                 rt.gl.disable(glow::BLEND);
@@ -731,6 +711,24 @@ impl VideApp {
         let full_output = rt.egui_ctx.run(raw_input, |ctx| {
             ui_out = ui::draw_ui(ctx, &mut self.state);
         });
+
+        let desired_min = if !self.state.is_video_view_active() {
+            (
+                540u32,
+                ui::landing_min_height(self.state.recent_files.len()),
+            )
+        } else if self.state.is_audio_only() {
+            (480u32, 340u32)
+        } else {
+            (480u32, 270u32)
+        };
+        if desired_min != self.last_min_inner_size {
+            self.last_min_inner_size = desired_min;
+            rt.window.set_min_inner_size(Some(LogicalSize::new(
+                desired_min.0 as f64,
+                desired_min.1 as f64,
+            )));
+        }
 
         self.state.update_fades(
             dt,

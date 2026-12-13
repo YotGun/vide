@@ -42,10 +42,7 @@
         inset 0 12px 24px rgba(255, 255, 255, 0.96),
         inset 0 -18px 34px rgba(122, 118, 164, 0.42),
         inset 12px 0 24px rgba(255, 255, 255, 0.65),
-        inset -12px -6px 26px rgba(132, 128, 174, 0.28),
-        0 24px 44px -10px rgba(16, 10, 38, 0.42),
-        0 10px 20px -5px rgba(34, 18, 74, 0.24),
-        0 2px 6px rgba(16, 10, 38, 0.18);
+        inset -12px -6px 26px rgba(132, 128, 174, 0.28);
       transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 240ms ease;
     }
 
@@ -256,20 +253,15 @@
     <button class="export-btn" data-png="1024">HD PNG 1024px</button>
     <button class="export-btn" data-png="2048">Ultra HD 2048px</button>
   </div>
-  <div class="export-status" id="status">Multi-size Windows .ico (16–256px) and transparent HD PNGs</div>
+  <div class="export-status" id="status">Crisp squircle with interior shading only. Multi-size Windows .ico (16–256px) and transparent HD PNGs</div>
 
   <script>
     function buildExportSvg(size) {
       return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 512 512" fill="none">
   <defs>
-    <rect id="tile-rect" x="36" y="30" width="440" height="440" rx="108" ry="108" />
+    <rect id="tile-rect" x="8" y="8" width="496" height="496" rx="121.5" ry="121.5" />
     <clipPath id="tile-clip"><use href="#tile-rect" /></clipPath>
-
-    <filter id="tile-shadow" x="-20%" y="-20%" width="140%" height="145%">
-      <feDropShadow dx="0" dy="18" stdDeviation="16" flood-color="#100a26" flood-opacity="0.34" />
-      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#22124a" flood-opacity="0.18" />
-    </filter>
 
     <linearGradient id="cf-v" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#ffffff" />
@@ -289,7 +281,7 @@
       <path d="M0 0 H22 M0 11 H22 M0 0 V22 M11 0 V22" stroke="#8c88b4" stroke-opacity="0.16" stroke-width="1.1" />
     </pattern>
 
-    <linearGradient id="tile-bg" x1="256" y1="30" x2="256" y2="470" gradientUnits="userSpaceOnUse">
+    <linearGradient id="tile-bg" x1="256" y1="8" x2="256" y2="504" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff" />
       <stop offset="44%" stop-color="#f5f6fb" />
       <stop offset="78%" stop-color="#e5e8f3" />
@@ -304,20 +296,22 @@
       <stop offset="52%" stop-color="#ffffff" stop-opacity="0.32" />
       <stop offset="82%" stop-color="#ffffff" stop-opacity="0" />
     </radialGradient>
-    <linearGradient id="tile-diag" x1="36" y1="30" x2="360" y2="350" gradientUnits="userSpaceOnUse">
+    <linearGradient id="tile-diag" x1="8" y1="8" x2="380" y2="380" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.48" />
       <stop offset="52%" stop-color="#ffffff" stop-opacity="0.08" />
       <stop offset="76%" stop-color="#ffffff" stop-opacity="0" />
     </linearGradient>
-    <linearGradient id="tile-rim" x1="256" y1="30" x2="256" y2="470" gradientUnits="userSpaceOnUse">
+    <linearGradient id="tile-rim" x1="256" y1="8" x2="256" y2="504" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="1" />
       <stop offset="28%" stop-color="#ffffff" stop-opacity="0.6" />
       <stop offset="72%" stop-color="#c3c8e0" stop-opacity="0.32" />
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0.52" />
     </linearGradient>
-    <filter id="tile-inner-blur" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="16" />
-    </filter>
+    <linearGradient id="tile-inset" x1="256" y1="8" x2="256" y2="504" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7a76a4" stop-opacity="0" />
+      <stop offset="62%" stop-color="#7a76a4" stop-opacity="0" />
+      <stop offset="100%" stop-color="#6e6a98" stop-opacity="0.22" />
+    </linearGradient>
 
     <path
       id="play-shape"
@@ -358,16 +352,15 @@
     </linearGradient>
   </defs>
 
-  <use href="#tile-rect" fill="url(#tile-bg)" filter="url(#tile-shadow)" />
-
   <g clip-path="url(#tile-clip)">
+    <use href="#tile-rect" fill="url(#tile-bg)" />
     <use href="#tile-rect" fill="url(#tile-dome)" />
-    <rect x="36" y="30" width="440" height="440" fill="url(#cf-weave)" opacity="0.52" style="mix-blend-mode:multiply" />
-    <rect x="28" y="22" width="456" height="456" rx="116" fill="none" stroke="#7a76a4" stroke-width="26" opacity="0.34" transform="translate(-4, -10)" filter="url(#tile-inner-blur)" />
+    <rect x="8" y="8" width="496" height="496" fill="url(#cf-weave)" opacity="0.52" style="mix-blend-mode:multiply" />
+    <use href="#tile-rect" fill="url(#tile-inset)" />
     <use href="#tile-rect" fill="url(#tile-sheen)" />
     <use href="#tile-rect" fill="url(#tile-diag)" />
 
-    <g transform="translate(106.4, 100.4) scale(2.4933)">
+    <g transform="translate(87.36, 87.36) scale(2.810667)">
       <use href="#play-shape" fill="#2e1065" opacity="0.22" transform="translate(3, 10)" filter="url(#ambient-blur)" />
       <use href="#play-shape" fill="#140726" opacity="0.22" transform="translate(1.5, 4.5)" filter="url(#contact-blur)" />
       <use href="#play-shape" fill="url(#play-base)" />

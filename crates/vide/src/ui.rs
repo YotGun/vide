@@ -63,6 +63,7 @@ const H_TOGGLE: f32 = 20.0;
 const H_BAR_BTN: f32 = 28.0;
 const H_FORM_ROW: f32 = 28.0;
 const H_CTA: f32 = 32.0;
+const PLAYBACK_BAR_H: f32 = 108.0;
 
 const SPEED_BADGE_W: f32 = 42.0;
 const TRIM_IN_W: f32 = 66.0;
@@ -206,7 +207,7 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
 
     let edge_w = (screen.width() * 0.11).clamp(56.0, 124.0);
     let edge_top = screen.min.y + 48.0;
-    let bar_h_cur = 108.0 + (136.0 - 108.0) * state.trim_anim;
+    let bar_h_cur = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * state.trim_anim;
     let edge_bot = screen.max.y - (bar_h_cur + 24.0);
     let (in_left_edge, in_right_edge) =
         if video_active && !state.save_sheet_open && edge_bot > edge_top + 40.0 {
@@ -234,6 +235,14 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
         video_double_clicked: false,
         start_window_drag: false,
     };
+
+    if video_active && state.is_audio_only() {
+        icons::paint_app_icon(
+            &ctx.layer_painter(LayerId::background()),
+            screen.center(),
+            icon_size(screen),
+        );
+    }
 
     // Main menu stays displayed until the first real video frame is loaded;
     // once ready, aspect fit settles behind a flat #121316 veil and simply fades cleanly into the video!
@@ -365,181 +374,267 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
     out
 }
 
-/// Editorial ArtCraft empty landing canvas (`#121316`, geometric VIDE logo, exact hairline alignment).
-fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
-    let interactive = !state.loading_from_landing;
+fn icon_size(screen: Rect) -> f32 {
+    (screen.size().min_elem() * 0.22).clamp(72.0, 176.0)
+}
 
+const MAX_RECENTS: usize = 5;
+const RECENT_ROW_H: f32 = 32.0;
+const LANDING_ICON: f32 = 64.0;
+const LANDING_PAD: f32 = 20.0;
+const LANDING_MAX_W: f32 = 480.0;
+const LANDING_ROW_H: f32 = 36.0;
+
+fn landing_width(screen_w: f32) -> f32 {
+    (screen_w - 80.0).clamp(320.0, LANDING_MAX_W)
+}
+
+fn landing_body_height(count: usize, error_h: f32) -> f32 {
+    let err = if error_h > 0.0 {
+        S_SM + error_h + S_SM
+    } else {
+        0.0
+    };
+    let mut height = LANDING_PAD + LANDING_ICON + LANDING_PAD + LANDING_ROW_H + err;
+    if count > 0 {
+        height += LANDING_ROW_H + count.min(MAX_RECENTS) as f32 * RECENT_ROW_H;
+    }
+    height
+}
+
+pub fn landing_min_height(count: usize) -> u32 {
+    (landing_body_height(count, 0.0).ceil() as u32 + 48).max(340)
+}
+
+enum LandingAction {
+    Open,
+    Clear,
+    Recent(std::path::PathBuf),
+}
+
+fn landing_open_bar(ui: &mut egui::Ui, rect: Rect, loading: bool) -> bool {
+    let enabled = !loading;
+    let resp = ui.interact(
+        rect,
+        Id::new("landing_open_btn"),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let ht = ease_hover(ui.ctx().animate_bool_with_time(
+        Id::new("landing_open_btn_h"),
+        enabled && resp.hovered(),
+        HOVER_ANIM_SECS,
+    ));
+    let bg = if enabled {
+        lerp_color(INVERT_BG, INVERT_BG_HOVER, ht)
+    } else {
+        BG_HOVER
+    };
+    let fg = if enabled { INVERT_FG } else { INK_FAINT };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, bg);
+    painter.text(
+        pos2(rect.min.x + LANDING_PAD, rect.center().y),
+        Align2::LEFT_CENTER,
+        if loading { "LOADING" } else { "OPEN FILE" },
+        mono(T_CONTROL),
+        fg,
+    );
+    if enabled {
+        painter.text(
+            pos2(rect.max.x - LANDING_PAD, rect.center().y),
+            Align2::RIGHT_CENTER,
+            "↗",
+            mono(T_CONTROL),
+            fg,
+        );
+    }
+    if resp.clicked() {
+        note_control_click(ui.ctx());
+    }
+    enabled && resp.clicked()
+}
+
+fn landing_content(
+    ui: &mut egui::Ui,
+    screen: Rect,
+    recents: &[media_library::RecentItem],
+    loading_path: Option<&std::path::Path>,
+    error: Option<&str>,
+) -> Option<LandingAction> {
+    let mut action = None;
+    let loading = loading_path.is_some();
+    let painter = ui.painter().clone();
+    painter.rect_filled(screen, 0.0, BG_CANVAS);
+
+    let width = landing_width(screen.width());
+    let text_w = width - LANDING_PAD * 2.0 - LANDING_ICON - S_LG;
+    let message =
+        error.map(|text| painter.layout(text.to_owned(), mono(T_INPUT), DANGER_RED, text_w));
+    let error_h = message
+        .as_ref()
+        .map(|galley| galley.size().y)
+        .unwrap_or(0.0);
+    let shown = recents.len().min(MAX_RECENTS);
+    let height = landing_body_height(shown, error_h);
+    let panel = Rect::from_center_size(screen.center(), vec2(width, height));
+
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(panel), |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        let (mast, _) = ui.allocate_exact_size(
+            vec2(width, LANDING_PAD + LANDING_ICON + LANDING_PAD),
+            Sense::hover(),
+        );
+        let icon_center = pos2(
+            mast.min.x + LANDING_PAD + LANDING_ICON * 0.5,
+            mast.center().y,
+        );
+        icons::paint_app_icon(&painter, icon_center, LANDING_ICON);
+
+        let text_x = icon_center.x + LANDING_ICON * 0.5 + S_LG;
+        let text_block = 12.0 + 6.0 + 18.0 + 6.0 + 16.0;
+        let mut text_y = mast.center().y - text_block * 0.5;
+        painter.text(
+            pos2(text_x, text_y + 6.0),
+            Align2::LEFT_CENTER,
+            "01  /  MEDIA VIEWER",
+            mono(T_LABEL),
+            INK_FAINT,
+        );
+        painter.text(
+            pos2(mast.max.x - LANDING_PAD, text_y + 6.0),
+            Align2::RIGHT_CENTER,
+            env!("CARGO_PKG_VERSION"),
+            mono(T_LABEL),
+            INK_FAINT,
+        );
+        text_y += 12.0 + 6.0;
+        painter.text(
+            pos2(text_x, text_y + 9.0),
+            Align2::LEFT_CENTER,
+            "vide",
+            mono(T_SHEET_TITLE),
+            INK_STRONG,
+        );
+        text_y += 18.0 + 6.0;
+        painter.text(
+            pos2(text_x, text_y + 8.0),
+            Align2::LEFT_CENTER,
+            "Drop a video or audio file anywhere.",
+            sans(T_BODY),
+            INK_MUTED,
+        );
+
+        let (open, _) = ui.allocate_exact_size(vec2(width, LANDING_ROW_H), Sense::hover());
+        if landing_open_bar(ui, open, loading) {
+            action = Some(LandingAction::Open);
+        }
+        painter.line_segment(
+            [open.left_top(), open.right_top()],
+            Stroke::new(1.0, LINE_SOLID),
+        );
+
+        if let Some(message) = message {
+            let err_h = S_SM + message.size().y + S_SM;
+            let (row, _) = ui.allocate_exact_size(vec2(width, err_h), Sense::hover());
+            painter.galley(
+                pos2(row.min.x + LANDING_PAD, row.min.y + S_SM),
+                message,
+                DANGER_RED,
+            );
+        }
+
+        if shown > 0 {
+            let (hdr, _) = ui.allocate_exact_size(vec2(width, LANDING_ROW_H), Sense::hover());
+            painter.line_segment(
+                [hdr.left_top(), hdr.right_top()],
+                Stroke::new(1.0, LINE_SOLID),
+            );
+            painter.text(
+                pos2(hdr.min.x + LANDING_PAD, hdr.center().y),
+                Align2::LEFT_CENTER,
+                "02  /  RECENT",
+                mono(T_LABEL),
+                INK_FAINT,
+            );
+            let clr_rect = Rect::from_min_size(
+                pos2(hdr.max.x - LANDING_PAD - 52.0, hdr.center().y - 9.0),
+                vec2(52.0, 18.0),
+            );
+            let clr_resp = ui
+                .interact(clr_rect, Id::new("landing_clear_recents"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let clr_ht = ease_hover(ui.ctx().animate_bool_with_time(
+                Id::new("landing_clear_recents_h"),
+                clr_resp.hovered() && !loading,
+                HOVER_ANIM_SECS,
+            ));
+            if clr_ht > 0.01 {
+                ui.painter()
+                    .rect_filled(clr_rect, 0.0, with_alpha(INVERT_BG, clr_ht));
+            }
+            ui.painter().rect_stroke(
+                clr_rect,
+                0.0,
+                Stroke::new(1.0, lerp_color(LINE_SOLID, INVERT_BG, clr_ht)),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                clr_rect.center(),
+                Align2::CENTER_CENTER,
+                "CLEAR",
+                mono(10.0),
+                lerp_color(INK_MUTED, INVERT_FG, clr_ht),
+            );
+            let clear_clicked = !loading && clr_resp.clicked();
+
+            let mut open_recent = None;
+            for (idx, item) in recents.iter().take(MAX_RECENTS).enumerate() {
+                let is_loading_item = loading_path == Some(item.path.as_path());
+                let row_resp =
+                    artcraft_numbered_row(ui, idx, "–", &item.display_name, width, is_loading_item);
+                if !loading && row_resp.clicked() {
+                    open_recent = Some(item.path.clone());
+                }
+            }
+            if clear_clicked {
+                action = Some(LandingAction::Clear);
+            } else if let Some(path) = open_recent {
+                action = Some(LandingAction::Recent(path));
+            }
+        }
+    });
+
+    painter.rect_stroke(panel, 0.0, Stroke::new(1.0, LINE_SOLID), StrokeKind::Inside);
+    action
+}
+
+fn draw_empty_landing(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     egui::Area::new(Id::new("empty_landing"))
         .fixed_pos(screen.min)
-        .interactable(interactive)
+        .interactable(!state.loading_from_landing)
         .order(Order::Background)
         .show(ctx, |ui| {
-            let painter = ui.painter().clone();
-            painter.rect_filled(screen, 0.0, BG_CANVAS);
-
-            let content_w = (screen.width() - 96.0).clamp(360.0, 620.0);
-            let recents_count = state.recent_files.len().min(5);
-            let has_err = state.backend_error.is_some();
-
-            // Exact deterministic height calculation (zero vertical centering drift!)
-            let header_h =
-                16.0 + 14.0 + 38.0 + 12.0 + 18.0 + if has_err { 28.0 } else { 0.0 } + 22.0 + 34.0;
-            let recents_h = if recents_count > 0 {
-                28.0 + 1.0 + 16.0 + 16.0 + 10.0 + (recents_count as f32) * 32.0
-            } else {
-                0.0
-            };
-            let total_h = (header_h + recents_h).min(screen.height() - 64.0);
-            let content_rect = Rect::from_center_size(screen.center(), vec2(content_w, total_h));
-
-            let inner_resp =
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-
-                    ui.label(
-                        egui::RichText::new("01 / MEDIA VIEWER")
-                            .size(T_LABEL)
-                            .family(FontFamily::Monospace)
-                            .color(INK_FAINT),
-                    );
-                    ui.add_space(14.0);
-
-                    // Bespoke Swiss-modernist geometric vector `VIDE▪` wordmark
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(vec2(content_w, 38.0), Sense::hover());
-                    icons::paint_vide_logo(ui.painter(), logo_rect.min, 36.0, INK_STRONG, ACCENT);
-
-                    ui.add_space(12.0);
-                    ui.label(
-                        egui::RichText::new("Drop any media file anywhere to start.")
-                            .size(T_BODY)
-                            .color(INK_MUTED),
-                    );
-
-                    if let Some(err) = &state.backend_error {
-                        ui.add_space(S_MD);
-                        ui.label(
-                            egui::RichText::new(err)
-                                .size(T_INPUT)
-                                .family(FontFamily::Monospace)
-                                .color(DANGER_RED),
-                        );
-                    }
-
-                    ui.add_space(22.0);
-                    // Explicitly centered CTA + format/loading metadata strip
-                    let (cta_row, _) =
-                        ui.allocate_exact_size(vec2(content_w, 34.0), Sense::hover());
-                    let btn_rect = Rect::from_min_size(cta_row.min, vec2(138.0, 34.0));
-                    if artcraft_primary_btn_at(
-                        ui,
-                        btn_rect,
-                        "landing_open_btn",
-                        if state.loading_from_landing {
-                            "LOADING…"
-                        } else {
-                            "OPEN FILE ↗"
-                        },
-                        !state.loading_from_landing,
-                    )
-                    .clicked()
-                    {
-                        state.open_file_dialog();
-                    }
-                    let meta_txt = if state.loading_from_landing {
-                        "LOADING VIDEO FRAME…"
-                    } else {
-                        "MP4 / MKV / MOV / WEBM / GIF EXPORT"
-                    };
-                    let meta_col = if state.loading_from_landing {
-                        INK_PRIMARY
-                    } else {
-                        INK_FAINT
-                    };
-                    ui.painter().text(
-                        pos2(btn_rect.max.x + 14.0, cta_row.center().y),
-                        Align2::LEFT_CENTER,
-                        meta_txt,
-                        mono(T_LABEL),
-                        meta_col,
-                    );
-
-                    if recents_count > 0 {
-                        ui.add_space(28.0);
-                        draw_hairline(ui, content_w);
-                        ui.add_space(S_LG);
-                        let (hdr_row, _) =
-                            ui.allocate_exact_size(vec2(content_w, 16.0), Sense::hover());
-                        ui.painter().text(
-                            pos2(hdr_row.min.x, hdr_row.center().y),
-                            Align2::LEFT_CENTER,
-                            "02 / RECENT",
-                            mono(T_LABEL),
-                            INK_FAINT,
-                        );
-                        let clr_rect = Rect::from_min_size(
-                            pos2(hdr_row.max.x - 52.0, hdr_row.center().y - 9.0),
-                            vec2(52.0, 18.0),
-                        );
-                        let clr_resp = ui
-                            .interact(clr_rect, Id::new("landing_clear_recents"), Sense::click())
-                            .on_hover_cursor(CursorIcon::PointingHand);
-                        let clr_ht = ease_hover(ui.ctx().animate_bool_with_time(
-                            Id::new("landing_clear_recents_h"),
-                            clr_resp.hovered() && !state.loading_from_landing,
-                            HOVER_ANIM_SECS,
-                        ));
-                        if clr_ht > 0.01 {
-                            ui.painter()
-                                .rect_filled(clr_rect, 0.0, with_alpha(INVERT_BG, clr_ht));
-                        }
-                        ui.painter().rect_stroke(
-                            clr_rect,
-                            0.0,
-                            Stroke::new(1.0_f32, lerp_color(LINE_SOLID, INVERT_BG, clr_ht)),
-                            StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            clr_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "CLEAR",
-                            mono(10.0),
-                            lerp_color(INK_MUTED, INVERT_FG, clr_ht),
-                        );
-                        let clear_clicked = !state.loading_from_landing && clr_resp.clicked();
-                        ui.add_space(10.0);
-
-                        let mut open_recent = None;
-                        for (idx, item) in state.recent_files.iter().take(5).enumerate() {
-                            let is_loading_item =
-                                state.loading_path.as_ref().is_some_and(|p| p == &item.path);
-                            let row_resp = artcraft_numbered_row(
-                                ui,
-                                idx,
-                                &format!("{:02}", idx + 1),
-                                &item.display_name,
-                                content_w,
-                                is_loading_item,
-                            );
-                            if !state.loading_from_landing && row_resp.clicked() {
-                                open_recent = Some(item.path.clone());
-                            }
-                        }
-                        if clear_clicked {
-                            state.clear_recent_files();
-                        } else if let Some(p) = open_recent {
-                            state.open_single_file(p, false, true);
-                        }
-                    }
-                });
-
-            // Left vertical architectural rule aligned pixel-exact to top of 01 / MEDIA VIEWER and bottom of content
-            let used = inner_resp.response.rect;
-            let rule_x = (content_rect.min.x - 20.0).round() + 0.5;
-            painter.line_segment(
-                [pos2(rule_x, used.min.y), pos2(rule_x, used.max.y)],
-                Stroke::new(1.0_f32, LINE),
-            );
+            match landing_content(
+                ui,
+                screen,
+                &state.recent_files,
+                state.loading_path.as_deref(),
+                state.backend_error.as_deref(),
+            ) {
+                Some(LandingAction::Open) => state.open_file_dialog(),
+                Some(LandingAction::Clear) => state.clear_recent_files(),
+                Some(LandingAction::Recent(path)) => state.open_single_file(path, false, true),
+                None => {}
+            }
         });
 }
 
@@ -925,7 +1020,7 @@ fn draw_bottom_bar(
     let trim_anim = state.trim_anim;
     let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
     let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
-    let bar_h = 108.0 + (136.0 - 108.0) * trim_anim;
+    let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * trim_anim;
     let bottom_margin = S_LG;
 
     let bar_rect = Rect::from_min_size(
@@ -962,7 +1057,7 @@ fn draw_bottom_bar(
                 let shift_y = (1.0 - normal_a) * 4.0;
                 let r = Rect::from_min_size(
                     pos2(bar_rect.min.x, bar_rect.min.y + shift_y),
-                    vec2(bar_w, 108.0),
+                    vec2(bar_w, PLAYBACK_BAR_H),
                 );
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| {
                     ui.set_clip_rect(bar_rect);
@@ -1078,8 +1173,9 @@ fn format_rate_badge(rate: f64) -> String {
 }
 
 /// Right-edge of the playback icon cluster, then the hairline gap, then the badge.
-fn playback_speed_badge_x(inner_x1: f32) -> f32 {
-    let icons = 4.0 * H_BAR_BTN + 3.0 * S_XS;
+fn playback_speed_badge_x(inner_x1: f32, audio_only: bool) -> f32 {
+    let count = if audio_only { 3.0 } else { 4.0 };
+    let icons = count * H_BAR_BTN + (count - 1.0) * S_XS;
     inner_x1 + 5.0 - icons - 12.0 - SPEED_BADGE_W
 }
 
@@ -1552,7 +1648,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         pos2(rx - H_BAR_BTN, ctrl_row.min.y),
         vec2(H_BAR_BTN, H_BAR_BTN),
     );
-    rx = sub_rect.min.x - S_XS;
+    rx = sub_rect.min.x;
     let sub_active = state.active_popover == ActivePopover::Tracks;
     let sub_resp = flat_icon_btn(
         ui,
@@ -1573,24 +1669,26 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         };
     }
 
-    let trim_rect = Rect::from_min_size(
-        pos2(rx - H_BAR_BTN, ctrl_row.min.y),
-        vec2(H_BAR_BTN, H_BAR_BTN),
-    );
-    rx = trim_rect.min.x;
-    let trim_tip = if state.indexing_in_progress {
-        "TRIM  [T] / INDEXING…"
-    } else {
-        "TRIM & EXPORT  [T]"
-    };
-    let trim_resp = flat_icon_btn(ui, trim_rect, "osc_trim_icon", alpha, false, |p, c, col| {
-        icons::paint_scissors(p, c, 16.0, col);
-    });
-    artcraft_hover_tip(&ctx, &trim_resp, "osc_trim_icon", trim_tip);
-    if trim_resp.clicked() {
-        state.toggle_trim_mode();
+    if !state.is_audio_only() {
+        rx -= S_XS;
+        let trim_rect = Rect::from_min_size(
+            pos2(rx - H_BAR_BTN, ctrl_row.min.y),
+            vec2(H_BAR_BTN, H_BAR_BTN),
+        );
+        rx = trim_rect.min.x;
+        let trim_tip = if state.indexing_in_progress {
+            "TRIM  [T] / INDEXING…"
+        } else {
+            "TRIM & EXPORT  [T]"
+        };
+        let trim_resp = flat_icon_btn(ui, trim_rect, "osc_trim_icon", alpha, false, |p, c, col| {
+            icons::paint_scissors(p, c, 16.0, col);
+        });
+        artcraft_hover_tip(&ctx, &trim_resp, "osc_trim_icon", trim_tip);
+        if trim_resp.clicked() {
+            state.toggle_trim_mode();
+        }
     }
-
     // Subtle vertical architectural hairline separating Speed badge from icon cluster
     let sep_x = (rx - 6.0).round() + 0.5;
     painter.line_segment(
@@ -1599,21 +1697,39 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     );
 
     let spd_rect = Rect::from_min_size(
-        pos2(playback_speed_badge_x(inner_x1), ctrl_row.min.y),
+        pos2(
+            playback_speed_badge_x(inner_x1, state.is_audio_only()),
+            ctrl_row.min.y,
+        ),
         vec2(SPEED_BADGE_W, H_BAR_BTN),
     );
     draw_speed_badge(ui, state, spd_rect, alpha);
+}
+
+/// Width of the elapsed and duration columns. The minimums match the original `MM:SS` and
+/// `H:MM:SS` slots; longer durations grow so `10:00:00` and beyond keep the same gap.
+fn seek_time_columns(painter: &egui::Painter, dur: f64) -> (f32, f32) {
+    let has_hours = dur >= 3600.0;
+    let duration_label = format_secs_compact(dur);
+    let measure = |text: String| {
+        painter
+            .layout_no_wrap(text, mono(T_CONTROL), INK_PRIMARY)
+            .size()
+            .x
+    };
+    (
+        measure(duration_label.clone()).max(if has_hours { 56.0 } else { 40.0 }),
+        measure(format!("-{duration_label}")).max(if has_hours { 62.0 } else { 48.0 }),
+    )
 }
 
 fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: f32) {
     let ctx = ui.ctx().clone();
     let dur = state.snapshot.duration_secs.max(0.001);
 
-    // Fixed time column width (always reserves space for leading `-`) so toggling remaining time
-    // NEVER shifts the seekbar width or cursor position!
-    let has_hours = dur >= 3600.0;
-    let left_w = if has_hours { 56.0 } else { 40.0 };
-    let right_w = if has_hours { 62.0 } else { 48.0 };
+    // Column width always reserves the leading `-` on the duration, so toggling remaining time
+    // never shifts the seekbar or the cursor.
+    let (left_w, right_w) = seek_time_columns(ui.painter(), dur);
     let time_gap = 10.0;
 
     let cy = rect.center().y;
@@ -1757,14 +1873,22 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
         && let Some(hx) = ctx.data(|d| d.get_temp::<f32>(tip_x_id))
     {
         let hf = ((hx - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0) as f64;
+        let tip = format_secs_compact(hf * dur);
+        let tip_half = painter
+            .layout_no_wrap(tip.clone(), mono(T_LABEL), INK_PRIMARY)
+            .size()
+            .x
+            * 0.5
+            + 9.0;
+        let inset = tip_half.min(bar_rect.width() * 0.5);
         let tip_slide = (1.0 - ease_hover(tip_raw)) * 3.0;
         paint_artcraft_tooltip_alpha(
             painter,
             pos2(
-                hx.clamp(bar_rect.min.x + 28.0, bar_rect.max.x - 28.0),
+                hx.clamp(bar_rect.min.x + inset, bar_rect.max.x - inset),
                 bar_rect.min.y - 12.0 + tip_slide,
             ),
-            &format_secs_compact(hf * dur),
+            &tip,
             Align2::CENTER_BOTTOM,
             tip_a,
         );
@@ -2304,13 +2428,13 @@ fn draw_active_popover(
 
     let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
     let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
-    let bar_h = 108.0 + (136.0 - 108.0) * state.trim_anim;
+    let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * state.trim_anim;
     let bar_right = screen.center().x + bar_w * 0.5;
     let inner_x1 = bar_right - 18.0;
     let badge_x = if state.trim_anim > 0.5 {
         trim_speed_badge_x(inner_x1)
     } else {
-        playback_speed_badge_x(inner_x1)
+        playback_speed_badge_x(inner_x1, state.is_audio_only())
     };
     let bottom_y = screen.max.y - (bar_h + 24.0) + slide_y;
     // Captions and settings hang from the bar's right edge: pinning the panel's bottom-right
@@ -2660,7 +2784,7 @@ fn draw_active_popover(
                         ui.add_space(6.0);
                         if artcraft_mono_toggle_row(
                             ui,
-                            "LOOP VIDEO",
+                            "LOOP FILE",
                             pop_w,
                             &mut state.settings.loop_video,
                         ) {
@@ -2777,6 +2901,8 @@ fn draw_active_popover(
                             || state.snapshot.state == PlaybackState::Loading
                         {
                             "READING…".into()
+                        } else if state.is_audio_only() {
+                            format!("AUDIO  {}", state.snapshot.audio_codec.to_uppercase())
                         } else {
                             "NO VIDEO".into()
                         };
@@ -2892,7 +3018,7 @@ fn draw_delete_confirm(
     let slide_y = (1.0 - a) * 6.0;
     let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
     let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
-    let bar_h = 108.0 + (136.0 - 108.0) * state.trim_anim;
+    let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * state.trim_anim;
     let bar_left = screen.center().x - bar_w * 0.5;
     let bottom_y = screen.max.y - (bar_h + 24.0) + slide_y;
     let btn_w = 128.0;
@@ -4041,7 +4167,7 @@ fn artcraft_numbered_row(
     width: f32,
     is_loading: bool,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, RECENT_ROW_H), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let ht = ui.ctx().animate_bool_with_time(
         Id::new(("recent_row_h", idx)),
@@ -4066,19 +4192,23 @@ fn artcraft_numbered_row(
         Stroke::new(1.0_f32, LINE_SOLID),
     );
     painter.text(
-        pos2(rect.min.x + 6.0, rect.center().y),
+        pos2(rect.min.x + LANDING_PAD, rect.center().y),
         Align2::LEFT_CENTER,
         num,
         mono(T_LABEL),
         lerp_color(INK_FAINT, INK_STRONG, ht),
     );
-    let right_pad = if is_loading { 76.0 } else { 24.0 };
+    let right_pad = if is_loading {
+        LANDING_PAD + 64.0
+    } else {
+        LANDING_PAD + 18.0
+    };
     let name_clip = Rect::from_min_max(
-        pos2(rect.min.x + 34.0, rect.min.y),
+        pos2(rect.min.x + LANDING_PAD + 16.0, rect.min.y),
         pos2(rect.max.x - right_pad, rect.max.y),
     );
     painter.with_clip_rect(name_clip).text(
-        pos2(rect.min.x + 34.0, rect.center().y),
+        pos2(rect.min.x + LANDING_PAD + 16.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         sans(T_BODY),
@@ -4086,7 +4216,7 @@ fn artcraft_numbered_row(
     );
     if is_loading {
         painter.text(
-            pos2(rect.max.x - 6.0, rect.center().y),
+            pos2(rect.max.x - LANDING_PAD, rect.center().y),
             Align2::RIGHT_CENTER,
             "LOADING…",
             mono(T_MICRO),
@@ -4094,7 +4224,7 @@ fn artcraft_numbered_row(
         );
     } else {
         painter.text(
-            pos2(rect.max.x - 6.0, rect.center().y),
+            pos2(rect.max.x - LANDING_PAD, rect.center().y),
             Align2::RIGHT_CENTER,
             "↗",
             mono(T_INPUT),
@@ -4165,4 +4295,135 @@ fn flat_icon_btn(
         note_control_click(ui.ctx());
     }
     resp
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use super::*;
+
+    #[test]
+    fn menu_bounds_include_the_rule_and_visible_rows() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        for count in [0, 1, 5] {
+            let recents: Vec<_> = (0..count)
+                .map(|i| media_library::RecentItem {
+                    path: format!("clip{i}.mp4").into(),
+                    display_name: format!("clip{i}.mp4"),
+                    opened_at: 0,
+                })
+                .collect();
+            for size in [
+                vec2(540.0, landing_min_height(count) as f32),
+                vec2(1240.0, 720.0),
+            ] {
+                let screen = Rect::from_min_size(Pos2::ZERO, size);
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                landing_content(ui, screen, &recents, None, None);
+                            });
+                    },
+                );
+                let mut bounds = Rect::NOTHING;
+                let mut rows = 0;
+                let mut icon = false;
+                for clipped in output.shapes {
+                    let rect = match clipped.shape {
+                        egui::Shape::Mesh(mesh) => {
+                            icon = true;
+                            mesh.calc_bounds()
+                        }
+                        egui::Shape::LineSegment { points, .. } => {
+                            Rect::from_two_pos(points[0], points[1])
+                        }
+                        egui::Shape::Rect(r) if r.rect != screen => r.rect,
+                        egui::Shape::Text(t) => {
+                            if t.galley.text().ends_with(".mp4") {
+                                rows += 1;
+                            }
+                            Rect::from_min_size(t.pos, t.galley.size())
+                        }
+                        _ => continue,
+                    };
+                    bounds = bounds.union(rect);
+                }
+                assert!(icon);
+                assert_eq!(rows, count);
+                assert!(screen.contains_rect(bounds));
+                assert!(
+                    bounds.center().distance(screen.center()) < 1.0,
+                    "{bounds:?} in {screen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audio_tile_stays_centered_above_controls() {
+        let ctx = egui::Context::default();
+        for size in [vec2(480.0, 340.0), vec2(1240.0, 720.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    icons::paint_app_icon(
+                        &ctx.layer_painter(LayerId::background()),
+                        screen.center(),
+                        icon_size(screen),
+                    );
+                },
+            );
+            let egui::Shape::Mesh(mesh) = &output.shapes[0].shape else {
+                panic!("missing audio icon")
+            };
+            let rect = mesh.calc_bounds();
+            assert!(rect.center().distance(screen.center()) < 0.5);
+            assert!(rect.bottom() < screen.bottom() - PLAYBACK_BAR_H - S_LG);
+        }
+    }
+
+    #[test]
+    fn hour_long_timestamps_fit_the_seekbar_columns() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let width = |text: &str| {
+                    painter
+                        .layout_no_wrap(text.to_owned(), mono(T_CONTROL), INK_PRIMARY)
+                        .size()
+                        .x
+                };
+                let (one_left, one_right) = seek_time_columns(painter, 3600.0);
+                assert_eq!(one_left, 56.0);
+                assert_eq!(one_right, 62.0);
+                for secs in [3600.0, 36_000.0, 360_000.0] {
+                    let label = format_secs_compact(secs);
+                    let (left_col, right_col) = seek_time_columns(painter, secs);
+                    assert!(
+                        left_col + 0.01 >= width(&label),
+                        "{label} is {}px in a {left_col}px column",
+                        width(&label)
+                    );
+                    assert!(
+                        right_col + 0.01 >= width(&format!("-{label}")),
+                        "-{label} is {}px in a {right_col}px column",
+                        width(&format!("-{label}"))
+                    );
+                }
+            });
+        });
+    }
 }

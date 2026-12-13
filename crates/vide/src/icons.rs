@@ -354,148 +354,43 @@ pub fn paint_step_forward(painter: &Painter, center: Pos2, size: f32, color: Col
     painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-/// Bespoke geometric Swiss-modernist `VIDE` wordmark rendered as crisp vector primitives.
-/// Returns the exact bounding width so callers can align adjacent metadata cleanly.
-pub fn paint_vide_logo(
-    painter: &Painter,
-    origin: Pos2,
-    height: f32,
-    ink: Color32,
-    accent: Color32,
-) -> f32 {
-    let h = height.round();
-    let t = (h * 0.165).round().max(3.0); // uniform architectural stroke weight
-    let track = (h * 0.24).round(); // luxury Swiss letter tracking
-    let y0 = origin.y.round();
-    let y1 = y0 + h;
-    let mut x = origin.x.round();
+/// Snap the drawn size to physical pixels while keeping the requested center.
+fn app_icon_rect(painter: &Painter, center: Pos2, side: f32) -> Rect {
+    let ppp = painter.ctx().pixels_per_point();
+    let snapped = (side * ppp).round().max(1.0) / ppp;
+    Rect::from_center_size(center, vec2(snapped, snapped))
+}
 
-    // --- V ---
-    let vw = (h * 0.84).round();
-    let mid_x = x + vw * 0.5;
-    let tip_half = (t * 0.54).round();
-
-    // Left arm
-    painter.add(Shape::convex_polygon(
-        vec![
-            pos2(x, y0),
-            pos2(x + t, y0),
-            pos2(mid_x + tip_half, y1),
-            pos2(mid_x - tip_half, y1),
-        ],
-        ink,
-        Stroke::NONE,
-    ));
-
-    // Right arm
-    painter.add(Shape::convex_polygon(
-        vec![
-            pos2(x + vw - t, y0),
-            pos2(x + vw, y0),
-            pos2(mid_x + tip_half, y1),
-            pos2(mid_x - tip_half, y1),
-        ],
-        ink,
-        Stroke::NONE,
-    ));
-    x += vw + track;
-
-    // --- I ---
-    let iw = t;
-    painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x + iw, y1)), 0.0, ink);
-    x += iw + track;
-
-    // --- D (chamfered modernist corners with exact optical stroke thickness) ---
-    let dw = (h * 0.80).round();
-    let ch = (h * 0.27).round(); // crisp 45° architectural chamfer
-    let bevel_in = (t * 0.414).round(); // (sqrt(2) - 1) * t -> exact perpendicular thickness t!
-
-    // Left stem
-    painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x + t, y1)), 0.0, ink);
-
-    // Top bar
-    painter.rect_filled(
-        Rect::from_min_max(pos2(x, y0), pos2(x + dw - ch, y0 + t)),
-        0.0,
-        ink,
+pub fn paint_app_icon(painter: &Painter, center: Pos2, side: f32) {
+    let ctx = painter.ctx();
+    let key = egui::Id::new("vide_app_icon");
+    let cached = ctx.data(|data| data.get_temp::<egui::TextureHandle>(key));
+    let texture = cached.unwrap_or_else(|| {
+        let icon = image::load_from_memory_with_format(
+            include_bytes!("../../../resources/logo.png"),
+            image::ImageFormat::Png,
+        )
+        .expect("bundled VIDE icon")
+        .into_rgba8();
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width() as usize, icon.height() as usize],
+            &icon,
+        );
+        // Mipmaps keep the rim smooth when the 1024px artwork is drawn much smaller.
+        let options = egui::TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+        };
+        let texture = ctx.load_texture("vide_app_icon", image, options);
+        ctx.data_mut(|data| data.insert_temp(key, texture.clone()));
+        texture
+    });
+    painter.image(
+        texture.id(),
+        app_icon_rect(painter, center, side),
+        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+        Color32::WHITE,
     );
-
-    // Bottom bar
-    painter.rect_filled(
-        Rect::from_min_max(pos2(x, y1 - t), pos2(x + dw - ch, y1)),
-        0.0,
-        ink,
-    );
-
-    // Right vertical bar
-    painter.rect_filled(
-        Rect::from_min_max(pos2(x + dw - t, y0 + ch), pos2(x + dw, y1 - ch)),
-        0.0,
-        ink,
-    );
-
-    // Top-right 45° chamfer wedge
-    painter.add(Shape::convex_polygon(
-        vec![
-            pos2(x + dw - ch, y0),
-            pos2(x + dw, y0 + ch),
-            pos2(x + dw - t, y0 + ch + bevel_in),
-            pos2(x + dw - ch - bevel_in, y0 + t),
-        ],
-        ink,
-        Stroke::NONE,
-    ));
-
-    // Bottom-right 45° chamfer wedge
-    painter.add(Shape::convex_polygon(
-        vec![
-            pos2(x + dw - t, y1 - ch - bevel_in),
-            pos2(x + dw, y1 - ch),
-            pos2(x + dw - ch, y1),
-            pos2(x + dw - ch - bevel_in, y1 - t),
-        ],
-        ink,
-        Stroke::NONE,
-    ));
-    x += dw + track;
-
-    // --- E (crisp architectural bars with recessed middle stroke) ---
-    let ew = (h * 0.70).round();
-    let mid_y = ((y0 + y1) * 0.5 - t * 0.5).round();
-
-    // Vertical spine
-    painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x + t, y1)), 0.0, ink);
-
-    // Top bar
-    painter.rect_filled(
-        Rect::from_min_max(pos2(x, y0), pos2(x + ew, y0 + t)),
-        0.0,
-        ink,
-    );
-
-    // Middle bar (slightly recessed for Swiss editorial tension)
-    painter.rect_filled(
-        Rect::from_min_max(pos2(x, mid_y), pos2(x + (ew * 0.80).round(), mid_y + t)),
-        0.0,
-        ink,
-    );
-
-    // Bottom bar
-    painter.rect_filled(
-        Rect::from_min_max(pos2(x, y1 - t), pos2(x + ew, y1)),
-        0.0,
-        ink,
-    );
-    x += ew;
-
-    // --- Purple signature mark, the same violet as the app icon's play glyph ---
-    let dot = (t * 1.05).round();
-    let dot_gap = (track * 0.65).round();
-    painter.rect_filled(
-        Rect::from_min_max(pos2(x + dot_gap, y1 - dot), pos2(x + dot_gap + dot, y1)),
-        0.0,
-        accent,
-    );
-
-    (x + dot_gap + dot) - origin.x.round()
 }

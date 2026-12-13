@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 /// Supported media file extensions matching Design Doc Section 9.2.
-const MEDIA_EXTENSIONS: &[&str] = &[
+pub const MEDIA_EXTENSIONS: &[&str] = &[
     // Video
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "m2ts", "mts", "3gp", "flv",
     "ogv", "vob", "wmv", "asf", "rmvb", "divx", // Audio

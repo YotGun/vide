@@ -43,7 +43,25 @@ VIAddVersionKey "LegalCopyright" "GPL-2.0-or-later"
   DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "${PROGID}"
 !macroend
 
+; Test the actual target, including older releases without a known mutex.
+; OPEN_EXISTING never truncates the executable. Windows denies write access
+; while it is mapped as a running image. Silent installs fail closed.
+!macro RequireVideClosed ACTION
+  check_vide:
+    IfFileExists "$INSTDIR\vide.exe" 0 ready
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\vide.exe", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p.r0'
+    StrCmp $0 -1 busy
+    System::Call 'kernel32::CloseHandle(p r0)'
+    Goto ready
+  busy:
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Close VIDE before ${ACTION}, then click Retry.$\r$\n$\r$\nIf VIDE is already closed, check that you can modify $INSTDIR\vide.exe." /SD IDCANCEL IDRETRY check_vide
+    SetErrorLevel 2
+    Abort
+  ready:
+!macroend
+
 Section "vide"
+  !insertmacro RequireVideClosed "updating"
   SetOutPath "$INSTDIR"
   File "${SRCDIR}\vide.exe"
   File "${SRCDIR}\*.dll"
@@ -76,7 +94,7 @@ Section "vide"
   WriteRegStr HKCU "Software\Classes\Applications\vide.exe" "FriendlyAppName" "vide"
   WriteRegStr HKCU "Software\Classes\${PROGID}\Application" "ApplicationName" "vide"
   WriteRegStr HKCU "Software\Classes\${PROGID}\Application" "ApplicationIcon" "$INSTDIR\vide.exe,0"
-  WriteRegStr HKCU "Software\Classes\${PROGID}" "" "vide Video"
+  WriteRegStr HKCU "Software\Classes\${PROGID}" "" "vide Media"
   WriteRegStr HKCU "Software\Classes\${PROGID}\DefaultIcon" "" "$INSTDIR\vide.exe,0"
   WriteRegStr HKCU "Software\Classes\${PROGID}\shell\open\command" "" '"$INSTDIR\vide.exe" "%1"'
   WriteRegStr HKCU "Software\Classes\Applications\vide.exe\shell\open\command" "" '"$INSTDIR\vide.exe" "%1"'
@@ -93,10 +111,22 @@ Section "vide"
   !insertmacro AssocExt mts
   !insertmacro AssocExt flv
   !insertmacro AssocExt wmv
+  !insertmacro AssocExt mp3
+  !insertmacro AssocExt m4a
+  !insertmacro AssocExt aac
+  !insertmacro AssocExt wav
+  !insertmacro AssocExt flac
+  !insertmacro AssocExt ogg
+  !insertmacro AssocExt opus
+  !insertmacro AssocExt aiff
+  !insertmacro AssocExt aif
+  !insertmacro AssocExt alac
+  !insertmacro AssocExt wma
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
 Section "Uninstall"
+  !insertmacro RequireVideClosed "uninstalling"
   Delete "$INSTDIR\vide.exe"
   ; The chosen folder may also contain DLLs belonging to other applications.
   Delete "$INSTDIR\vulkan-1.dll"
@@ -131,6 +161,17 @@ Section "Uninstall"
   !insertmacro UnassocExt mts
   !insertmacro UnassocExt flv
   !insertmacro UnassocExt wmv
+  !insertmacro UnassocExt mp3
+  !insertmacro UnassocExt m4a
+  !insertmacro UnassocExt aac
+  !insertmacro UnassocExt wav
+  !insertmacro UnassocExt flac
+  !insertmacro UnassocExt ogg
+  !insertmacro UnassocExt opus
+  !insertmacro UnassocExt aiff
+  !insertmacro UnassocExt aif
+  !insertmacro UnassocExt alac
+  !insertmacro UnassocExt wma
   DeleteRegKey HKCU "Software\Classes\${PROGID}"
   DeleteRegKey HKCU "Software\Classes\Applications\vide.exe"
   DeleteRegKey HKCU "${UNINST_KEY}"

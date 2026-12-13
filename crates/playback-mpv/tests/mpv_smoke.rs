@@ -92,3 +92,58 @@ fn mpv_backend_loads_dll_and_receives_property_events() {
     );
     assert!(got_dims, "did not receive 320x180 dimensions from libmpv");
 }
+
+#[test]
+fn album_art_does_not_turn_audio_into_video() {
+    let Some((lib, ffmpeg)) = runtime_tools() else {
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("vide_cover_{}.flac", std::process::id()));
+    assert!(
+        Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=64x64:d=0.04",
+                "-c:v",
+                "png",
+                "-disposition:v",
+                "attached_pic",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let backend = MpvBackend::new_with_vo(&lib, "null").unwrap();
+    backend
+        .send(PlaybackCommand::Open {
+            path: path.clone(),
+            start_paused: false,
+            start_secs: None,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && backend.snapshot().position_secs < 0.3 {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let snap = backend.snapshot();
+    drop(backend);
+    let _ = std::fs::remove_file(path);
+    assert!(
+        snap.position_secs >= 0.3 && snap.duration_secs > 2.0,
+        "{snap:?}"
+    );
+    assert!(!snap.audio_codec.is_empty());
+    assert_eq!((snap.video_width, snap.video_height), (0, 0));
+}
