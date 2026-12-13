@@ -110,7 +110,7 @@ pub fn paint_time_jump(
             hub + vec2(-dir * angle.sin(), -angle.cos()) * 8.0
         })
         .collect();
-    painter.add(Shape::line(arc, Stroke::new(1.65, color)));
+    painter.add(Shape::line(arc, Stroke::new(1.65_f32, color)));
     let head = hub - vec2(0.0, 8.0);
     painter.add(Shape::convex_polygon(
         vec![

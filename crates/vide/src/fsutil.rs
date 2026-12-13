@@ -44,13 +44,8 @@ pub fn validate_filename(name: &str, os: &str) -> Result<(), &'static str> {
                 return Err("RESERVED WINDOWS FILENAME");
             }
         }
-        "macos" => {
-            if name.starts_with('.') || name.contains(':') {
-                return Err(invalid);
-            }
-            // Don't apply a Windows UTF-16 or Linux byte limit to a Mac volume.
-            // Let renamex_np enforce its own encoding and normalization rules.
-        }
+        // Let renamex_np enforce the Mac volume's encoding and length limits.
+        "macos" if name.starts_with('.') || name.contains(':') => return Err(invalid),
         _ => {}
     }
     Ok(())
