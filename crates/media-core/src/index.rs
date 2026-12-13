@@ -292,11 +292,17 @@ impl FrameIndex {
             }
             None => put_uv(&mut out, 0),
         }
-        put_uv(&mut out, u64::from(self.has_reordering) | (u64::from(self.reliable) << 1));
+        put_uv(
+            &mut out,
+            u64::from(self.has_reordering) | (u64::from(self.reliable) << 1),
+        );
         put_uv(&mut out, self.entries.len() as u64);
         let mut prev = 0i64;
         for e in &self.entries {
-            put_uv(&mut out, u64::from(e.keyframe) | (u64::from(e.duration.is_some()) << 1));
+            put_uv(
+                &mut out,
+                u64::from(e.keyframe) | (u64::from(e.duration.is_some()) << 1),
+            );
             put_iv(&mut out, e.pts.wrapping_sub(prev));
             prev = e.pts;
             if let Some(d) = e.duration {
@@ -312,7 +318,10 @@ impl FrameIndex {
         let rest = data.strip_prefix(CACHE_MAGIC.as_slice())?;
         let mut r = Reader { data: rest, pos: 0 };
         let version = u32::try_from(r.uv()?).ok()?;
-        let time_base = Rational { num: r.iv()?, den: r.iv()? };
+        let time_base = Rational {
+            num: r.iv()?,
+            den: r.iv()?,
+        };
         let start_time = match r.uv()? {
             0 => None,
             1 => Some(r.iv()?),
@@ -332,7 +341,12 @@ impl FrameIndex {
             prev = pts;
             let duration = if f & 2 != 0 { Some(r.iv()?) } else { None };
             let size = u32::try_from(r.uv()?).ok()?;
-            entries.push(FrameEntry { pts, duration, keyframe: f & 1 != 0, size });
+            entries.push(FrameEntry {
+                pts,
+                duration,
+                keyframe: f & 1 != 0,
+                size,
+            });
         }
         if r.pos != rest.len() {
             return None;
@@ -416,7 +430,10 @@ mod tests {
         assert_eq!(back.entries, idx.entries);
         assert_eq!(back.time_base, idx.time_base);
         assert_eq!(back.start_time, idx.start_time);
-        assert_eq!((back.has_reordering, back.reliable, back.version), (idx.has_reordering, idx.reliable, idx.version));
+        assert_eq!(
+            (back.has_reordering, back.reliable, back.version),
+            (idx.has_reordering, idx.reliable, idx.version)
+        );
         for cut in 0..bytes.len() {
             assert!(FrameIndex::from_cache_bytes(&bytes[..cut]).is_none());
         }

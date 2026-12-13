@@ -102,7 +102,10 @@ fn read_moov_at(file: &mut File) -> Option<(Vec<u8>, u64)> {
         let typ: [u8; 4] = hdr[4..8].try_into().ok()?;
         if first {
             // The first box of an MP4/MOV file is one of these; anything else isn't one.
-            if !matches!(&typ, b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot") {
+            if !matches!(
+                &typ,
+                b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot"
+            ) {
                 return None;
             }
             first = false;
@@ -164,7 +167,9 @@ pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
         return None;
     }
 
-    let movie_ts = child(&moov, b"mvhd").and_then(|m| timescale_of(m, 12, 20)).filter(|&t| t > 0)?;
+    let movie_ts = child(&moov, b"mvhd")
+        .and_then(|m| timescale_of(m, 12, 20))
+        .filter(|&t| t > 0)?;
 
     // Edit list: none, or one plain edit: (media start, media length if bounded).
     let edit: Option<(i64, Option<i64>)> = match path(trak, &[b"edts", b"elst"]) {
@@ -176,8 +181,16 @@ pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
                 0 => None,
                 1 => {
                     let (seg_dur, media_time, rate) = match version {
-                        0 => (i64::from(be_u32(elst, 8)?), i64::from(be_i32(elst, 12)?), be_i32(elst, 16)?),
-                        1 => (be_u64(elst, 8)? as i64, be_u64(elst, 16)? as i64, be_i32(elst, 24)?),
+                        0 => (
+                            i64::from(be_u32(elst, 8)?),
+                            i64::from(be_i32(elst, 12)?),
+                            be_i32(elst, 16)?,
+                        ),
+                        1 => (
+                            be_u64(elst, 8)? as i64,
+                            be_u64(elst, 16)? as i64,
+                            be_i32(elst, 24)?,
+                        ),
                         _ => return None,
                     };
                     if media_time < 0 || rate != 0x0001_0000 || seg_dur < 0 {
@@ -222,7 +235,11 @@ pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
         return None;
     }
     let size_of = |i: usize| -> Option<u32> {
-        if fixed != 0 { Some(fixed) } else { be_u32(stsz, 12 + i * 4) }
+        if fixed != 0 {
+            Some(fixed)
+        } else {
+            be_u32(stsz, 12 + i * 4)
+        }
     };
 
     // ctts: composition offsets (signed, as libavformat reads them).
@@ -327,7 +344,6 @@ pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
     })
 }
 
-
 /// Offset of `inner` inside `outer` (both slices of the same buffer).
 fn offset_in(outer: &[u8], inner: &[u8]) -> usize {
     inner.as_ptr() as usize - outer.as_ptr() as usize
@@ -344,7 +360,10 @@ fn track_presentation_times(trak: &[u8]) -> Option<(Vec<i64>, i64)> {
         if deltas.len() + count > MAX_SAMPLES as usize {
             return None;
         }
-        deltas.extend(std::iter::repeat_n(i64::from(be_u32(stts, 12 + i * 8)?), count));
+        deltas.extend(std::iter::repeat_n(
+            i64::from(be_u32(stts, 12 + i * 8)?),
+            count,
+        ));
     }
     let mut offsets = vec![0i64; deltas.len()];
     if let Some(ctts) = child(stbl, b"ctts") {
@@ -408,11 +427,24 @@ pub fn trim_with_edit_list(file_path: &Path, skip: usize, count: usize) -> Resul
         .map_err(|e| e.to_string())?;
     let (moov, moov_at) = read_moov_at(&mut file).ok_or("not a plain MP4/MOV file")?;
     let mvhd = child(&moov, b"mvhd").ok_or("no mvhd")?;
-    let movie_ts = timescale_of(mvhd, 12, 20).filter(|&t| t > 0).ok_or("bad mvhd")?;
+    let movie_ts = timescale_of(mvhd, 12, 20)
+        .filter(|&t| t > 0)
+        .ok_or("bad mvhd")?;
 
-    let traks: Vec<&[u8]> = boxes(&moov).filter(|(t, _)| t == b"trak").map(|(_, p)| p).collect();
-    let handler = |trak: &[u8]| path(trak, &[b"mdia", b"hdlr"]).and_then(|h| h.get(8..12)).map(<[u8]>::to_vec);
-    let media_ts = |trak: &[u8]| path(trak, &[b"mdia", b"mdhd"]).and_then(|m| timescale_of(m, 12, 20)).filter(|&t| t > 0);
+    let traks: Vec<&[u8]> = boxes(&moov)
+        .filter(|(t, _)| t == b"trak")
+        .map(|(_, p)| p)
+        .collect();
+    let handler = |trak: &[u8]| {
+        path(trak, &[b"mdia", b"hdlr"])
+            .and_then(|h| h.get(8..12))
+            .map(<[u8]>::to_vec)
+    };
+    let media_ts = |trak: &[u8]| {
+        path(trak, &[b"mdia", b"mdhd"])
+            .and_then(|m| timescale_of(m, 12, 20))
+            .filter(|&t| t > 0)
+    };
 
     let video = traks
         .iter()
@@ -421,7 +453,9 @@ pub fn trim_with_edit_list(file_path: &Path, skip: usize, count: usize) -> Resul
         .ok_or("no video track")?;
     let v_ts = media_ts(video).ok_or("bad video mdhd")?;
     let (times, last_delta) = track_presentation_times(video).ok_or("bad video sample tables")?;
-    let start = *times.get(skip).ok_or("selection starts past the copied frames")?;
+    let start = *times
+        .get(skip)
+        .ok_or("selection starts past the copied frames")?;
     let end = match times.get(skip + count) {
         Some(&t) => t,
         None if skip + count == times.len() => times[times.len() - 1] + last_delta,
@@ -454,7 +488,8 @@ pub fn trim_with_edit_list(file_path: &Path, skip: usize, count: usize) -> Resul
     let mut patched = vec![video];
     // Audio, subtitles and data tracks start and end with the video.
     for trak in traks.iter().copied().filter(|t| !std::ptr::eq(*t, video)) {
-        let (Some(a_ts), Some((entry, ver, old))) = (media_ts(trak), single_edit(&moov, trak)) else {
+        let (Some(a_ts), Some((entry, ver, old))) = (media_ts(trak), single_edit(&moov, trak))
+        else {
             continue;
         };
         let new_start = old + (shift_secs * a_ts as f64).round() as i64;

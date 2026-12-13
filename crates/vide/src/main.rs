@@ -2,12 +2,13 @@
 
 mod crashlog;
 mod fsutil;
-mod persist;
 mod icons;
+mod persist;
+mod platform;
 mod single_instance;
 mod state;
 mod ui;
-mod platform;
+mod updater;
 
 use egui::ViewportId;
 use glow::HasContext;
@@ -196,6 +197,9 @@ struct VideApp {
     gl_rt: Option<GlRuntime>,
     modifiers: ModifiersState,
     last_frame_time: Instant,
+    /// Whether the previous frame scheduled the next one at animation cadence. When it did not,
+    /// the loop slept until an input event, and the time since the last frame is idle time.
+    frames_continuous: bool,
     egui_repaint_after: Duration,
     pending_resize_dir: Option<ResizeDirection>,
     cursor_hidden: bool,
@@ -244,6 +248,7 @@ impl VideApp {
             gl_rt: None,
             modifiers: ModifiersState::empty(),
             last_frame_time: Instant::now(),
+            frames_continuous: false,
             egui_repaint_after: Duration::MAX,
             pending_resize_dir: None,
             cursor_hidden: false,
@@ -308,7 +313,8 @@ impl VideApp {
             })
             .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver, and none was found.\n\nCould not create the window: {e}")));
 
-        let window = Arc::new(window.unwrap_or_else(|| crashlog::fatal("Could not create the window.")));
+        let window =
+            Arc::new(window.unwrap_or_else(|| crashlog::fatal("Could not create the window.")));
         platform::configure_borderless_window(&window);
         #[cfg(target_os = "macos")]
         platform::macos::install_resize_constraint(&window);
@@ -325,7 +331,9 @@ impl VideApp {
 
         let surface_attrs = window
             .build_surface_attributes(Default::default())
-            .unwrap_or_else(|e| crashlog::fatal(format!("Could not set up the window surface: {e}")));
+            .unwrap_or_else(|e| {
+                crashlog::fatal(format!("Could not set up the window surface: {e}"))
+            });
         let gl_surface = unsafe {
             gl_display
                 .create_window_surface(&gl_config, &surface_attrs)
@@ -392,7 +400,8 @@ impl VideApp {
         });
 
         #[cfg(target_os = "macos")]
-        self.initial_paths.extend(platform::macos::take_launch_opens());
+        self.initial_paths
+            .extend(platform::macos::take_launch_opens());
         if !self.initial_paths.is_empty() {
             self.state.direct_launch_loading = true;
             let paths = std::mem::take(&mut self.initial_paths);
@@ -411,9 +420,18 @@ impl VideApp {
 
     fn render_frame(&mut self) {
         let now = Instant::now();
+        // After an idle wait, the gap since the last frame is not animation time. A click is a
+        // press and a release ~100 ms apart with no frames between, so animations started by the
+        // release (popovers, export sheet, trim morph, ...) would skip most of their first step.
+        // Advance them by one 60 Hz frame instead.
+        let max_dt = if self.frames_continuous {
+            0.08
+        } else {
+            1.0 / 60.0
+        };
         let dt = (now - self.last_frame_time)
             .as_secs_f32()
-            .clamp(0.001, 0.08);
+            .clamp(0.001, max_dt);
         self.last_frame_time = now;
 
         if !self.dropped_batch.is_empty()
@@ -530,7 +548,10 @@ impl VideApp {
 
         if self.state.aspect_lock_changed {
             self.state.aspect_lock_changed = false;
-            let (vw, vh) = (self.state.snapshot.video_width, self.state.snapshot.video_height);
+            let (vw, vh) = (
+                self.state.snapshot.video_width,
+                self.state.snapshot.video_height,
+            );
             if self.state.settings.lock_aspect_ratio && vw > 0 && vh > 0 {
                 platform::set_locked_aspect_ratio(Some(vw as f64 / vh as f64));
                 if self.state.is_video_view_active()
@@ -545,11 +566,12 @@ impl VideApp {
                         // While AppKit animates the frame, presents must not block on vsync:
                         // its animation timer shares the main thread, and a blocking swap would
                         // let it step only every other refresh. (No tearing: macOS composites.)
-                        let _ = rt.gl_surface.set_swap_interval(&rt.gl_context, SwapInterval::DontWait);
+                        let _ = rt
+                            .gl_surface
+                            .set_swap_interval(&rt.gl_context, SwapInterval::DontWait);
                         self.native_anim_until =
                             Some(Instant::now() + Duration::from_secs_f64(d + 0.05));
-                        self.native_anim_target =
-                            Some((target.width as i32, target.height as i32));
+                        self.native_anim_target = Some((target.width as i32, target.height as i32));
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
@@ -581,9 +603,10 @@ impl VideApp {
         {
             self.native_anim_until = None;
             self.native_anim_target = None;
-            let _ = rt
-                .gl_surface
-                .set_swap_interval(&rt.gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
+            let _ = rt.gl_surface.set_swap_interval(
+                &rt.gl_context,
+                SwapInterval::Wait(NonZeroU32::new(1).unwrap()),
+            );
         }
 
         if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
@@ -613,8 +636,8 @@ impl VideApp {
 
         #[cfg(target_os = "macos")]
         {
-            let want = platform::locked_aspect_ratio()
-                .filter(|_| self.state.is_video_view_active());
+            let want =
+                platform::locked_aspect_ratio().filter(|_| self.state.is_video_view_active());
             if want != self.applied_aspect {
                 self.applied_aspect = want;
                 platform::macos::set_aspect_ratio(&rt.window, want);
@@ -665,11 +688,11 @@ impl VideApp {
                 self.state.notify_video_frame_rendered();
                 if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
                     platform::fit_window_to_video_aspect(
-                &rt.window,
-                vw,
-                vh,
-                self.state.settings.lock_aspect_ratio,
-            );
+                        &rt.window,
+                        vw,
+                        vh,
+                        self.state.settings.lock_aspect_ratio,
+                    );
                 }
             }
         }
@@ -887,6 +910,9 @@ impl VideApp {
             PhysicalKey::Code(KeyCode::KeyV) => {
                 self.state.toggle_subtitles();
             }
+            PhysicalKey::Code(KeyCode::KeyL) => {
+                self.state.toggle_loop();
+            }
             PhysicalKey::Code(KeyCode::KeyA) => {
                 self.state.cycle_fit_mode();
             }
@@ -911,8 +937,18 @@ impl VideApp {
             PhysicalKey::Code(KeyCode::PageUp) | PhysicalKey::Code(KeyCode::MediaTrackPrevious) => {
                 self.state.navigate_prev();
             }
+            PhysicalKey::Code(KeyCode::Delete) if !self.state.trim_mode => {
+                self.state.request_delete_current();
+            }
+            PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter)
+                if self.state.delete_confirm_open =>
+            {
+                self.state.confirm_delete_current();
+            }
             PhysicalKey::Code(KeyCode::Escape) => {
-                if self.state.save_sheet_open && !self.state.export_running {
+                if self.state.delete_confirm_open {
+                    self.state.cancel_delete();
+                } else if self.state.save_sheet_open && !self.state.export_running {
                     self.state.save_sheet_open = false;
                 } else if self.state.active_popover != ActivePopover::None {
                     self.state.active_popover = ActivePopover::None;
@@ -1004,32 +1040,33 @@ impl ApplicationHandler<UserEvent> for VideApp {
         event: WindowEvent,
     ) {
         if let WindowEvent::CursorMoved { position, .. } = &event
-            && let Some(rt) = &self.gl_rt {
-                let scale = rt.window.scale_factor() as f32;
-                let logical = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
-                self.state.on_pointer_moved(logical);
-                if self.state.snapshot.path.is_some() {
-                    rt.window.request_redraw();
-                }
-
-                if !platform::NATIVE_DECORATIONS
-                    && !self.state.is_fullscreen
-                    && !self.state.is_maximized
-                {
-                    let sz = rt.window.inner_size();
-                    let logical_sz = egui::vec2(sz.width as f32 / scale, sz.height as f32 / scale);
-                    let prev_dir = self.pending_resize_dir;
-                    self.pending_resize_dir =
-                        platform::hit_test_resize_border(logical, logical_sz, 6.0);
-                    if let Some(dir) = self.pending_resize_dir {
-                        rt.window.set_cursor(platform::resize_cursor(dir));
-                    } else if prev_dir.is_some() {
-                        rt.window.set_cursor(CursorIcon::Default);
-                    }
-                } else {
-                    self.pending_resize_dir = None;
-                }
+            && let Some(rt) = &self.gl_rt
+        {
+            let scale = rt.window.scale_factor() as f32;
+            let logical = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
+            self.state.on_pointer_moved(logical);
+            if self.state.snapshot.path.is_some() {
+                rt.window.request_redraw();
             }
+
+            if !platform::NATIVE_DECORATIONS
+                && !self.state.is_fullscreen
+                && !self.state.is_maximized
+            {
+                let sz = rt.window.inner_size();
+                let logical_sz = egui::vec2(sz.width as f32 / scale, sz.height as f32 / scale);
+                let prev_dir = self.pending_resize_dir;
+                self.pending_resize_dir =
+                    platform::hit_test_resize_border(logical, logical_sz, 6.0);
+                if let Some(dir) = self.pending_resize_dir {
+                    rt.window.set_cursor(platform::resize_cursor(dir));
+                } else if prev_dir.is_some() {
+                    rt.window.set_cursor(CursorIcon::Default);
+                }
+            } else {
+                self.pending_resize_dir = None;
+            }
+        }
 
         if let WindowEvent::MouseInput {
             state: ElementState::Pressed,
@@ -1124,6 +1161,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.pending_resize_dir = None;
+                self.state.on_pointer_left();
                 if let Some(rt) = &self.gl_rt {
                     rt.window.request_redraw();
                 }
@@ -1158,21 +1196,20 @@ impl ApplicationHandler<UserEvent> for VideApp {
 
         // Determine the shortest requested wait interval from app animations, egui transitions,
         // drag-drop batching, or active playback — sleeping completely (`Wait`) when idle!
-        let mut wait_dur: Option<Duration> =
-            if self.fs_phase != FsPhase::Idle
-                || self.state.req_toggle_fullscreen
-                || self.state.aspect_lock_changed
-                || self.resize_anim.is_some()
-                || self.native_anim_until.is_some()
-            {
-                Some(Duration::from_millis(8))
-            } else {
-                match self.state.repaint_hint() {
-                    RepaintHint::HighRefresh => Some(Duration::from_millis(8)),
-                    RepaintHint::Timed(d) => Some(d),
-                    RepaintHint::Idle => None,
-                }
-            };
+        let mut wait_dur: Option<Duration> = if self.fs_phase != FsPhase::Idle
+            || self.state.req_toggle_fullscreen
+            || self.state.aspect_lock_changed
+            || self.resize_anim.is_some()
+            || self.native_anim_until.is_some()
+        {
+            Some(Duration::from_millis(8))
+        } else {
+            match self.state.repaint_hint() {
+                RepaintHint::HighRefresh => Some(Duration::from_millis(8)),
+                RepaintHint::Timed(d) => Some(d),
+                RepaintHint::Idle => None,
+            }
+        };
 
         #[cfg(all(unix, not(target_os = "macos")))]
         if let Some(at) = self.aspect_snap_at {
@@ -1217,6 +1254,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
             wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
         }
 
+        self.frames_continuous = wait_dur.is_some_and(|d| d <= Duration::from_millis(20));
         match wait_dur {
             Some(dur) => {
                 let elapsed = self.last_frame_time.elapsed();
@@ -1244,7 +1282,9 @@ fn native_display(window: &Window) -> Option<playback_mpv::NativeDisplay> {
         RawDisplayHandle::Xlib(h) => h
             .display
             .map(|d| playback_mpv::NativeDisplay::X11(d.as_ptr())),
-        RawDisplayHandle::Wayland(h) => Some(playback_mpv::NativeDisplay::Wayland(h.display.as_ptr())),
+        RawDisplayHandle::Wayland(h) => {
+            Some(playback_mpv::NativeDisplay::Wayland(h.display.as_ptr()))
+        }
         _ => None,
     }
 }
@@ -1263,7 +1303,9 @@ fn main() {
 
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
-        .unwrap_or_else(|e| crashlog::fatal(format!("Could not connect to the window system: {e}")));
+        .unwrap_or_else(|e| {
+            crashlog::fatal(format!("Could not connect to the window system: {e}"))
+        });
     let proxy = event_loop.create_proxy();
 
     let ipc_proxy = proxy.clone();

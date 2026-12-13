@@ -93,19 +93,28 @@ pub struct MpvApi {
     pub create: unsafe extern "C" fn() -> *mut mpv_handle,
     pub initialize: unsafe extern "C" fn(ctx: *mut mpv_handle) -> c_int,
     pub terminate_destroy: unsafe extern "C" fn(ctx: *mut mpv_handle),
-    pub set_option_string:
-        unsafe extern "C" fn(ctx: *mut mpv_handle, name: *const c_char, data: *const c_char) -> c_int,
+    pub set_option_string: unsafe extern "C" fn(
+        ctx: *mut mpv_handle,
+        name: *const c_char,
+        data: *const c_char,
+    ) -> c_int,
     pub command: unsafe extern "C" fn(ctx: *mut mpv_handle, args: *const *const c_char) -> c_int,
-    pub command_async:
-        unsafe extern "C" fn(ctx: *mut mpv_handle, reply_userdata: u64, args: *const *const c_char) -> c_int,
+    pub command_async: unsafe extern "C" fn(
+        ctx: *mut mpv_handle,
+        reply_userdata: u64,
+        args: *const *const c_char,
+    ) -> c_int,
     pub set_property: unsafe extern "C" fn(
         ctx: *mut mpv_handle,
         name: *const c_char,
         format: c_int,
         data: *mut c_void,
     ) -> c_int,
-    pub set_property_string:
-        unsafe extern "C" fn(ctx: *mut mpv_handle, name: *const c_char, data: *const c_char) -> c_int,
+    pub set_property_string: unsafe extern "C" fn(
+        ctx: *mut mpv_handle,
+        name: *const c_char,
+        data: *const c_char,
+    ) -> c_int,
     pub get_property_string:
         unsafe extern "C" fn(ctx: *mut mpv_handle, name: *const c_char) -> *mut c_char,
     pub observe_property: unsafe extern "C" fn(
@@ -144,8 +153,9 @@ impl MpvApi {
 
             macro_rules! sym {
                 ($name:literal) => {
-                    *lib.get($name)
-                        .map_err(|e| format!("missing symbol {}: {e}", String::from_utf8_lossy($name)))?
+                    *lib.get($name).map_err(|e| {
+                        format!("missing symbol {}: {e}", String::from_utf8_lossy($name))
+                    })?
                 };
             }
 
@@ -166,7 +176,9 @@ impl MpvApi {
                 wait_event: sym!(b"mpv_wait_event\0"),
                 wakeup: sym!(b"mpv_wakeup\0"),
                 render_context_create: sym!(b"mpv_render_context_create\0"),
-                render_context_set_update_callback: sym!(b"mpv_render_context_set_update_callback\0"),
+                render_context_set_update_callback: sym!(
+                    b"mpv_render_context_set_update_callback\0"
+                ),
                 render_context_update: sym!(b"mpv_render_context_update\0"),
                 render_context_render: sym!(b"mpv_render_context_render\0"),
                 render_context_report_swap: sym!(b"mpv_render_context_report_swap\0"),

@@ -20,9 +20,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-22.04, windows-latest]
+        os: [macos-latest, ubuntu-24.04, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -31,13 +31,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # The export and index tests drive real ffmpeg/ffprobe (with libx264 and libx265).
-      # libmpv is loaded at run time, so the build itself doesn't need it.
-      - name: Install FFmpeg (macOS)
+      # libmpv is loaded at run time; the mpv smoke test needs it and VIDE_REQUIRE_LIBMPV makes
+      # it fail rather than skip. Windows has no libmpv package, so the test skips itself there.
+      - name: Install FFmpeg and mpv (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        run: |
+          brew install ffmpeg mpv
+          echo "VIDE_REQUIRE_LIBMPV=1" >> "$GITHUB_ENV"
       - name: Install FFmpeg and build dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg pkg-config libxkbcommon-dev
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg libmpv2 pkg-config libxkbcommon-dev
+          echo "VIDE_REQUIRE_LIBMPV=1" >> "$GITHUB_ENV"
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y --no-progress
@@ -50,10 +55,96 @@ jobs:
 
   msrv:
     name: Minimum Rust version (1.88)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev
       - run: cargo check --workspace --all-targets --locked
+
+  packages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release v')
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+          - platform: macos
+            os: macos-26
+          - platform: linux
+            os: macos-26
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Windows installer and portable ZIP
+        if: matrix.platform == 'windows'
+        run: |
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/release.ps1 windows
+      - name: Apple Silicon DMG
+        if: matrix.platform == 'macos'
+        env:
+          MACOS_MIN: '26.0'
+        run: |
+          brew install mpv ffmpeg dylibbundler
+          bash scripts/release.sh macos
+          hdiutil verify dist/*.dmg
+      - name: Linux x64 packages targeting glibc 2.31
+        if: matrix.platform == 'linux'
+        run: |
+          rustup target add x86_64-unknown-linux-gnu
+          brew install zig cargo-zigbuild
+          bash scripts/release.sh linux
+          tar -tzf dist/*.tar.gz
+          ar -t dist/*.deb
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [check, msrv, packages]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v$version"
+          test "$(git log -1 --format=%s)" = "Release $tag"
+          test -s "releases/$tag.md"
+          cd dist
+          files=(vide-"$version"-windows-x64-{setup.exe,portable.zip}
+                 vide-"$version"-macos-arm64.dmg
+                 vide-"$version"-linux-x64.tar.gz "vide_${version}_amd64.deb"
+                 vide-"$version"-{windows,macos}-third-party-sources.tar)
+          for file in "${files[@]}"; do test -s "$file"; done
+          for archive in *-sources.tar; do
+            tar -tf "$archive" | grep -F "/vide-$version.tar.gz"
+          done
+          dpkg-deb --info "vide_${version}_amd64.deb"
+          unzip -t vide-*-portable.zip
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Vide $tag" \
+            --notes-file "../releases/$tag.md" "${files[@]}" SHA256SUMS

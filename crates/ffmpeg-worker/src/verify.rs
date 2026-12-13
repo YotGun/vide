@@ -8,9 +8,8 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// Fast post-export verification:
-/// Reads container header (single fast ffprobe call) instead of scanning every packet on long clips.
-/// Allows ±2 frame muxer/B-frame rounding on Smart/Copy so valid lossless exports don't falsely fall back to Full!
+/// Check duration and frame count, scanning packets only when a strict count is
+/// required and the container header omits it.
 pub fn verify_export_basic(
     ffprobe_path: &Path,
     output: &Path,
@@ -33,9 +32,11 @@ pub fn verify_export_basic(
         }
     }
     let count = if strict_frame_count {
-        let fast_count = probe_header_nb_frames(ffprobe_path, output).unwrap_or_else(|| {
-            count_video_packets(ffprobe_path, output).unwrap_or(expected_frames)
-        });
+        let fast_count = match probe_header_nb_frames(ffprobe_path, output) {
+            Some(n) => n,
+            None => count_video_packets(ffprobe_path, output)
+                .map_err(|e| format!("could not count exported packets: {e}"))?,
+        };
         if fast_count != expected_frames {
             return Err(format!(
                 "frame count mismatch: expected {expected_frames}, got {fast_count}"
@@ -54,8 +55,14 @@ fn probe_video_duration_us(ffprobe_path: &Path, output: &Path) -> Option<i64> {
     cmd.creation_flags(CREATE_NO_WINDOW);
     let out = cmd
         .args([
-            "-v", "error", "-select_streams", "v:0", "-show_entries",
-            "stream=duration:stream_tags=DURATION", "-of", "default=noprint_wrappers=1:nokey=1",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration:stream_tags=DURATION",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
             "-i",
         ])
         .arg(safe_input_arg(output))
@@ -79,7 +86,11 @@ fn parse_duration_secs(s: &str) -> Option<f64> {
     }
     let mut parts = s.split(':');
     let (h, m, sec) = (parts.next()?, parts.next()?, parts.next()?);
-    Some(h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?)
+    Some(
+        h.parse::<f64>().ok()? * 3600.0
+            + m.parse::<f64>().ok()? * 60.0
+            + sec.parse::<f64>().ok()?,
+    )
 }
 
 /// Instant header-only `nb_frames` lookup (~20 ms, zero full-file packet scan).
@@ -162,7 +173,11 @@ pub fn verify_export_frames(
         }
     }
 
-    let origin = plan.probe.as_ref().and_then(|p| p.start_time_us).unwrap_or(0);
+    let origin = plan
+        .probe
+        .as_ref()
+        .and_then(|p| p.start_time_us)
+        .unwrap_or(0);
     let [(in_kf, in_off), (out_kf, out_off)] = plan.verify_seek_us;
     let src_first = decode_source_frame(ffmpeg_path, source, in_kf - origin, in_off)?;
     let src_last = decode_source_frame(ffmpeg_path, source, out_kf - origin, out_off)?;
@@ -170,7 +185,10 @@ pub fn verify_export_frames(
     let out_last = decode_output_frame(ffmpeg_path, output, true)?;
 
     let exact = plan.mode == ExportMode::Copy;
-    for (label, a, b) in [("first", &src_first, &out_first), ("last", &src_last, &out_last)] {
+    for (label, a, b) in [
+        ("first", &src_first, &out_first),
+        ("last", &src_last, &out_last),
+    ] {
         let sim = normalized_similarity(a, b);
         let ok = if exact { a == b } else { sim >= 0.97 };
         if !ok {
@@ -185,7 +203,9 @@ pub fn verify_export_frames(
     if plan.mode == ExportMode::Smart
         && let (Some(head), Some(copy)) = (
             plan.segments.first(),
-            plan.segments.iter().find(|s| s.kind == media_core::SegmentKind::Copy),
+            plan.segments
+                .iter()
+                .find(|s| s.kind == media_core::SegmentKind::Copy),
         )
         && copy.start_frame > head.start_frame
     {
@@ -193,9 +213,14 @@ pub fn verify_export_frames(
         // without errors: a splice it can't decode drops frames there while the packet count
         // still matches.
         let join = copy.start_frame - head.start_frame;
-        decode_without_errors(ffmpeg_path, output, (join + 90).min(plan.expected_frame_count))?;
+        decode_without_errors(
+            ffmpeg_path,
+            output,
+            (join + 90).min(plan.expected_frame_count),
+        )?;
         let src_join = decode_source_frame(ffmpeg_path, source, copy.keyframe_seek_us - origin, 0)?;
-        let out_join = decode_output_frame_n(ffmpeg_path, output, copy.start_frame - head.start_frame)?;
+        let out_join =
+            decode_output_frame_n(ffmpeg_path, output, copy.start_frame - head.start_frame)?;
         let sim = normalized_similarity(&src_join, &out_join);
         if sim < 0.97 {
             return Err(format!(
@@ -207,12 +232,23 @@ pub fn verify_export_frames(
 }
 
 /// Frames a player shows (after edit lists), counted by decoding the whole video stream.
-pub fn verify_shown_frame_count(ffprobe_path: &Path, output: &Path, expected: usize) -> Result<usize, String> {
+pub fn verify_shown_frame_count(
+    ffprobe_path: &Path,
+    output: &Path,
+    expected: usize,
+) -> Result<usize, String> {
     let mut cmd = Command::new(ffprobe_path);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let out = cmd
-        .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries"])
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+        ])
         .args(["stream=nb_read_frames", "-of", "csv=p=0", "-i"])
         .arg(safe_input_arg(output))
         .stdin(Stdio::null())
@@ -225,7 +261,9 @@ pub fn verify_shown_frame_count(ffprobe_path: &Path, output: &Path, expected: us
         .parse()
         .map_err(|_| "could not count the exported frames".to_string())?;
     if shown != expected {
-        return Err(format!("frame count mismatch: expected {expected}, got {shown}"));
+        return Err(format!(
+            "frame count mismatch: expected {expected}, got {shown}"
+        ));
     }
     Ok(shown)
 }
@@ -238,7 +276,17 @@ fn decode_without_errors(ffmpeg_path: &Path, output: &Path, frames: usize) -> Re
     let out = cmd
         .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
         .arg(safe_input_arg(output))
-        .args(["-map", "0:v:0", "-frames:v", &frames.to_string(), "-f", "rawvideo", "-s", "16x16", "-y"])
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            &frames.to_string(),
+            "-f",
+            "rawvideo",
+            "-s",
+            "16x16",
+            "-y",
+        ])
         .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -390,8 +438,15 @@ fn distinct_decoded_sizes(ffprobe_path: &Path, output: &Path) -> Option<usize> {
     cmd.creation_flags(CREATE_NO_WINDOW);
     let out = cmd
         .args([
-            "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=width,height",
-            "-of", "csv=p=0", "-i",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=width,height",
+            "-of",
+            "csv=p=0",
+            "-i",
         ])
         .arg(safe_input_arg(output))
         .stdin(Stdio::null())
@@ -400,7 +455,11 @@ fn distinct_decoded_sizes(ffprobe_path: &Path, output: &Path) -> Option<usize> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut sizes: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut sizes: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     sizes.sort_unstable();
     sizes.dedup();
     Some(sizes.len())

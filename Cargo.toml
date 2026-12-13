@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/media-core",
     "crates/media-index",
@@ -26,6 +26,13 @@ playback-mpv = { path = "crates/playback-mpv" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
+# Manual update check only: rustls on *ring* + bundled webpki roots, so TLS is the same on every
+# platform and cross-builds need only a C compiler (ureq's default aws-lc-rs wants cmake/NASM).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# Delete-to-trash (Recycle Bin / macOS Trash / freedesktop trash) for the title bar delete button.
+trash = "5"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 toml = "0.8"
 thiserror = "2"
 tracing = "0.1"

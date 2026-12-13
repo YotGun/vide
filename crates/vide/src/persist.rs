@@ -63,9 +63,13 @@ impl Persist {
                         Job::Settings(s) => lib.save_settings(&s),
                         Job::Encoders(e) => lib.save_cached_encoders(&e),
                         Job::FrameIndex(p, fp, idx) => lib.cache_frame_index(&p, fp, &idx),
-                        Job::ExportRecord { input, output, mode, status, note } => {
-                            lib.record_export_job(&input, &output, &mode, status, note.as_deref())
-                        }
+                        Job::ExportRecord {
+                            input,
+                            output,
+                            mode,
+                            status,
+                            note,
+                        } => lib.record_export_job(&input, &output, &mode, status, note.as_deref()),
                         Job::Flush(ack) => {
                             let _ = ack.send(());
                             Ok(())
@@ -115,7 +119,13 @@ impl Persist {
         status: &'static str,
         note: Option<String>,
     ) {
-        self.send(Job::ExportRecord { input, output, mode, status, note });
+        self.send(Job::ExportRecord {
+            input,
+            output,
+            mode,
+            status,
+            note,
+        });
     }
 
     /// Wait (up to `timeout`) until every write queued so far is on disk. Used at shutdown.

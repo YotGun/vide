@@ -6,14 +6,15 @@ publisher = "YotGun"
 homepage = "https://github.com/YotGun/vide"
 description = "A fast, borderless native Rust desktop media viewer with video trimming."
 outDir = "./dist"
-binariesDir = "./target/release"
+binariesDir = "./target/pkg-stage/windows/vide"
 formats = ["nsis"]
-beforePackagingCommand = "cargo build --workspace --release"
+beforePackagingCommand = "pwsh -NoProfile -File scripts/release.ps1 windows-stage"
 icons = ["resources/vide.ico", "resources/logo.png"]
 resources = [
-  { src = "runtime/libmpv-2.dll", target = "libmpv-2.dll" },
-  { src = "runtime/ffmpeg.exe", target = "ffmpeg.exe" },
-  { src = "runtime/ffprobe.exe", target = "ffprobe.exe" },
+  { src = "target/pkg-stage/windows/vide/*.dll", target = "." },
+  { src = "target/pkg-stage/windows/vide/*.txt", target = "." },
+  { src = "target/pkg-stage/windows/vide/ffmpeg.exe", target = "ffmpeg.exe" },
+  { src = "target/pkg-stage/windows/vide/ffprobe.exe", target = "ffprobe.exe" },
 ]
 
 [[binaries]]

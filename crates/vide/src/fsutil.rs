@@ -167,7 +167,11 @@ fn windows_same_file(a: &Path, b: &Path) -> io::Result<bool> {
         if unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
     }
     Ok(id(a)? == id(b)?)
 }

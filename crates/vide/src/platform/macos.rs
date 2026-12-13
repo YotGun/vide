@@ -60,7 +60,10 @@ fn apply_aspect(w: &NSWindow) {
 /// Lock (or unlock) live resizing to an aspect ratio, the way IINA does: AppKit's own
 /// `NSWindow.aspectRatio`, enforced natively during the drag.
 pub fn set_aspect_ratio(window: &Window, ratio: Option<f64>) {
-    ASPECT_BITS.store(ratio.unwrap_or(0.0).to_bits(), std::sync::atomic::Ordering::Release);
+    ASPECT_BITS.store(
+        ratio.unwrap_or(0.0).to_bits(),
+        std::sync::atomic::Ordering::Release,
+    );
     if let Some(w) = ns_window(window) {
         apply_aspect(&w);
     }
@@ -101,7 +104,9 @@ fn reapply_from_notification(note: &AnyObject) {
 pub fn install_resize_constraint(window: &Window) {
     let Some(w) = ns_window(window) else { return };
     // SAFETY: plain getter, main thread.
-    let Some(delegate) = (unsafe { w.delegate() }) else { return };
+    let Some(delegate) = (unsafe { w.delegate() }) else {
+        return;
+    };
     if ORIG_WILL_START.get().is_some() {
         return;
     }
@@ -119,7 +124,10 @@ pub fn install_resize_constraint(window: &Window) {
             );
             old.map(|f| std::mem::transmute::<_, LiveResizeImp>(f))
         };
-        let _ = ORIG_WILL_START.set(swap(sel!(windowWillStartLiveResize:), will_start_live_resize));
+        let _ = ORIG_WILL_START.set(swap(
+            sel!(windowWillStartLiveResize:),
+            will_start_live_resize,
+        ));
         let _ = ORIG_DID_END.set(swap(sel!(windowDidEndLiveResize:), did_end_live_resize));
     }
 }
@@ -288,7 +296,10 @@ pub fn animate_to_size(window: &Window, width_px: u32, height_px: u32) -> Option
     let w = ns_window(window)?;
     let scale = window.scale_factor().max(0.5);
     let f = w.frame();
-    let (nw, nh) = ((width_px as f64 / scale).round(), (height_px as f64 / scale).round());
+    let (nw, nh) = (
+        (width_px as f64 / scale).round(),
+        (height_px as f64 / scale).round(),
+    );
     let target = NSRect::new(
         NSPoint::new(
             (f.origin.x + (f.size.width - nw) / 2.0).round(),

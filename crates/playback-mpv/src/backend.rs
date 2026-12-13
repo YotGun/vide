@@ -3,11 +3,11 @@ use crate::ffi::{
     MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK,
     MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE,
     MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING, MPV_RENDER_PARAM_API_TYPE,
-    MPV_RENDER_PARAM_WL_DISPLAY, MPV_RENDER_PARAM_X11_DISPLAY,
     MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
-    MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_UPDATE_FRAME,
-    MpvApi, mpv_event_end_file, mpv_event_property, mpv_handle, mpv_opengl_fbo,
-    mpv_opengl_init_params, mpv_render_context, mpv_render_param,
+    MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_PARAM_WL_DISPLAY,
+    MPV_RENDER_PARAM_X11_DISPLAY, MPV_RENDER_UPDATE_FRAME, MpvApi, mpv_event_end_file,
+    mpv_event_property, mpv_handle, mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context,
+    mpv_render_param,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use media_core::{
@@ -90,13 +90,25 @@ impl SeekGate {
         *self.last_sent.lock() = (Instant::now(), mode);
     }
 
-    fn send(&self, api: &MpvApi, handle: *mut mpv_handle, target: f64, mode: SeekMode) -> Result<(), PlaybackError> {
+    fn send(
+        &self,
+        api: &MpvApi,
+        handle: *mut mpv_handle,
+        target: f64,
+        mode: SeekMode,
+    ) -> Result<(), PlaybackError> {
         self.mark_sent(mode);
         dispatch_seek(api, handle, target, mode)
     }
 
     /// A new seek target from the UI: send it now, or keep it as the pending one.
-    fn submit(&self, api: &MpvApi, handle: *mut mpv_handle, target: f64, mode: SeekMode) -> Result<(), PlaybackError> {
+    fn submit(
+        &self,
+        api: &MpvApi,
+        handle: *mut mpv_handle,
+        target: f64,
+        mode: SeekMode,
+    ) -> Result<(), PlaybackError> {
         if self.can_send_now() {
             *self.pending.lock() = None;
             self.send(api, handle, target, mode)
@@ -202,9 +214,7 @@ impl MpvBackend {
     }
 
     pub fn new_with_vo(libmpv_path: &Path, vo: &str) -> Result<Arc<Self>, PlaybackError> {
-        let api = Arc::new(
-            MpvApi::load(libmpv_path).map_err(PlaybackError::BackendUnavailable)?,
-        );
+        let api = Arc::new(MpvApi::load(libmpv_path).map_err(PlaybackError::BackendUnavailable)?);
 
         let version_raw = unsafe { (api.client_api_version)() };
         let major = (version_raw >> 16) & 0xFFFF;
@@ -602,7 +612,9 @@ impl PlaybackBackend for MpvBackend {
                 }
                 let path_str = path.to_string_lossy();
                 self.run_cmd(&["loadfile", &path_str, "replace"])?;
-                let _ = self.event_tx.try_send(PlaybackEvent::Opened { path, title });
+                let _ = self
+                    .event_tx
+                    .try_send(PlaybackEvent::Opened { path, title });
             }
             PlaybackCommand::Play => {
                 let is_ended = self.snapshot.read().state == PlaybackState::Ended;
@@ -822,7 +834,10 @@ fn refresh_displayed_video(
     drop(snap);
     snapshot_version.fetch_add(1, Ordering::Release);
     if w > 0 && h > 0 {
-        let _ = event_tx.try_send(PlaybackEvent::VideoDimensions { width: w, height: h });
+        let _ = event_tx.try_send(PlaybackEvent::VideoDimensions {
+            width: w,
+            height: h,
+        });
     }
     let _ = event_tx.try_send(ev);
 }
@@ -1066,7 +1081,9 @@ fn run_event_loop(
                         let s = if ptr.is_null() {
                             String::new()
                         } else {
-                            unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+                            unsafe { CStr::from_ptr(ptr) }
+                                .to_string_lossy()
+                                .into_owned()
                         };
                         let mut snap = snapshot.write();
                         match ev.reply_userdata {

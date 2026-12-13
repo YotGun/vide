@@ -378,7 +378,10 @@ fn plan_export_inner(
         .exclusive_end(out_idx)
         .map(|t| t.to_micros())
         .unwrap_or(pts_i);
-    let pts_out = index.timestamp(out_idx).map(|t| t.to_micros()).unwrap_or(pts_i);
+    let pts_out = index
+        .timestamp(out_idx)
+        .map(|t| t.to_micros())
+        .unwrap_or(pts_i);
     let verify_point = |idx: usize, pts: i64| {
         let kf = index
             .last_keyframe_at_or_before(idx)
@@ -442,9 +445,12 @@ fn plan_export_inner(
     let keep_audio = container != "webm";
 
     // Hardware encoders don't receive the HDR10 metadata; HDR sources use the software encoder.
-    let source_hdr = probe
-        .and_then(|p| p.video.as_ref())
-        .is_some_and(|v| matches!(v.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67")));
+    let source_hdr = probe.and_then(|p| p.video.as_ref()).is_some_and(|v| {
+        matches!(
+            v.color_transfer.as_deref(),
+            Some("smpte2084" | "arib-std-b67")
+        )
+    });
     let dolby_vision = probe
         .and_then(|p| p.video.as_ref())
         .is_some_and(|v| v.dolby_vision);
@@ -596,13 +602,21 @@ fn plan_export_inner(
         && can_copy_codec
         && let Some(k0) = index.last_keyframe_at_or_before(in_idx)
     {
-        let k_end = index.first_keyframe_at_or_after(out_idx + 1).unwrap_or(index.len());
+        let k_end = index
+            .first_keyframe_at_or_after(out_idx + 1)
+            .unwrap_or(index.len());
         if index.is_copy_eligible_start(k0, trust_kf) && index.is_copy_eligible_end(k_end - 1) {
             let start_us = index.timestamp(k0).map(|t| t.to_micros()).unwrap_or(pts_i);
             let end_us = if k_end >= index.len() {
-                index.exclusive_end(index.len() - 1).map(|t| t.to_micros()).unwrap_or(pts_n)
+                index
+                    .exclusive_end(index.len() - 1)
+                    .map(|t| t.to_micros())
+                    .unwrap_or(pts_n)
             } else {
-                index.timestamp(k_end).map(|t| t.to_micros()).unwrap_or(pts_n)
+                index
+                    .timestamp(k_end)
+                    .map(|t| t.to_micros())
+                    .unwrap_or(pts_n)
             };
             let seek_us = if k0 == 0 { start_us } else { start_us + eps };
             let mut streams = vec![StreamPlan {
@@ -658,9 +672,7 @@ fn plan_export_inner(
     // Re-encode the open GOP ends and copy the middle. A single odd timestamp
     // must not force the whole selection through a full re-encode; pure copy
     // still requires a reliable index because it slices original packets.
-    if can_smart_codec
-        && let Some(k1) = index.first_keyframe_at_or_after(in_idx)
-    {
+    if can_smart_codec && let Some(k1) = index.first_keyframe_at_or_after(in_idx) {
         let out_excl = out_idx + 1;
         let k2_opt = if out_excl >= index.len() {
             Some(index.len())
@@ -782,8 +794,8 @@ fn plan_export_inner(
                 estimated_size_bytes: est_bytes,
                 ui_label: format!("SMART RENDER / CRF {NATIVE_X264_CRF} EDGES / COPY MIDDLE"),
                 probe: probe.cloned(),
-            verify_seek_us,
-            edit_list: None,
+                verify_seek_us,
+                edit_list: None,
             };
         }
     }

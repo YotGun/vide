@@ -114,11 +114,18 @@ pub fn execute_export(
     // keyframe flag also marks non-IDR I-frames whose neighbours reference the previous GOP;
     // copying from there gives an undecodable middle. Go straight to a full encode instead.
     if initial_plan.mode == ExportMode::Smart
-        && let Some(k) = smart_open_gop_boundary(ffprobe_path, &selection.source_path, index, &initial_plan)
+        && let Some(k) =
+            smart_open_gop_boundary(ffprobe_path, &selection.source_path, index, &initial_plan)
     {
         tracing::info!("keyframe {k} is not an IDR frame (open GOP); smart render skipped");
         let full_plan = plan_export_force_full(
-            selection, index, probe, options, capabilities, encoders, available_hw,
+            selection,
+            index,
+            probe,
+            options,
+            capabilities,
+            encoders,
+            available_hw,
         );
         let mut res = run_full_resilient(
             ffmpeg_path,
@@ -252,7 +259,14 @@ fn h264_packet_is_idr(ffprobe: &Path, source: &Path, index: &FrameIndex, k: usiz
     let out = cmd
         .args(["-v", "error", "-select_streams", "v:0", "-read_intervals"])
         .arg(format!("{:.6}%{:.6}", (secs - 2.0).max(0.0), secs + 0.05))
-        .args(["-show_entries", "packet=pts,data", "-show_data", "-of", "json", "-i"])
+        .args([
+            "-show_entries",
+            "packet=pts,data",
+            "-show_data",
+            "-of",
+            "json",
+            "-i",
+        ])
         .arg(safe_input_arg(source))
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -279,9 +293,15 @@ fn h264_packet_is_idr(ffprobe: &Path, source: &Path, index: &FrameIndex, k: usiz
 fn hexdump_bytes(dump: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for line in dump.lines() {
-        let Some((_, rest)) = line.split_once(": ") else { continue };
+        let Some((_, rest)) = line.split_once(": ") else {
+            continue;
+        };
         // Eight groups of four hex digits, then two spaces and the ASCII column.
-        let hex: String = rest.chars().take(39).filter(|c| c.is_ascii_hexdigit()).collect();
+        let hex: String = rest
+            .chars()
+            .take(39)
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
         for pair in hex.as_bytes().chunks(2) {
             if let Ok(s) = std::str::from_utf8(pair)
                 && let Ok(b) = u8::from_str_radix(s, 16)
@@ -394,12 +414,24 @@ fn run_plan_once(
     let tmp_out = temp_output_path(dest, &plan.container);
 
     let run = |extras: bool| match plan.mode {
-        ExportMode::Copy => {
-            run_copy_export(ffmpeg_path, input, &tmp_out, plan, extras, progress_tx, cancel)
-        }
-        ExportMode::Full => {
-            run_full_export(ffmpeg_path, input, &tmp_out, plan, extras, progress_tx, cancel)
-        }
+        ExportMode::Copy => run_copy_export(
+            ffmpeg_path,
+            input,
+            &tmp_out,
+            plan,
+            extras,
+            progress_tx,
+            cancel,
+        ),
+        ExportMode::Full => run_full_export(
+            ffmpeg_path,
+            input,
+            &tmp_out,
+            plan,
+            extras,
+            progress_tx,
+            cancel,
+        ),
         ExportMode::Smart => run_smart_export(
             ffmpeg_path,
             input,
@@ -416,8 +448,7 @@ fn run_plan_once(
     // Subtitle / data tracks are kept when the container accepts them. Some (e.g. proprietary
     // metadata tracks) are rejected by the muxer: retry the same mode without them rather than
     // falling back to a lossy re-encode.
-    let has_extras =
-        plan.mode != ExportMode::Gif && !extra_stream_args(plan, 0).is_empty();
+    let has_extras = plan.mode != ExportMode::Gif && !extra_stream_args(plan, 0).is_empty();
     let mut note = None;
     let mut run_res = run(has_extras);
     if has_extras && matches!(run_res, Err(ExportError::FfmpegFailed { .. })) {
@@ -452,11 +483,16 @@ fn run_plan_once(
             strict,
         )
         .and_then(|n| match plan.edit_list {
-            Some(_) => crate::verify::verify_shown_frame_count(ffprobe_path, &tmp_out, plan.expected_frame_count),
+            Some(_) => crate::verify::verify_shown_frame_count(
+                ffprobe_path,
+                &tmp_out,
+                plan.expected_frame_count,
+            ),
             None => Ok(n),
         })
-        .and_then(|n| verify_export_frames(ffmpeg_path, ffprobe_path, input, &tmp_out, plan).map(|_| n))
-        {
+        .and_then(|n| {
+            verify_export_frames(ffmpeg_path, ffprobe_path, input, &tmp_out, plan).map(|_| n)
+        }) {
             Ok(n) => n,
             Err(msg) => {
                 let _ = std::fs::remove_file(&tmp_out);
@@ -465,10 +501,7 @@ fn run_plan_once(
         }
     };
 
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-    std::fs::rename(&tmp_out, dest)?;
+    publish_export(&tmp_out, dest, cancel)?;
 
     if let Some(tx) = progress_tx {
         let _ = tx.try_send(ExportProgress {
@@ -484,6 +517,20 @@ fn run_plan_once(
         frame_count: actual_frames,
         fallback_note: note,
     })
+}
+
+// Verification can outlast a cancellation request. Keep the previous destination intact
+// until the same-directory rename succeeds, even if Windows has the destination locked.
+fn publish_export(tmp: &Path, dest: &Path, cancel: &AtomicBool) -> Result<(), ExportError> {
+    let result = if cancel.load(Ordering::Relaxed) {
+        Err(ExportError::Cancelled)
+    } else {
+        std::fs::rename(tmp, dest).map_err(ExportError::Io)
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 fn run_gif_export(
@@ -851,7 +898,10 @@ fn run_smart_inner(
                                 safe_input_arg(input),
                                 // Decode from the GOP keyframe and drop up to the IN frame (see ExportSegment).
                                 "-ss".into(),
-                                format_us_seconds(seg.seek_us - seg.keyframe_seek_us.min(seg.seek_us)).into(),
+                                format_us_seconds(
+                                    seg.seek_us - seg.keyframe_seek_us.min(seg.seek_us),
+                                )
+                                .into(),
                                 "-an".into(),
                                 "-sn".into(),
                                 "-map".into(),
@@ -1092,7 +1142,10 @@ fn smart_mux_args(
 /// Text formats are converted between each other (no loss of the text); bitmap formats
 /// are only kept where the container supports them as-is.
 pub fn subtitle_codec_for(container: &str, codec: &str) -> Option<&'static str> {
-    let text = matches!(codec, "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text");
+    let text = matches!(
+        codec,
+        "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text"
+    );
     match container {
         "mkv" => match codec {
             "mov_text" => Some("srt"),
@@ -1179,7 +1232,11 @@ fn push_hdr_args(args: &mut Vec<OsString>, encoder: &str, v: &VideoStreamInfo) {
 /// FFmpeg (checked with 9.1) still trims decoded frames against start-relative time, so every
 /// re-encode of a file that starts after 0 (MPEG-TS starts at 1.4 s) began that much late.
 fn input_seek_arg(plan: &ExportPlan, raw_us: i64) -> OsString {
-    let origin = plan.probe.as_ref().and_then(|p| p.start_time_us).unwrap_or(0);
+    let origin = plan
+        .probe
+        .as_ref()
+        .and_then(|p| p.start_time_us)
+        .unwrap_or(0);
     format_us_seconds((raw_us - origin).max(0)).into()
 }
 
@@ -1193,9 +1250,16 @@ pub fn copy_seek_shift_us(plan: &ExportPlan) -> i64 {
     };
     // Verified for Matroska/WebM. MPEG-TS lands on the right keyframe without the shift, and
     // the post-export frame check catches any other demuxer that misses.
-    let matroska = probe.format_name.split(',').any(|f| f == "matroska" || f == "webm");
+    let matroska = probe
+        .format_name
+        .split(',')
+        .any(|f| f == "matroska" || f == "webm");
     let delayed = probe.video.as_ref().is_some_and(|v| v.has_b_frames > 0);
-    if matroska && delayed { DTS_HEURISTIC_US } else { 0 }
+    if matroska && delayed {
+        DTS_HEURISTIC_US
+    } else {
+        0
+    }
 }
 
 /// Drop copied packets that start before the IN point. FFmpeg otherwise keeps copied audio from
@@ -1204,7 +1268,14 @@ pub fn copy_seek_shift_us(plan: &ExportPlan) -> i64 {
 /// screen at IN has the same effect outside MP4, so there it is dropped too.
 fn push_drop_prior_args(args: &mut Vec<OsString>, container: &str) {
     let mov_family = matches!(container, "mp4" | "m4v" | "mov");
-    args.push(if mov_family { "-copypriorss:a" } else { "-copypriorss" }.into());
+    args.push(
+        if mov_family {
+            "-copypriorss:a"
+        } else {
+            "-copypriorss"
+        }
+        .into(),
+    );
     args.push("0".into());
 }
 
@@ -1352,6 +1423,30 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_preserves_previous_export_until_success() {
+        let dir = std::env::temp_dir().join(format!("vide_publish_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("clip.mp4");
+        let tmp = dir.join("temporary.mp4");
+        std::fs::write(&dest, b"previous").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(publish_export(&tmp, &dest, &cancel).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+        std::fs::write(&tmp, b"cancelled").unwrap();
+        assert!(matches!(
+            publish_export(&tmp, &dest, &AtomicBool::new(true)),
+            Err(ExportError::Cancelled)
+        ));
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+        std::fs::write(&tmp, b"verified").unwrap();
+        publish_export(&tmp, &dest, &cancel).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"verified");
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
     use media_core::{Hdr10Metadata, Rational};
 
     fn hdr_video() -> VideoStreamInfo {
@@ -1375,7 +1470,9 @@ mod tests {
             bit_rate: None,
             rotation: 0,
             hdr10: Some(Hdr10Metadata {
-                master_display: Some("G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)".into()),
+                master_display: Some(
+                    "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)".into(),
+                ),
                 max_cll: Some("1000,400".into()),
             }),
             dolby_vision: false,
@@ -1384,7 +1481,9 @@ mod tests {
     }
 
     fn strings(args: &[OsString]) -> Vec<String> {
-        args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]

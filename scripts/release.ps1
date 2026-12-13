@@ -23,7 +23,7 @@
 # Keep in step with release.sh: the pins, notices text and package layout must match.
 param(
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
-    [ValidateSet('macos', 'windows', 'linux')]
+    [ValidateSet('macos', 'windows', 'windows-stage', 'linux')]
     [string[]]$Targets = @('windows', 'linux')
 )
 
@@ -71,9 +71,12 @@ function Get-SevenZip {
 $WIN_MPV_URL = 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z'
 $WIN_MPV_SHA256 = '9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5'
 $WIN_MPV_COMMIT = 'afd386480c'                # mpv-player/mpv commit of that build
+$WIN_MPV_FFMPEG_COMMIT = 'a08586ab6'  # FFmpeg embedded in libmpv
 $WIN_FFMPEG_URL = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip'
 $WIN_FFMPEG_SHA256 = '27eb5461e1ac4375b491de664a405882d1fb60186f4ed74f21cb180847379780'
 $WIN_FFMPEG_COMMIT = '0cad0744d7'             # FFmpeg/FFmpeg commit of that build (n9.1-34)
+$WIN_VULKAN_URL = "https://vulkan.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip"
+$WIN_VULKAN_SHA256 = "a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a"
 
 function Test-Sha256([string]$Path, [string]$Sha256) {
     (Test-Path $Path) -and ((Get-FileHash -Algorithm SHA256 $Path).Hash -eq $Sha256.ToUpperInvariant())
@@ -107,9 +110,12 @@ Bundled third-party software
     switch ($Platform) {
         'windows' {
             $text += @"
+  - vulkan-1.dll: LunarG Vulkan Loader 1.4.363.0 (x64), see VulkanRT-License.txt.
+    (binary: $WIN_VULKAN_URL, sha256 $WIN_VULKAN_SHA256)
   - libmpv-2.dll: mpv commit $WIN_MPV_COMMIT (https://github.com/mpv-player/mpv/commit/$WIN_MPV_COMMIT),
     GPL-2.0-or-later, built by https://github.com/shinchiro/mpv-winbuild-cmake
     (binary: $WIN_MPV_URL, sha256 $WIN_MPV_SHA256)
+    Includes FFmpeg N-129782-g$WIN_MPV_FFMPEG_COMMIT for playback.
   - ffmpeg.exe, ffprobe.exe and av*/sw*.dll: FFmpeg n9.1 commit $WIN_FFMPEG_COMMIT
     (https://github.com/FFmpeg/FFmpeg/commit/$WIN_FFMPEG_COMMIT), GPL build,
     built by https://github.com/BtbN/FFmpeg-Builds (binary: $WIN_FFMPEG_URL, sha256 $WIN_FFMPEG_SHA256)
@@ -165,6 +171,7 @@ function Save-Sources([string]$Platform) {
     $entries = foreach ($l in $files) {
         if ($l -notmatch '^i/(\S*)\s+w/(\S*)\s+attr/[^\t]*\t(.+)$') { continue }
         $path = $Matches[3]
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue } # deleted in working tree
         $entry = @{ Name = "vide-$Version/$path"; Path = (Join-Path $Root $path)
             Mode = $(if ($modes[$path] -eq '100755') { 755 } else { 644 }) }
         if ($Matches[2] -eq 'crlf' -and $Matches[1] -ne 'crlf') {
@@ -176,6 +183,7 @@ function Save-Sources([string]$Platform) {
     if ($Platform -eq 'windows') {
         curl.exe -fsSL -o (Join-Path $out "mpv-$WIN_MPV_COMMIT.tar.gz") "https://github.com/mpv-player/mpv/archive/$WIN_MPV_COMMIT.tar.gz"
         curl.exe -fsSL -o (Join-Path $out "ffmpeg-$WIN_FFMPEG_COMMIT.tar.gz") "https://github.com/FFmpeg/FFmpeg/archive/$WIN_FFMPEG_COMMIT.tar.gz"
+        curl.exe -fsSL -o (Join-Path $out "ffmpeg-$WIN_MPV_FFMPEG_COMMIT.tar.gz") "https://github.com/FFmpeg/FFmpeg/archive/$WIN_MPV_FFMPEG_COMMIT.tar.gz"
     }
     tar -C $Stage -cf (Join-Path $Dist "vide-$Version-$Platform-third-party-sources.tar") "sources-$Platform"
 }
@@ -223,35 +231,42 @@ function Get-PeImports([string]$Path) {
 }
 
 function Get-WindowsRuntime {
-    # Extracted files live in a folder named after the pinned archives, so a stale or unpinned
-    # binary can never be packaged under notices that describe a different build.
-    $rt = Join-Path $Cache "windows-$($WIN_MPV_SHA256.Substring(0,12))-$($WIN_FFMPEG_SHA256.Substring(0,12))"
+    # Only verified archives feed the clean staging directory. Never ship local runtime/
+    # overrides or stale DLLs left in a cache by an interrupted extraction.
+    $rt = Join-Path $Stage 'windows/vide'
     New-Item -ItemType Directory -Force $rt | Out-Null
-    foreach ($f in 'libmpv-2.dll', 'ffmpeg.exe', 'ffprobe.exe') {
-        if (Test-Path "runtime/$f") {
-            Stop-Release ("runtime/$f would override the pinned build that THIRD-PARTY-NOTICES describes;`n" +
-                "       remove it, or update the WIN_* pins and notices for your binary.")
-        }
-    }
     $7z = Get-SevenZip
-    if (-not (Test-Path "$rt/libmpv-2.dll")) {
-        Write-Log 'Windows: downloading pinned libmpv (shinchiro/mpv-winbuild-cmake)'
-        Get-Pinned $WIN_MPV_URL "$Cache/mpv-dev.7z" $WIN_MPV_SHA256
-        & $7z e -y "-o$rt" "$Cache/mpv-dev.7z" libmpv-2.dll | Out-Null
-    }
-    if (-not (Test-Path "$rt/ffmpeg.exe") -or -not (Test-Path "$rt/ffprobe.exe")) {
-        # Shared build: ffmpeg.exe and ffprobe.exe share one set of DLLs (about half the size of two
-        # static executables).
-        Write-Log 'Windows: downloading pinned FFmpeg n9.1 (BtbN/FFmpeg-Builds, shared)'
-        Get-Pinned $WIN_FFMPEG_URL "$Cache/ffmpeg-win64.zip" $WIN_FFMPEG_SHA256
-        & $7z e -y "-o$rt" "$Cache/ffmpeg-win64.zip" '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe' '*/bin/*.dll' | Out-Null
+    Get-Pinned $WIN_VULKAN_URL "$Cache/vulkan.zip" $WIN_VULKAN_SHA256
+    & $7z e -y "-o$rt" "$Cache/vulkan.zip" '*/x64/vulkan-1.dll' '*/VulkanRT-License.txt' | Out-Null
+    Get-Pinned $WIN_MPV_URL "$Cache/mpv-dev.7z" $WIN_MPV_SHA256
+    Get-Pinned $WIN_FFMPEG_URL "$Cache/ffmpeg-win64.zip" $WIN_FFMPEG_SHA256
+    & $7z e -y "-o$rt" "$Cache/mpv-dev.7z" libmpv-2.dll | Out-Null
+    & $7z e -y "-o$rt" "$Cache/ffmpeg-win64.zip" '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe' '*/bin/*.dll' | Out-Null
+    foreach ($tool in 'ffmpeg', 'ffprobe') {
+        $banner = (& "$rt/$tool.exe" -version)[0]
+        if ($banner -notlike "$tool version *-g$WIN_FFMPEG_COMMIT-*") {
+            Stop-Release "Unexpected $tool build in the Windows bundle: $banner"
+        }
     }
     return $rt
 }
 
-function Build-Windows {
-    $makensis = Find-Tool @('makensis') @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")
-    if (-not $makensis) { Stop-Release 'makensis not found (winget install NSIS.NSIS)' }
+function Test-WindowsBundle([string]$Dir) {
+    # The build machine may have extra runtimes in System32 or PATH.
+    $system = Get-Content "$Root/scripts/windows/system-dlls.txt"
+    $files = Get-ChildItem -LiteralPath $Dir -File
+    foreach ($required in 'vide.exe','libmpv-2.dll','vulkan-1.dll','VulkanRT-License.txt','ffmpeg.exe','ffprobe.exe') {
+        if ($required -notin $files.Name) { throw "Missing Windows bundle file: $required" }
+    }
+    foreach ($file in $files | Where-Object Extension -In '.dll','.exe') {
+        foreach ($dll in (Get-PeImports $file.FullName).Imports) {
+            if ($dll -like 'api-ms-win-*' -or $dll -in $system -or $dll -in $files.Name) { continue }
+            throw "$($file.Name) requires $dll, which is missing from the Windows bundle"
+        }
+    }
+}
+
+function New-WindowsStage {
     Get-SevenZip | Out-Null
 
     # release.sh cross-builds x86_64-pc-windows-gnu, which needs no Visual C++ runtime. The native
@@ -263,26 +278,33 @@ function Build-Windows {
     $oldFlags = $env:RUSTFLAGS
     try {
         $env:RUSTFLAGS = (@($oldFlags, '-C target-feature=+crt-static') | Where-Object { $_ }) -join ' '
-        cargo build --release -p vide --target $target
+        cargo build --release --locked -p vide --target $target
     } finally { $env:RUSTFLAGS = $oldFlags }
     $exe = "target/$target/release/vide.exe"
 
     # crates/vide/build.rs embeds the icon and version info; without it vide.exe gets the generic
     # exe icon in Explorer, the Start menu, the taskbar and file associations.
+    if ((Get-Item $exe).VersionInfo.ProductVersion -ne $Version) {
+        Stop-Release "vide.exe version does not match $Version"
+    }
     $pe = Get-PeImports $exe
     if ($pe.Sections -notcontains '.rsrc') { Stop-Release "$exe has no resource section (icon was not embedded)" }
     $vc = $pe.Imports | Where-Object { $_ -match '^(vcruntime|msvcp|api-ms-win-crt-)' }
     if ($vc) { Stop-Release "$exe depends on the Visual C++ runtime ($($vc -join ', ')); it must be linked statically" }
-    $rt = Get-WindowsRuntime
-
-    $dir = Join-Path $Stage 'windows/vide'
     if (Test-Path "$Stage/windows") { Remove-Item -Recurse -Force "$Stage/windows" }
-    New-Item -ItemType Directory -Force $dir | Out-Null
+    $dir = Get-WindowsRuntime
     Copy-Item $exe $dir
-    Copy-Item "$rt/*.dll", "$rt/ffmpeg.exe", "$rt/ffprobe.exe" $dir
     Write-Notices (Join-Path $dir 'THIRD-PARTY-NOTICES.txt') windows
     Copy-LicenseFiles $dir
 
+    Test-WindowsBundle $dir
+}
+
+function Build-Windows {
+    $makensis = Find-Tool @('makensis') @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")
+    if (-not $makensis) { Stop-Release 'makensis not found (winget install NSIS.NSIS)' }
+    New-WindowsStage
+    $dir = Join-Path $Stage 'windows/vide'
     Write-Log 'Windows: portable zip'
     $zip = Join-Path $Dist "vide-$Version-windows-x64-portable.zip"
     Remove-Item -Force -ErrorAction SilentlyContinue $zip
@@ -380,7 +402,7 @@ Version: $Version
 Section: video
 Priority: optional
 Architecture: amd64
-Depends: libmpv2, ffmpeg, libgl1, libxkbcommon0
+Depends: libmpv2, ffmpeg (>= 5.1), libgl1, libxkbcommon0
 Installed-Size: $size
 Maintainer: YotGun <https://github.com/YotGun/vide>
 Homepage: https://github.com/YotGun/vide
@@ -400,7 +422,7 @@ Description: Fast media viewer with frame-exact video trimming
     Copy-Item "$root/usr/share/applications/vide.desktop", resources/logo.png $tdir
     Write-Notices "$tdir/THIRD-PARTY-NOTICES.txt" linux
     Copy-LicenseFiles $tdir
-    Write-TextFile "$tdir/README.txt" ("Requires system libmpv (libmpv2) and ffmpeg.`n" +
+    Write-TextFile "$tdir/README.txt" ("Requires system libmpv (libmpv2) and FFmpeg 5.1 or newer.`n" +
         "  Debian/Ubuntu: sudo apt install libmpv2 ffmpeg`n" +
         "  Fedora:        sudo dnf install mpv-libs ffmpeg`n" +
         "  Arch:          sudo pacman -S mpv ffmpeg`n")
@@ -437,6 +459,7 @@ foreach ($t in $Targets) {
     switch ($t) {
         'macos' { Build-Macos }
         'windows' { Build-Windows }
+        'windows-stage' { New-WindowsStage }
         'linux' { Build-Linux }
     }
 }

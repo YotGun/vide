@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 /// libmpv and ffmpeg as vide itself finds them (runtime/, app dir, PATH, system lib dirs).
 fn runtime_tools() -> (PathBuf, PathBuf) {
     let tools = ffmpeg_worker::discover_tools();
-    let mpv = tools.libmpv.expect("libmpv not found in runtime/, PATH or system lib dirs");
+    let mpv = tools
+        .libmpv
+        .expect("libmpv not found in runtime/, PATH or system lib dirs");
     let ffmpeg = tools.ffmpeg.expect("ffmpeg not found in runtime/ or PATH");
     (mpv, ffmpeg)
 }
@@ -21,11 +23,29 @@ fn benchmark_mpv_scrubbing_modes() {
     if !tmp_video.exists() {
         let status = Command::new(&ffmpeg)
             .args([
-                "-hide_banner", "-nostdin", "-y", "-v", "error",
-                "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60:duration=12",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                "-g", "180", "-keyint_min", "180", "-sc_threshold", "0",
-                "-preset", "ultrafast", "-crf", "22",
+                "-hide_banner",
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60:duration=12",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "180",
+                "-keyint_min",
+                "180",
+                "-sc_threshold",
+                "0",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "22",
             ])
             .arg(&tmp_video)
             .status()
@@ -40,7 +60,9 @@ fn benchmark_mpv_scrubbing_modes() {
         ("sw (no)   + keyframe", "no", SeekMode::Keyframe),
     ] {
         let backend = MpvBackend::new_with_vo(&mpv_dll, "null").unwrap();
-        backend.send(PlaybackCommand::SetHardwareDecode(hwdec != "no")).unwrap();
+        backend
+            .send(PlaybackCommand::SetHardwareDecode(hwdec != "no"))
+            .unwrap();
         backend
             .send(PlaybackCommand::Open {
                 path: tmp_video.clone(),
@@ -64,7 +86,9 @@ fn benchmark_mpv_scrubbing_modes() {
             let deadline = Instant::now() + Duration::from_secs(1);
             while Instant::now() < deadline {
                 let p = backend.snapshot().position_secs;
-                if (p - t).abs() < if mode == SeekMode::Keyframe { 3.1 } else { 0.1 } && t0.elapsed() > Duration::from_millis(1) {
+                if (p - t).abs() < if mode == SeekMode::Keyframe { 3.1 } else { 0.1 }
+                    && t0.elapsed() > Duration::from_millis(1)
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(1));

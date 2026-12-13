@@ -4,7 +4,7 @@
 
 # vide
 
-**A fast, borderless native Rust desktop media viewer with video trimming.**
+**A lightweight desktop media player with frame-by-frame trimming.**
 
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-2D81FF?style=flat-square)](#download)
@@ -17,24 +17,24 @@
 
 ## Overview
 
-`vide` is built for instant everyday media viewing and quick, video clipping. Combining the functionality of Windows Movies & TV with fast native Rust + OpenGL performance and a sharp, high-contrast dark interface inspired by [ArtCraft](https://getartcraft.com/), [IINA](https://iina.io/), [WALLHACK](https://wallhack.com/), and [Nothing](https://nothing.tech/).
+Open a file, move through its folder and trim a clip without leaving playback. vide uses Rust, libmpv and OpenGL for playback, with FFmpeg for indexing and export.
 
-Unlike basic trimmers that cut loosely at the nearest keyframe, `vide` indexes packet presentation timestamps using exact rational math (`i128`) and executes a lossless **Copy → Smart Render → Native Encode** ladder so exported clips start and end on the exact frame shown on screen.
+**Frame accuracy and lossless video are separate properties.** You choose the first and last frames to keep. When the codec and cut points allow it, vide copies the original video without re-encoding. Other cuts may need a partial or full re-encode. See [Trimming and export](#trimming-and-export) for the trade-offs.
 
 ---
 
 ## Download
 
-Prebuilt binaries are published on the [GitHub Releases](https://github.com/YotGun/vide/releases) page.
+Check [GitHub Releases](https://github.com/YotGun/vide/releases) for available builds.
 
 | Platform | File | Notes |
 |---|---|---|
 | **Windows 10/11 (x64)** | `vide-<ver>-windows-x64-setup.exe` | Per-user installer (no admin), Start Menu shortcut, uninstaller, "Open with" file associations |
 | | `vide-<ver>-windows-x64-portable.zip` | Extract anywhere and run `vide.exe` (libmpv and FFmpeg included) |
-| **macOS (Apple Silicon)** | `vide-<ver>-macos-arm64.dmg` | Drag `vide.app` to Applications. libmpv and FFmpeg are bundled. The minimum macOS version is the highest one any bundled library needs (written into the app's `Info.plist` at build time); with current Homebrew bottles that is **macOS 26**. The app is not notarized: on first launch, right-click it and choose **Open** (or allow it under System Settings → Privacy & Security) |
-| **Linux (x64, glibc 2.31+)** | `vide_<ver>_amd64.deb` | Debian 12+ / Ubuntu 23.04+: `sudo apt install ./vide_<ver>_amd64.deb` (pulls in `libmpv2` and `ffmpeg`). Ubuntu 22.04 and Debian 11 ship only `libmpv1`: use the tarball there |
-| | `vide-<ver>-linux-x64.tar.gz` | Any distro: needs the system `libmpv` (`libmpv.so.2`, or `libmpv.so.1` as a fallback) and `ffmpeg` |
-| **Source for the bundled GPL components** | `vide-<ver>-<platform>-third-party-sources.tar` | The corresponding source of mpv, FFmpeg and the other bundled libraries (see [License](#license)) |
+| **macOS 26+ (Apple Silicon)** | `vide-<ver>-macos-arm64.dmg` | Drag `vide.app` to Applications. libmpv and FFmpeg are bundled. Gatekeeper may block the first launch. See [macOS limitations](#known-limitations). |
+| **Linux (x64, glibc 2.31+)** | `vide_<ver>_amd64.deb` | Debian 12+ / Ubuntu 23.04+: `sudo apt install ./vide_<ver>_amd64.deb` (pulls in `libmpv2` and `ffmpeg`). Ubuntu 22.04 and Debian 11 ship only `libmpv1`: use the tarball there with an updated FFmpeg |
+| | `vide-<ver>-linux-x64.tar.gz` | Requires glibc 2.31+ and system `libmpv` (`libmpv.so.2`, or `libmpv.so.1` as a fallback) and FFmpeg 5.1+ |
+| **Source for the bundled GPL components** | `vide-<ver>-<platform>-third-party-sources.tar` | Source archives for vide and bundled media components (see [License](#license)) |
 
 - **Build from source**: Follow the [Building from Source](#building-from-source) instructions below.
 
@@ -42,20 +42,28 @@ Prebuilt binaries are published on the [GitHub Releases](https://github.com/YotG
 
 ## Key Features
 
-- **Borderless** — Zero title bar, zero window borders, sharp 90° edges, zero white startup flash, transparent flush top-right window controls, invisible 6 px edge resize zones, smooth atomic maximized↔fullscreen transitions, and DPI-aware Win32 `WM_SIZING` aspect-ratio locking so resizing never introduces black bars.
-- **High-Performance Native Playback** — Powered by `libmpv` rendering into a decoupled offscreen OpenGL FBO (`VideoFbo`) with event-driven frame pacing (near-zero idle CPU/GPU), fast keyframe seeks while scrubbing with automatic exact-frame refinement when you stop. A click-to-seek is near-instant close to a keyframe; an exact seek elsewhere costs the decode from the previous keyframe, as in every player.
-- **Fast Indexing** — MP4/MOV frame indexes are read straight from the file header (milliseconds, whatever the file size); MKV, TS and other containers are scanned with `ffprobe`. Indexes are cached in a compact binary form.
-- **Frame-Exact Inline Trimming** — Press `T` (or click the scissors icon) to morph smoothly into the precision Trim timeline with single-frame stepping (`,` / `.`), `SET IN` / `SET OUT` markers (`I` / `O`) and live handle timestamp readouts. TS/M2TS/MTS files trim frame-exactly too (their non-zero start time is accounted for).
-- **2-Mode Export Sheet (`NATIVE` | `GIF`)**
-  - **Native**: Exact frame cut of the original codec. Lossless stream copy when the cut lands on keyframe boundaries; intra-only codecs (MJPEG, DNxHD, CineForm, FFV1, UT Video, HuffYUV, raw) are copied at any frame. Smart render for H.264 only: the partial GOPs at the ends are re-encoded at x264 CRF 15 and the middle is copied (open-GOP sources, whose keyframes aren't IDR frames, are fully re-encoded instead). Every other cut is a full constant-quality re-encode of the same codec (x264 CRF 15, x265 CRF 17, VP9 CRF 19, NVENC CQ 16, AMD QVBR 46, Intel ICQ 16) with software fallback. Original audio is copied unless the container is WebM, which uses Opus. The size estimate uses the packets in the selection.
-  - **Optional, MP4/MOV — exact cuts without re-encoding**: with this setting on, any cut (HEVC included) is a stream copy of whole GOPs with an edit list that shows exactly the selected frames, audio included. Off by default: some players and editors ignore edit lists and show the extra frames.
-  - **Optional — quality-first re-encodes**: full re-encodes use the software encoders (x264/x265) instead of the hardware ones: slower, but smaller and better per bit.
-  - **Kept in every export**: subtitles (converted per container), chapters, metadata, rotation and colour range. HDR10 re-encodes keep their mastering metadata; Dolby Vision is not kept (the export sheet says so).
-  - **Checked before anything is replaced**: each export is written to a temporary file, and its first and last frames are decoded and compared with the source frames at IN and OUT (bit-exact for copies). Smart renders are also decoded across the splice. A failed check falls back to a full re-encode.
-  - **GIF**: Two-pass `palettegen` + `paletteuse` export with customizable FPS, width, palette color count, dithering (`Floyd`, `Sierra`, `Bayer`, `None`), and looping.
-- **Inline Video Renaming & Persistence** — Click any playing video's title in the HUD to smoothly reveal an inline rename field that renames the file on disk (releasing and restoring the Windows `libmpv` handle automatically). A rename never overwrites another file. Recent files, cached frame indexes, settings and hardware encoder probes persist in a local SQLite database, written off the UI thread.
-- **Resume (optional)** — Files open at the start. Turn on **Resume where you left off** in Settings to continue from the saved position instead.
-- **Single instance & crash log** — Opening files while vide runs (including multi-select "Open" in Explorer/Finder) sends them to the running window. Errors and crashes are logged to `logs/vide.log` in vide's data folder, and fatal errors (such as a missing OpenGL 3.2 driver) are shown in a dialog.
+- **Playback** uses libmpv with event-driven OpenGL rendering. Scrubbing seeks to nearby keyframes, then refines the position when you stop.
+- **Navigation** follows the current folder. Open more files in the running window, rename a file from the playback bar or move it to the Recycle Bin or Trash after confirmation.
+- **Indexing** reads supported MP4/MOV sample tables directly. Other files, including MKV and TS, use an FFprobe scan. vide caches indexes locally.
+- **Resume** is optional. Enable **Resume where you left off** in Settings to use saved positions.
+- **Check for updates** contacts GitHub when clicked and links to newer releases. It does not install updates.
+
+## Trimming and export
+
+Press `T` to enter Trim mode. Step with `,` and `.`, mark the first frame with `I` and the last with `O`, then press `Ctrl+E`. Both marked frames are included.
+
+| Native export method | When vide uses it | Video quality |
+|---|---|---|
+| Stream copy | The index, codec and both boundaries allow copying. With reordered frames, the frame after OUT generally needs to be a keyframe or the clip must reach the end. | Original compressed video |
+| Edit list | Optional for compatible MP4/MOV files, including HEVC. Enable **MP4/MOV: Exact cut by hiding frames** in Settings. | Original compressed video, with extra frames hidden |
+| Smart Render | Eligible H.264 cuts with a middle section that can be copied safely | Re-encoded edges and original middle |
+| Full encode | Other cuts, including incompatible open GOPs, or fallback after a failed copy or smart render | Re-encoded throughout |
+
+**Edit lists do not remove hidden footage.** Players and editors that ignore them can expose frames outside the selection. Leave this setting off when the excluded footage must be removed.
+
+vide writes a temporary file before replacing the destination. For native exports with source video metadata, it compares decoded previews of the first and last frames with the selection and checks smart-render joins. A fallback to full encoding can reduce quality. The **CPU encoding** setting selects software encoding for full re-encodes. Subtitle, audio and metadata handling depends on the output format.
+
+**GIF** uses a two-pass palette with adjustable frame rate, width, colour count, dithering and looping.
 
 ---
 
@@ -83,7 +91,7 @@ Prebuilt binaries are published on the [GitHub Releases](https://github.com/YotG
 | Drag borderless window | Click and drag video or top strip |
 | Toggle Fullscreen | `F` or Double-click video |
 | Play / Pause | `Space` |
-| Seek ±5 s / ±30 s | `Left` / `Right` (`Shift` for ±30 s) |
+| Seek backward / forward | `Left` / `Right` (10 s by default). Hold `Shift` for twice the interval, at least 30 s |
 | Step frame backward / forward | `,` / `.` (or `Left` / `Right` while paused in Trim mode) |
 | Volume / Mute | `Up` / `Down`, Mouse Wheel / `M` |
 | Previous / Next file in folder | `PageUp` / `PageDown` or Side Edge Arrows |
@@ -93,6 +101,8 @@ Prebuilt binaries are published on the [GitHub Releases](https://github.com/YotG
 | Rename current video | Click filename in playback bar |
 | Open file(s) | `Ctrl+O` or Drag & Drop files/folders |
 | Toggle Subtitles / Cycle Fit mode | `V` / `A` |
+| Toggle Loop video | `L` |
+| Delete current file (to the Recycle Bin / Trash, after confirming) | `Del`, then `Enter` |
 | Close overlay / Exit Trim / Exit Fullscreen | `Esc` |
 
 ---
@@ -101,11 +111,18 @@ Prebuilt binaries are published on the [GitHub Releases](https://github.com/YotG
 
 ### 1. Prerequisites
 
-- **OS**: Windows 10 / 11 (x64), macOS 11+ or Linux (X11/Wayland). On macOS, install the runtime with `brew install mpv ffmpeg`; on Linux, install `libmpv-dev` (or your distro's mpv library) and `ffmpeg`. The Windows-specific steps below are only needed on Windows.
-- **Rust Toolchain**: Rust `1.88+` (Edition 2024) via [rustup](https://rustup.rs/). Building on Windows itself uses the `x86_64-pc-windows-msvc` target and Visual Studio C++ Build Tools; the release packages are cross-compiled from macOS instead (see [Package Releases](#5-package-releases)).
-- **Runtime Media Binaries** (not checked into Git):
-  - `libmpv-2.dll` — Windows x86_64 build from [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases) (`mpv-dev-x86_64-*.7z`)
-  - `ffmpeg.exe` & `ffprobe.exe` — Windows x64 essentials/full build from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) or [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases)
+- **OS**: Windows 10 / 11 (x64), macOS or Linux (X11/Wayland). On macOS, install the runtime with `brew install mpv ffmpeg`; on Linux, install `libmpv-dev` (or your distro's mpv library) and `ffmpeg`. The Windows-specific steps below are only needed on Windows.
+- **Rust Toolchain**: Rust `1.88+` (Edition 2024) via [rustup](https://rustup.rs/). Building on Windows itself uses the `x86_64-pc-windows-msvc` target and Visual Studio C++ Build Tools. Windows release packages can also be cross-compiled from macOS (see [Package Releases](#5-package-releases)).
+
+### Windows runtime for 0.2.0
+
+The installer and portable ZIP include the x64 Vulkan loader used by libmpv, FFmpeg, FFprobe and their shared libraries. Vide links the Visual C++ runtime statically. No separate runtime installer is needed on standard Windows 10/11 x64 with a working OpenGL 3.2 or newer graphics driver. The release scripts verify the downloaded archives against pinned SHA-256 hashes.
+
+| Component | Build |
+|---|---|
+| [Vulkan loader](https://vulkan.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip) | LunarG 1.4.363.0, x64 `vulkan-1.dll` and `VulkanRT-License.txt`. |
+| [libmpv-2.dll](https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z) | mpv `v0.42.0-269-gafd386480` from commit `afd386480c`. Its internal playback library uses FFmpeg `N-129782-ga08586ab6`. |
+| [FFmpeg, FFprobe and shared DLLs](https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip) | Both command-line tools report `n9.1-34-g0cad0744d7-20261210`. Keep the DLLs from the same archive alongside them. |
 
 ### 2. Clone the Repository
 
@@ -116,17 +133,9 @@ cd vide
 
 ### 3. Place Runtime Binaries
 
-Create a `runtime/` folder in the repository root and place the three binaries inside it:
+For a complete local build on Windows, run `pwsh -File scripts/release.ps1 windows-stage` and launch `target/pkg-stage/windows/vide/vide.exe`. Both `cargo packager` and the portable packaging script use this same staging step.
 
-```text
-vide/
-└── runtime/
-    ├── libmpv-2.dll
-    ├── ffmpeg.exe
-    └── ffprobe.exe
-```
-
-> **Note:** At runtime, `vide` automatically searches next to `vide.exe`, inside `./runtime/`, and finally on your system `PATH`.
+For manual Windows development, put `libmpv-2.dll` and the contents of the FFmpeg archive's `bin/` directory in the repository's `runtime/` folder. Shared builds require the accompanying DLLs. If the Vulkan loader is missing on your PC, place the x64 `vulkan-1.dll` next to the built `vide.exe`. vide checks the executable directory before searching runtime folders and `PATH`.
 
 ### 4. Build & Run (Release)
 
@@ -143,10 +152,14 @@ You can also pass a file or folder directly on the command line:
 
 ### 5. Package Releases
 
+GitHub Actions builds the packages when a commit titled `Release vX.Y.Z` reaches `main`. Match the workspace version and include `releases/vX.Y.Z.md`. After checks and packaging succeed, the workflow tags that commit and publishes the release with checksums.
+
+On Windows x64, run `./scripts/release.ps1 windows` from PowerShell 7.4+ with the MSVC Rust toolchain, Windows SDK, NSIS and 7-Zip. This builds the installer, portable ZIP and source archive using verified downloads, independently of your development `runtime/` folder.
+
 All release packages can be built from one Apple Silicon Mac. Output goes to `dist/`:
 
 ```bash
-brew install rustup zig cargo-zigbuild mpv ffmpeg dylibbundler makensis sevenzip
+brew install rustup zig cargo-zigbuild mpv ffmpeg dylibbundler makensis sevenzip mingw-w64
 rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu x86_64-unknown-linux-gnu
 
 scripts/release.sh                 # everything
@@ -154,19 +167,22 @@ scripts/release.sh macos windows   # or pick platforms: macos, windows, linux
 ```
 
 - **macOS**: builds `vide.app` with Homebrew's libmpv, ffmpeg and ffprobe and all their dylibs copied into the bundle, ad-hoc signs it, and packs a `.dmg`.
-- **Windows**: cross-compiles `vide.exe` for `x86_64-pc-windows-gnu` with `cargo zigbuild` and builds the NSIS installer (`scripts/windows/vide.nsi`) and the portable zip. `libmpv-2.dll`, `ffmpeg.exe` and `ffprobe.exe` are pinned, checksum-verified downloads (shinchiro/mpv-winbuild-cmake and the BtbN/FFmpeg-Builds n9.1 shared GPL build; see `WIN_*` in `scripts/release.sh`), cached in `target/pkg-cache/`. A `runtime/` folder stops the packaging build, because the notices would then describe a different binary.
-- **Linux**: cross-compiles against glibc 2.31 and builds a `.deb` and a `.tar.gz` that use the system libmpv and ffmpeg.
-- **Every platform**: also writes `vide-<ver>-<platform>-third-party-sources.tar` with the corresponding source of the bundled GPL components. Upload it with each release.
-
-On Windows itself, the older route still works: `.\scripts\package-portable.ps1` for the zip, and `cargo packager -c Packager.toml` for the installer.
+- **Windows** uses the same pinned runtime for the native MSVC build and the GNU cross-build. The shell script requires `mingw-w64` for the icon and rejects local runtime overrides.
+- **Linux** targets glibc 2.31 and uses system libmpv and FFmpeg.
+- **Windows and macOS** also produce a source archive to upload with the binaries. Use the release scripts for distribution. Older local packaging configurations use development binaries.
 
 ### 6. Run the Test Suite
 
 ```powershell
-cargo test --workspace --release
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+$env:VIDE_REQUIRE_LIBMPV = "1"
+cargo test --workspace --release --locked
 ```
 
-The tests need `ffmpeg` and `ffprobe` (with libx264/libx265) on `PATH`. They cover rational timestamp arithmetic, keyframe/index lookup, the MP4 header index against `ffprobe`, natural folder sorting & wrapping, single-instance election, the database and index cache, `libmpv` dynamic loading (`mpv_smoke`), and end-to-end exports against real FFmpeg (`frame_identity`, `export_regressions`: copy, smart render, full re-encode, GIF, TS sources, rotation, subtitles, colour range, open GOP, intra codecs, edit-list cuts). CI (`.github/workflows/ci.yml`) runs clippy with `-D warnings` and the tests on Windows, macOS and Linux.
+Use FFmpeg and FFprobe with libx264 and libx265. Setting `VIDE_REQUIRE_LIBMPV` makes a missing playback library fail the smoke test. The standard suite skips the network update check and seek benchmark. Add `-- --include-ignored` to run both.
+
+The Windows 0.2.0 check covered playback through libmpv's null video output, single-instance forwarding, indexing and real exports. The MP4/MOV edit-list tests compare full decoded frame hashes for H.264 selections, including a single frame. Other fixtures cover TS, rotation, subtitles, colour range, open GOPs, intra-frame codecs and GIF.
 
 ---
 
@@ -203,16 +219,13 @@ crates/
 
 vide is licensed under the **GPL-2.0-or-later** license; the full text is in [`LICENSE`](LICENSE).
 
-The packages bundle GPL builds of mpv (libmpv) and FFmpeg (macOS and Windows; Linux uses the
-system packages). Each package contains `THIRD-PARTY-NOTICES.txt` with the exact versions and
-commits, and the license texts. The corresponding source of the bundled components is published
-next to each release as `vide-<ver>-<platform>-third-party-sources.tar`, and the notices include a
-written offer to provide it for three years.
+Windows and macOS packages include third-party notices. Linux uses system media libraries. The Windows `vide-<ver>-windows-third-party-sources.tar` contains vide, mpv and both FFmpeg source revisions. Additional statically linked dependencies are referenced through upstream build recipes. See the package notices for the three-year source offer.
 
 ## Known Limitations
 
-- **macOS minimum version**: the app requires the macOS version its bundled Homebrew libraries were built for (currently 26). Supporting older macOS needs mpv and FFmpeg rebuilt with an older deployment target.
-- **HEVC cuts** that don't start on a keyframe are fully re-encoded (no HEVC smart render), unless the MP4/MOV edit-list option is on.
+- **Mac compatibility** — The 0.2.0 DMG requires Apple Silicon and macOS 26.0 or later because of its bundled media libraries. Intel Macs and older macOS versions are unsupported.
+- **First launch on Mac** — The app is ad-hoc signed and hasn’t been notarized by Apple. If Gatekeeper blocks it, verify the download came from this project’s GitHub release. If you trust it, open **System Settings → Privacy & Security** and choose **Open Anyway** for vide.
+- **HEVC** has no Smart Render path. Cuts that cannot use stream copy or an edit list require a full encode.
 - **HDR**: video is drawn through an 8-bit buffer, so HDR/EDR output isn't supported yet.
 - **Windows hardware decoding** may copy frames through system memory on some GPUs (unverified across vendors).
 - **MKV/TS indexing** still reads the whole file once (it's cached afterwards).

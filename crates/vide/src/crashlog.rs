@@ -10,9 +10,9 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use tracing_subscriber::{EnvFilter, Layer};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
 /// Older logs kept next to the current one.
 const KEEP: u32 = 3;

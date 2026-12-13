@@ -26,12 +26,37 @@ pub enum ActivePopover {
     Settings,
 }
 
+/// What the OS calls the place deleted files go.
+const TRASH_NAME: &str = if cfg!(windows) {
+    "RECYCLE BIN"
+} else {
+    "TRASH"
+};
+
 #[derive(Debug, Clone)]
 pub struct ToastNotice {
     pub message: String,
     pub is_error: bool,
     pub reveal_path: Option<PathBuf>,
     pub created_at: Instant,
+}
+
+impl ToastNotice {
+    /// Toasts with a button stay up longer.
+    pub fn ttl(&self) -> Duration {
+        Duration::from_secs(if self.reveal_path.is_some() { 9 } else { 5 })
+    }
+}
+
+/// The settings popover's update button shows the check's state and result in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateUi {
+    Idle,
+    Checking,
+    UpToDate,
+    NoReleases,
+    Available { version: String, url: String },
+    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +78,12 @@ pub enum RepaintHint {
 #[derive(Debug)]
 enum BgMessage {
     HwEncodersReady(Vec<String>),
+    UpdateChecked(Result<crate::updater::UpdateStatus, String>),
+    /// The delete button's move-to-trash finished (`Err` carries the OS error).
+    DeleteDone {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
     IndexReady {
         path: PathBuf,
         fingerprint: FileFingerprint,
@@ -106,6 +137,7 @@ pub struct AppState {
     pub capabilities: CodecCapabilityTable,
     pub encoders: EncoderProfileTable,
     pub available_hw_encoders: Vec<String>,
+    pub update_ui: UpdateUi,
 
     // Current file probe & frame index
     pub current_fingerprint: Option<FileFingerprint>,
@@ -153,6 +185,11 @@ pub struct AppState {
 
     // Inline video title editing (renames file on disk cleanly)
     pub editing_title: bool,
+    /// The delete button's confirmation is open (bottom-left, above the title).
+    pub delete_confirm_open: bool,
+    delete_confirm_t: f32,
+    /// Eased open/close progress of the delete confirmation (same 115 ms as the popovers).
+    pub delete_confirm_alpha: f32,
     pub title_edit_buf: String,
     pub title_edit_just_opened: bool,
     title_edit_t: f32,
@@ -164,6 +201,8 @@ pub struct AppState {
     pub ui_manually_hidden: bool,
     hide_click_pos: Option<egui::Pos2>,
     pub last_pointer_pos: Option<egui::Pos2>,
+    /// The cursor left the window: the HUD hides unless something there is in use.
+    pointer_outside: bool,
     pub last_pointer_activity: Instant,
     /// Side arrows pop in ONLY when opening/switching videos OR approaching sides.
     pub arrow_reveal_until: Instant,
@@ -212,6 +251,10 @@ pub struct AppState {
     pub scrub_refine_at: Option<Instant>,
     /// Holds displayed playhead steady at target while mpv completes an async seek (eliminates 1-frame jumps!).
     pub seek_display_lock: Option<(f64, Instant)>,
+    /// Where the user released a scrub or clicked the timeline. While paused on the frame that
+    /// covers this time, the playhead is drawn here instead of at that frame's start time, so it
+    /// does not hop by up to a frame once mpv lands.
+    playhead_anchor: Option<f64>,
     scrub_was_playing: bool,
     last_position_save: Instant,
 
@@ -255,6 +298,7 @@ impl AppState {
                     let _ = b.send(PlaybackCommand::SetVolume(settings.volume));
                     let _ = b.send(PlaybackCommand::SetMute(settings.muted));
                     let _ = b.send(PlaybackCommand::SetHardwareDecode(settings.hardware_decode));
+                    let _ = b.send(PlaybackCommand::SetLoopFile(settings.loop_video));
                     (Some(b), None)
                 }
                 Err(e) => (None, Some(e.to_string())),
@@ -315,6 +359,7 @@ impl AppState {
             capabilities,
             encoders,
             available_hw_encoders: cached_hw.unwrap_or_default(),
+            update_ui: UpdateUi::Idle,
             current_fingerprint: None,
             current_probe: None,
             current_index: None,
@@ -346,6 +391,9 @@ impl AppState {
             export_tab_alpha: 1.0,
             last_export_mode: RequestedExportMode::Native,
             editing_title: false,
+            delete_confirm_open: false,
+            delete_confirm_t: 0.0,
+            delete_confirm_alpha: 0.0,
             title_edit_buf: String::new(),
             title_edit_just_opened: false,
             title_edit_t: 0.0,
@@ -355,6 +403,7 @@ impl AppState {
             ui_manually_hidden: false,
             hide_click_pos: None,
             last_pointer_pos: None,
+            pointer_outside: false,
             last_pointer_activity: now,
             arrow_reveal_until: now,
             left_arrow_t: 0.0,
@@ -392,6 +441,7 @@ impl AppState {
             last_scrub_instant: now,
             scrub_refine_at: None,
             seek_display_lock: None,
+            playhead_anchor: None,
             scrub_was_playing: false,
             last_position_save: now,
             req_minimize: false,
@@ -470,6 +520,7 @@ impl AppState {
         self.last_scrub_target = 0.0;
         self.scrub_refine_at = None;
         self.seek_display_lock = None;
+        self.playhead_anchor = None;
         self.scrubbing_seek = false;
         self.dragging_trim_handle = false;
         self.export_path_custom = false;
@@ -483,6 +534,7 @@ impl AppState {
         self.save_sheet_open = false;
         self.active_popover = ActivePopover::None;
         self.editing_title = false;
+        self.delete_confirm_open = false;
         self.ui_manually_hidden = false;
         self.hide_click_pos = None;
         self.pending_aspect_fit = None;
@@ -719,7 +771,12 @@ impl AppState {
     }
 
     /// Point every in-memory and saved reference at the renamed file.
-    fn finish_rename(&mut self, new_path: PathBuf, new_filename: String, reopened_after_unlock: bool) {
+    fn finish_rename(
+        &mut self,
+        new_path: PathBuf,
+        new_filename: String,
+        reopened_after_unlock: bool,
+    ) {
         // Update all in-memory & persisted references cleanly
         self.snapshot.path = Some(new_path.clone());
         self.snapshot.title = new_filename.clone();
@@ -858,6 +915,7 @@ impl AppState {
                 let dur = self.snapshot.duration_secs.max(0.0);
                 let target = (self.display_position_secs() + *delta_secs).clamp(0.0, dur);
                 self.seek_display_lock = Some((target, Instant::now()));
+                self.playhead_anchor = None;
                 self.scrub_preview_secs = target;
             }
             _ => {}
@@ -918,8 +976,9 @@ impl AppState {
     /// Clicking the video toggles HUD visibility (does NOT pause).
     /// Moving the mouse afterwards immediately reveals the HUD again!
     pub fn toggle_ui_visibility(&mut self) {
-        if self.active_popover != ActivePopover::None {
+        if self.active_popover != ActivePopover::None || self.delete_confirm_open {
             self.active_popover = ActivePopover::None;
+            self.delete_confirm_open = false;
             return;
         }
         if self.hud_alpha > 0.35 && !self.ui_manually_hidden {
@@ -935,6 +994,7 @@ impl AppState {
     /// Called on OS CursorMoved — immediately restores HUD if user moved mouse after click-to-hide!
     pub fn on_pointer_moved(&mut self, logical_pos: egui::Pos2) {
         self.last_pointer_pos = Some(logical_pos);
+        self.pointer_outside = false;
         if self.ui_manually_hidden {
             let moved_enough = self
                 .hide_click_pos
@@ -949,6 +1009,12 @@ impl AppState {
         }
     }
 
+    /// Called on OS CursorLeft.
+    pub fn on_pointer_left(&mut self) {
+        self.pointer_outside = true;
+        self.last_pointer_pos = None;
+    }
+
     /// Smooth, jitter-free playhead position used by BOTH Playback seekbar and Trim timeline.
     /// Keeps the playhead locked to the user's click/scrub target until mpv finishes seeking,
     /// eliminating 1-frame snap-backs to stale timestamps or intermediate keyframes!
@@ -960,6 +1026,33 @@ impl AppState {
         } else {
             self.snapshot.position_secs
         }
+    }
+
+    /// Where to draw the timeline playhead. Same as `display_position_secs`, except that after a
+    /// scrub or timeline click it stays at the released spot while the frame on screen is the one
+    /// covering that time. The time readout keeps using `display_position_secs` (the exact frame).
+    pub fn playhead_position_secs(&self) -> f64 {
+        let pos = self.display_position_secs();
+        let Some(anchor) = self.playhead_anchor else {
+            return pos;
+        };
+        if self.scrubbing_seek
+            || self.dragging_trim_handle
+            || self.seek_display_lock.is_some()
+            || self.snapshot.state == PlaybackState::Playing
+        {
+            return pos;
+        }
+        let covers = match self.current_index.as_ref() {
+            Some(idx) => frame_at(idx, pos, self.playback_origin_us).is_some_and(|f| {
+                let start = pb_secs(idx, f, self.playback_origin_us).unwrap_or(pos);
+                let end = pb_end_secs(idx, f, self.playback_origin_us).unwrap_or(pos);
+                anchor >= start - 1e-4 && anchor < end + 1e-4
+            }),
+            // Not indexed yet: accept anything within a 24 fps frame.
+            None => (anchor - pos).abs() < 1.0 / 24.0,
+        };
+        if covers { anchor } else { pos }
     }
 
     pub fn begin_scrub(&mut self) {
@@ -995,8 +1088,7 @@ impl AppState {
         // Only run Accurate mid-drag when crawling very slowly AND close to a keyframe (avoid GOP stalls!)
         let origin = self.playback_origin_us;
         let near_keyframe = self.current_index.as_ref().is_some_and(|idx| {
-            let Some(f) = frame_at(idx, clamped, origin)
-            else {
+            let Some(f) = frame_at(idx, clamped, origin) else {
                 return false;
             };
             let prev_kf = idx.last_keyframe_at_or_before(f).unwrap_or(0);
@@ -1034,6 +1126,7 @@ impl AppState {
             self.scrub_preview_secs = clamped;
             self.seek_display_lock = Some((clamped, Instant::now()));
             self.seek_to(clamped, SeekMode::Accurate);
+            self.playhead_anchor = Some(clamped);
             if let Some(b) = &self.backend {
                 b.flush_pending_seek();
             }
@@ -1058,6 +1151,7 @@ impl AppState {
         self.scrub_refine_at = None;
         self.seek_display_lock = Some((clamped, now));
         self.seek_to(clamped, SeekMode::Accurate);
+        self.playhead_anchor = Some(clamped);
         if let Some(b) = &self.backend {
             b.flush_pending_seek();
         }
@@ -1066,6 +1160,7 @@ impl AppState {
     pub fn seek_to(&mut self, target_secs: f64, mode: SeekMode) {
         let clamped = target_secs.clamp(0.0, self.snapshot.duration_secs.max(0.0));
         self.seek_display_lock = Some((clamped, Instant::now()));
+        self.playhead_anchor = None;
         self.send_cmd(PlaybackCommand::Seek {
             target_secs: clamped,
             mode,
@@ -1110,12 +1205,12 @@ impl AppState {
             // Forward: mpv's `frame-step` decodes just the next frame, where an exact seek
             // decodes again from the keyframe. Only when mpv already sits on `cur` (no seek in
             // flight); backward steps need the seek either way.
-            let settled = self.backend.as_ref().is_some_and(|b| !b.is_seek_in_flight())
+            let settled = self
+                .backend
+                .as_ref()
+                .is_some_and(|b| !b.is_seek_in_flight())
                 && self.seek_display_lock.is_none();
-            if dir == StepDirection::Forward
-                && next == cur + 1
-                && settled
-            {
+            if dir == StepDirection::Forward && next == cur + 1 && settled {
                 self.current_frame_idx = next;
                 self.send_cmd(PlaybackCommand::StepFrame(StepDirection::Forward));
                 return;
@@ -1637,7 +1732,8 @@ impl AppState {
         }
 
         let removed = self.folder.poll_events();
-        if removed {
+        // On the main menu (e.g. after deleting the last file) there's nothing to replace.
+        if removed && (self.snapshot.path.is_some() || self.loading_from_landing) {
             self.show_toast("CURRENT FILE WAS REMOVED FROM FOLDER".into(), false, None);
             if let Some(nearest) = self.folder.current().cloned() {
                 self.open_single_file(nearest, true, false);
@@ -1651,6 +1747,38 @@ impl AppState {
                     self.available_hw_encoders = encs.clone();
                     self.persist.save_encoders(encs.clone());
                     self.recompute_export_plan();
+                }
+                BgMessage::DeleteDone { path, result } => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_uppercase())
+                        .unwrap_or_default();
+                    match result {
+                        Ok(()) => {
+                            self.recent_files.retain(|r| r.path != path);
+                            self.folder.forget(&path);
+                            self.sync_folder_cache();
+                            self.show_toast(format!("MOVED TO {TRASH_NAME}  {name}"), false, None);
+                        }
+                        Err(e) => {
+                            tracing::warn!("delete of {} failed: {e}", path.display());
+                            self.show_toast(format!("COULDN'T DELETE {name}"), true, None);
+                        }
+                    }
+                }
+                BgMessage::UpdateChecked(result) => {
+                    use crate::updater::UpdateStatus;
+                    self.update_ui = match result {
+                        Ok(UpdateStatus::Available { version, url }) => {
+                            UpdateUi::Available { version, url }
+                        }
+                        Ok(UpdateStatus::UpToDate) => UpdateUi::UpToDate,
+                        Ok(UpdateStatus::NoReleases) => UpdateUi::NoReleases,
+                        Err(e) => {
+                            tracing::warn!("update check failed: {e}");
+                            UpdateUi::Failed
+                        }
+                    };
                 }
                 BgMessage::IndexReady {
                     path,
@@ -1812,11 +1940,10 @@ impl AppState {
             self.save_current_position();
         }
 
-        if let Some(t) = &self.toast {
-            let ttl = if t.reveal_path.is_some() { 9 } else { 5 };
-            if t.created_at.elapsed() >= Duration::from_secs(ttl) {
-                self.toast = None;
-            }
+        if let Some(t) = &self.toast
+            && t.created_at.elapsed() >= t.ttl()
+        {
+            self.toast = None;
         }
 
         if let Some(osd) = &self.osd_flash
@@ -1834,14 +1961,27 @@ impl AppState {
         pointer_in_left_edge: bool,
         pointer_in_right_edge: bool,
     ) {
+        // With the cursor outside the window the HUD hides, paused or not, unless something in
+        // it is in use (an open menu, the title editor, the export sheet, a drag).
+        let in_use_outside = self.snapshot.path.is_none()
+            || self.editing_title
+            || self.delete_confirm_open
+            || self.save_sheet_open
+            || self.active_popover != ActivePopover::None
+            || self.export_running
+            || self.scrubbing_seek
+            || self.dragging_trim_handle;
         let keep_hud_visible =
-            if self.ui_manually_hidden && !self.save_sheet_open && !self.export_running {
+            if (self.ui_manually_hidden && !self.save_sheet_open && !self.export_running)
+                || (self.pointer_outside && !in_use_outside)
+            {
                 false
             } else {
                 self.snapshot.path.is_none()
                     || self.snapshot.state != PlaybackState::Playing
                     || self.trim_mode
                     || self.editing_title
+                    || self.delete_confirm_open
                     || self.save_sheet_open
                     || self.active_popover != ActivePopover::None
                     || self.export_running
@@ -1919,6 +2059,16 @@ impl AppState {
         }
         self.popover_alpha = smoothstep(self.popover_t);
 
+        // Delete confirmation: same 115 ms fade; any menu, the title editor or the export sheet
+        // opening replaces it.
+        if self.active_popover != ActivePopover::None || self.editing_title || self.save_sheet_open
+        {
+            self.delete_confirm_open = false;
+        }
+        let del_target = if self.delete_confirm_open { 1.0 } else { 0.0 };
+        self.delete_confirm_t = move_linear(self.delete_confirm_t, del_target, dt_secs / 0.115);
+        self.delete_confirm_alpha = smoothstep(self.delete_confirm_t);
+
         // Export sheet smooth 130 ms open / 120 ms close animation
         let sheet_target = if self.save_sheet_open { 1.0 } else { 0.0 };
         let sheet_dur = if self.save_sheet_open { 0.13 } else { 0.12 };
@@ -1949,9 +2099,10 @@ impl AppState {
             self.load_fade_t = move_linear(self.load_fade_t, 1.0, dt_secs / 0.045);
         } else {
             if let Some(until) = self.load_fade_hold_until
-                && Instant::now() >= until {
-                    self.load_fade_hold_until = None;
-                }
+                && Instant::now() >= until
+            {
+                self.load_fade_hold_until = None;
+            }
             if self.load_fade_hold_until.is_none() && self.load_fade_t > 0.0 {
                 self.load_fade_t = move_linear(self.load_fade_t, 0.0, dt_secs / 0.105);
             }
@@ -1965,6 +2116,7 @@ impl AppState {
             || (self.left_arrow_t > 0.0 && self.left_arrow_t < 1.0)
             || (self.right_arrow_t > 0.0 && self.right_arrow_t < 1.0)
             || (self.popover_t > 0.0 && self.popover_t < 1.0)
+            || (self.delete_confirm_t > 0.0 && self.delete_confirm_t < 1.0)
             || (self.sheet_t > 0.0 && self.sheet_t < 1.0)
             || (self.export_tab_t > 0.0 && self.export_tab_t < 1.0)
             || (self.trim_t > 0.0 && self.trim_t < 1.0)
@@ -1985,7 +2137,7 @@ impl AppState {
         }
 
         if let Some(t) = &self.toast {
-            let ttl_ms = if t.reveal_path.is_some() { 9000 } else { 5000 };
+            let ttl_ms = t.ttl().as_millis() as u64;
             let elapsed_ms = t.created_at.elapsed().as_millis() as u64;
             if elapsed_ms < 140 || elapsed_ms + 220 >= ttl_ms {
                 return RepaintHint::HighRefresh;
@@ -2017,8 +2169,7 @@ impl AppState {
             soonest = Some(self.arrow_reveal_until.saturating_duration_since(now));
         }
         if let Some(t) = &self.toast {
-            let ttl = Duration::from_secs(if t.reveal_path.is_some() { 9 } else { 5 });
-            let rem = ttl.saturating_sub(t.created_at.elapsed());
+            let rem = t.ttl().saturating_sub(t.created_at.elapsed());
             let wake_in = rem
                 .saturating_sub(Duration::from_millis(210))
                 .max(Duration::from_millis(16));
@@ -2027,6 +2178,7 @@ impl AppState {
                 None => wake_in,
             });
         }
+        // Keep the indexing indicator moving. Other workers wake the event loop on completion.
         if self.indexing_in_progress {
             let d = Duration::from_millis(250);
             soonest = Some(match soonest {
@@ -2061,6 +2213,125 @@ impl AppState {
         });
     }
 
+    /// `L`: toggle looping the current file (also a Settings toggle), with an OSD flash.
+    pub fn toggle_loop(&mut self) {
+        self.settings.loop_video = !self.settings.loop_video;
+        self.send_cmd(PlaybackCommand::SetLoopFile(self.settings.loop_video));
+        self.flash_osd(if self.settings.loop_video {
+            "LOOP ON"
+        } else {
+            "LOOP OFF"
+        });
+        self.save_settings();
+    }
+
+    /// Title bar delete button: ask first (the confirmation sits bottom-left, above the title).
+    pub fn request_delete_current(&mut self) {
+        if self.snapshot.path.is_none() || self.export_running {
+            return;
+        }
+        self.active_popover = ActivePopover::None;
+        self.cancel_title_edit();
+        self.delete_confirm_open = true;
+        self.poke_hud();
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.delete_confirm_open = false;
+    }
+
+    /// Moves the current file to the Recycle Bin / Trash and moves on: to the next file in the
+    /// folder (the previous one at the end), or to the main menu when it was the only one.
+    /// The new file is opened first, which also makes mpv let go of the old one (Windows won't
+    /// delete a file mpv has open); the trash call then retries briefly on a worker thread.
+    pub fn confirm_delete_current(&mut self) {
+        self.delete_confirm_open = false;
+        let Some(path) = self.snapshot.path.clone() else {
+            return;
+        };
+        if self.export_running {
+            return;
+        }
+        match self.delete_followup() {
+            Some(next) => self.open_single_file(next, true, true),
+            None => self.return_to_main_menu(),
+        }
+
+        let tx = self.bg_tx.clone();
+        let wake = self.wakeup.clone();
+        std::thread::spawn(move || {
+            let mut result = Err(String::new());
+            // ~1.5 s: mpv closes the old file asynchronously after the switch.
+            for attempt in 0..30 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                match trash::delete(&path) {
+                    Ok(()) => {
+                        result = Ok(());
+                        break;
+                    }
+                    Err(e) => result = Err(e.to_string()),
+                }
+                if matches!(path.try_exists(), Ok(false)) {
+                    result = Ok(());
+                    break;
+                }
+            }
+            let _ = tx.send(BgMessage::DeleteDone { path, result });
+            wake();
+        });
+    }
+
+    /// Where a delete moves on to: the next file in the folder, else the previous one, else
+    /// `None` (the main menu).
+    pub fn delete_followup(&self) -> Option<PathBuf> {
+        let current = self.snapshot.path.as_ref()?;
+        let wrap = self.settings.wrap_folder_navigation;
+        self.folder
+            .next(wrap)
+            .or_else(|| self.folder.previous(wrap))
+            .filter(|p| *p != current)
+            .cloned()
+    }
+
+    /// Stop playback and show the main menu.
+    fn return_to_main_menu(&mut self) {
+        self.index_cancel.store(true, Ordering::Relaxed);
+        self.trim_mode = false;
+        self.save_sheet_open = false;
+        self.active_popover = ActivePopover::None;
+        self.editing_title = false;
+        self.delete_confirm_open = false;
+        self.rename_hold = None;
+        self.switching_video = false;
+        self.switch_target_path = None;
+        self.current_probe = None;
+        self.current_index = None;
+        self.indexing_in_progress = false;
+        self.cached_plan = None;
+        if let Some(b) = &self.backend {
+            let _ = b.send(PlaybackCommand::Stop);
+        }
+        self.snapshot.path = None;
+        self.snapshot.title.clear();
+        self.title_upper.clear();
+    }
+
+    /// Manual "check for updates" (settings popover). The request runs on a background thread.
+    pub fn check_for_updates(&mut self) {
+        if self.update_ui == UpdateUi::Checking {
+            return;
+        }
+        self.update_ui = UpdateUi::Checking;
+        let tx = self.bg_tx.clone();
+        let wake = self.wakeup.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(BgMessage::UpdateChecked(crate::updater::check()));
+            wake();
+        });
+    }
+
     pub fn clear_recent_files(&mut self) {
         {
             self.persist.clear_recent();
@@ -2082,7 +2353,8 @@ impl AppState {
         let canonical = std::fs::canonicalize(path)
             .map(|p| ffmpeg_worker::clean_display_path(&p))
             .unwrap_or_else(|_| path.to_path_buf());
-        self.recent_files.retain(|r| r.path != canonical && r.path != path);
+        self.recent_files
+            .retain(|r| r.path != canonical && r.path != path);
         let display_name = canonical
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

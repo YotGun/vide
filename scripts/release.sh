@@ -37,9 +37,12 @@ log() { printf '\033[1;36m==> %s\033[0m\n' "$*"; }
 WIN_MPV_URL="https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
 WIN_MPV_SHA256="9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
 WIN_MPV_COMMIT="afd386480c"                # mpv-player/mpv commit of that build
+WIN_MPV_FFMPEG_COMMIT="a08586ab6"  # FFmpeg embedded in libmpv
 WIN_FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip"
 WIN_FFMPEG_SHA256="27eb5461e1ac4375b491de664a405882d1fb60186f4ed74f21cb180847379780"
 WIN_FFMPEG_COMMIT="0cad0744d7"             # FFmpeg/FFmpeg commit of that build (n9.1-34)
+WIN_VULKAN_URL="https://vulkan.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip"
+WIN_VULKAN_SHA256="a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a"
 
 # Download $1 to $2 and refuse anything whose SHA-256 is not $3.
 fetch_pinned() { # $1 = url, $2 = output, $3 = sha256
@@ -80,9 +83,12 @@ EOF
         ;;
       windows)
         cat <<EOF
+  - vulkan-1.dll: LunarG Vulkan Loader 1.4.363.0 (x64), see VulkanRT-License.txt.
+    (binary: $WIN_VULKAN_URL, sha256 $WIN_VULKAN_SHA256)
   - libmpv-2.dll: mpv commit $WIN_MPV_COMMIT (https://github.com/mpv-player/mpv/commit/$WIN_MPV_COMMIT),
     GPL-2.0-or-later, built by https://github.com/shinchiro/mpv-winbuild-cmake
     (binary: $WIN_MPV_URL, sha256 $WIN_MPV_SHA256)
+    Includes FFmpeg N-129782-g$WIN_MPV_FFMPEG_COMMIT for playback.
   - ffmpeg.exe, ffprobe.exe and av*/sw*.dll: FFmpeg n9.1 commit $WIN_FFMPEG_COMMIT
     (https://github.com/FFmpeg/FFmpeg/commit/$WIN_FFMPEG_COMMIT), GPL build,
     built by https://github.com/BtbN/FFmpeg-Builds (binary: $WIN_FFMPEG_URL, sha256 $WIN_FFMPEG_SHA256)
@@ -121,22 +127,17 @@ collect_sources() { # $1 = macos | windows
   # The source the binaries are built from: the working tree (tracked and new, non-ignored
   # files), not HEAD, so uncommitted changes are included.
   git ls-files -z --cached --others --exclude-standard \
+    | while IFS= read -r -d '' file; do if [ -f "$file" ]; then printf '%s\0' "$file"; fi; done \
     | tar --null -T - -czf "$out/vide-$VERSION.tar.gz" -s "|^|vide-$VERSION/|"
   case "$1" in
     macos)
       # Every Homebrew formula that can end up in the bundle: mpv, ffmpeg and their runtime deps.
-      local f url
-      for f in mpv ffmpeg $(brew deps --installed --union mpv ffmpeg); do
-        url="$(brew info --json=v2 "$f" | python3 -c 'import json,sys;print(json.load(sys.stdin)["formulae"][0]["urls"]["stable"]["url"])')"
-        if [ -z "$url" ] || ! curl -fsSL -o "$out/$(basename "$url")" "$url"; then
-          echo "error: could not download the source of $f ($url)" >&2
-          exit 1
-        fi
-      done
+      python3 scripts/macos_sources.py "$out" "$CACHE/sources"
       ;;
     windows)
       curl -fsSL -o "$out/mpv-$WIN_MPV_COMMIT.tar.gz" "https://github.com/mpv-player/mpv/archive/$WIN_MPV_COMMIT.tar.gz"
       curl -fsSL -o "$out/ffmpeg-$WIN_FFMPEG_COMMIT.tar.gz" "https://github.com/FFmpeg/FFmpeg/archive/$WIN_FFMPEG_COMMIT.tar.gz"
+      curl -fsSL -o "$out/ffmpeg-$WIN_MPV_FFMPEG_COMMIT.tar.gz" "https://github.com/FFmpeg/FFmpeg/archive/$WIN_MPV_FFMPEG_COMMIT.tar.gz"
       ;;
   esac
   tar -C "$STAGE" -cf "$DIST/vide-$VERSION-$1-third-party-sources.tar" "sources-$1"
@@ -161,7 +162,7 @@ macos_bundle_minos() {
 
 build_macos() {
   log "macOS: building aarch64-apple-darwin"
-  cargo build --release -p vide --target aarch64-apple-darwin
+  cargo build --locked --release -p vide --target aarch64-apple-darwin
 
   local app="$STAGE/macos/vide.app"
   rm -rf "$STAGE/macos" && mkdir -p "$app/Contents/"{MacOS,Frameworks,Resources}
@@ -297,6 +298,8 @@ fetch_windows_runtime() {
     fetch_pinned "$WIN_FFMPEG_URL" "$CACHE/ffmpeg-win64.zip" "$WIN_FFMPEG_SHA256"
     7zz e -y -o"$rt" "$CACHE/ffmpeg-win64.zip" '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe' '*/bin/*.dll' >/dev/null
   fi
+  fetch_pinned "$WIN_VULKAN_URL" "$CACHE/vulkan.zip" "$WIN_VULKAN_SHA256"
+  7zz e -y -o"$rt" "$CACHE/vulkan.zip" '*/x64/vulkan-1.dll' '*/VulkanRT-License.txt' >/dev/null
   WIN_RT="$rt"
 }
 
@@ -322,6 +325,19 @@ build_windows() {
   notices "$dir/THIRD-PARTY-NOTICES.txt" windows
   license_files "$dir"
 
+  cp "$WIN_RT/VulkanRT-License.txt" "$dir/"
+  local binary dll imports
+  for binary in "$dir/"*.exe "$dir/"*.dll; do
+    imports=$(x86_64-w64-mingw32-objdump -p "$binary" | awk '/DLL Name:/ {print tolower($3)}')
+    for dll in $imports; do
+      case "$dll" in api-ms-win-*) continue ;; esac
+      if [ ! -f "$dir/$dll" ] && ! grep -Fxiq "$dll" scripts/windows/system-dlls.txt; then
+        echo "error: $binary requires missing $dll" >&2
+        exit 1
+      fi
+    done
+  done
+
   log "Windows: portable zip"
   local zip="$DIST/vide-$VERSION-windows-x64-portable.zip"; rm -f "$zip"
   (cd "$STAGE/windows" && 7zz a -tzip -mx=9 "$zip" vide >/dev/null)
@@ -339,7 +355,7 @@ build_windows() {
 # ---------------------------------------------------------------- Linux
 build_linux() {
   log "Linux: building x86_64-unknown-linux-gnu (glibc 2.31)"
-  cargo zigbuild --release -p vide --target x86_64-unknown-linux-gnu.2.31
+  cargo zigbuild --locked --release -p vide --target x86_64-unknown-linux-gnu.2.31
   local bin="target/x86_64-unknown-linux-gnu/release/vide"
 
   local mimes=""
@@ -370,7 +386,7 @@ Version: $VERSION
 Section: video
 Priority: optional
 Architecture: amd64
-Depends: libmpv2, ffmpeg, libgl1, libxkbcommon0
+Depends: libmpv2, ffmpeg (>= 5.1), libgl1, libxkbcommon0
 Installed-Size: $size
 Maintainer: YotGun <https://github.com/YotGun/vide>
 Homepage: https://github.com/YotGun/vide
@@ -387,7 +403,7 @@ EOF
   cp "$root/usr/share/applications/vide.desktop" resources/logo.png "$tdir/"
   notices "$tdir/THIRD-PARTY-NOTICES.txt" linux
   license_files "$tdir"
-  printf 'Requires system libmpv (libmpv2) and ffmpeg.\n  Debian/Ubuntu: sudo apt install libmpv2 ffmpeg\n  Fedora:        sudo dnf install mpv-libs ffmpeg\n  Arch:          sudo pacman -S mpv ffmpeg\n' > "$tdir/README.txt"
+  printf 'Requires system libmpv (libmpv2) and FFmpeg 5.1 or newer.\n  Debian/Ubuntu: sudo apt install libmpv2 ffmpeg\n  Fedora:        sudo dnf install mpv-libs ffmpeg\n  Arch:          sudo pacman -S mpv ffmpeg\n' > "$tdir/README.txt"
   tar -C "$STAGE/linux" -czf "$DIST/vide-$VERSION-linux-x64.tar.gz" "vide-$VERSION-linux-x64"
   log "Linux: done"
 }

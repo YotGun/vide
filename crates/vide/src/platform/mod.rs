@@ -96,7 +96,11 @@ pub fn video_crop_size(window: &Window, video_w: u32, video_h: u32) -> Option<Ph
     let r = video_w as f64 / video_h as f64;
     let cur = window.inner_size();
     let (cw, ch) = (cur.width as f64, cur.height as f64);
-    let (mut w, mut h) = if cw / ch > r { (ch * r, ch) } else { (cw, cw / r) };
+    let (mut w, mut h) = if cw / ch > r {
+        (ch * r, ch)
+    } else {
+        (cw, cw / r)
+    };
     let scale = window.scale_factor().max(1.0);
     let (min_w, min_h) = (480.0 * scale, 270.0 * scale);
     if w < min_w {
@@ -155,8 +159,7 @@ pub fn video_fit_size(window: &Window, video_w: u32, video_h: u32) -> Option<Phy
 
     let tw = target_w.round().max(1.0) as u32;
     let th = target_h.round().max(1.0) as u32;
-    (cur.width.abs_diff(tw) > 1 || cur.height.abs_diff(th) > 1)
-        .then(|| PhysicalSize::new(tw, th))
+    (cur.width.abs_diff(tw) > 1 || cur.height.abs_diff(th) > 1).then(|| PhysicalSize::new(tw, th))
 }
 
 /// Animated resize of the window to a new inner size, keeping its center fixed. Used when the
@@ -217,7 +220,9 @@ impl ResizeAnim {
 
     /// Apply the current frame of the animation. Returns `true` once it has finished.
     pub fn step(&self, window: &Window) -> bool {
-        let Some(start) = self.start else { return false };
+        let Some(start) = self.start else {
+            return false;
+        };
         let t = (start.elapsed().as_secs_f64() / Self::DURATION.as_secs_f64()).min(1.0);
         // Same smoothstep curve as the app's HUD, popover and sheet transitions.
         let e = t * t * (3.0 - 2.0 * t);

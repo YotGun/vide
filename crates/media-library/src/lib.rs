@@ -59,6 +59,10 @@ pub struct AppSettings {
     /// MP4/MOV exports cut exactly without re-encoding, using an edit list.
     #[serde(default)]
     pub edit_list_cuts: bool,
+    /// Repeat the current file forever (mpv `loop-file=inf`). Takes precedence over
+    /// auto-play next, since a looping file never ends.
+    #[serde(default)]
+    pub loop_video: bool,
 }
 
 fn default_true() -> bool {
@@ -79,6 +83,7 @@ impl Default for AppSettings {
             resume_playback: false,
             quality_first_encoding: false,
             edit_list_cuts: false,
+            loop_video: false,
         }
     }
 }
@@ -526,13 +531,19 @@ mod tests {
     fn frame_index_cache_round_trips_and_reads_legacy_json() {
         let lib = MediaLibrary::open_in_memory().unwrap();
         let path = Path::new("/nonexistent/clip.ts");
-        let fp = FileFingerprint { size: 10, modified_unix_secs: 20 };
+        let fp = FileFingerprint {
+            size: 10,
+            modified_unix_secs: 20,
+        };
         let idx = index(500);
         lib.cache_frame_index(path, fp, &idx).unwrap();
         let back = lib.load_frame_index(path, fp).unwrap().unwrap();
         assert_eq!(back.entries, idx.entries);
         // A changed file misses the cache.
-        let other = FileFingerprint { size: 11, modified_unix_secs: 20 };
+        let other = FileFingerprint {
+            size: 11,
+            modified_unix_secs: 20,
+        };
         assert!(lib.load_frame_index(path, other).unwrap().is_none());
         // Rows written by older builds hold JSON text.
         lib.conn

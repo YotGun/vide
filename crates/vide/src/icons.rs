@@ -1,9 +1,37 @@
-use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 
 /// Crisp geometric vector icons tuned to ArtCraft's razor-sharp 0px architectural design language.
 #[inline]
 fn snap(v: f32) -> f32 {
     v.round()
+}
+
+/// Render rectangular regions on a 16x16 pixel-art grid.
+#[inline]
+fn paint_pixel_rects(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+    rects: &[(u8, u8, u8, u8)],
+) {
+    let scale = size / 16.0;
+    let origin = center - vec2(size * 0.5, size * 0.5);
+
+    // Snap shared edges to physical pixels. A mesh keeps even isolated 1x1
+    // details intact without antialiasing each rectangle separately.
+    let ppp = painter.ctx().pixels_per_point();
+    let point = |x: u8, y: u8| {
+        pos2(
+            ((origin.x + x as f32 * scale) * ppp).round() / ppp,
+            ((origin.y + y as f32 * scale) * ppp).round() / ppp,
+        )
+    };
+    let mut mesh = egui::Mesh::default();
+    for &(x, y, w, h) in rects {
+        mesh.add_colored_rect(Rect::from_min_max(point(x, y), point(x + w, y + h)), color);
+    }
+    painter.add(mesh);
 }
 
 pub fn paint_play(painter: &Painter, center: Pos2, size: f32, color: Color32) {
@@ -100,169 +128,158 @@ pub fn paint_volume(
     level: f64,
     color: Color32,
 ) {
-    let s = size * 0.45;
-    let body = vec![
-        pos2(center.x - s * 0.96, center.y - s * 0.34),
-        pos2(center.x - s * 0.46, center.y - s * 0.34),
-        pos2(center.x + s * 0.04, center.y - s * 0.80),
-        pos2(center.x + s * 0.04, center.y + s * 0.80),
-        pos2(center.x - s * 0.46, center.y + s * 0.34),
-        pos2(center.x - s * 0.96, center.y + s * 0.34),
+    const SPEAKER: &[(u8, u8, u8, u8)] = &[
+        (1, 6, 3, 4),
+        (4, 5, 1, 6),
+        (5, 4, 1, 8),
+        (6, 3, 1, 10),
+        (7, 2, 1, 12),
     ];
-    painter.add(Shape::convex_polygon(body, color, Stroke::NONE));
+    const MUTE: &[(u8, u8, u8, u8)] = &[
+        (10, 5, 1, 1),
+        (14, 5, 1, 1),
+        (11, 6, 1, 1),
+        (13, 6, 1, 1),
+        (12, 7, 1, 2),
+        (11, 9, 1, 1),
+        (13, 9, 1, 1),
+        (10, 10, 1, 1),
+        (14, 10, 1, 1),
+    ];
+    const INNER_WAVE: &[(u8, u8, u8, u8)] = &[(10, 5, 1, 1), (11, 6, 1, 4), (10, 10, 1, 1)];
+    const OUTER_WAVE: &[(u8, u8, u8, u8)] = &[
+        (12, 3, 1, 1),
+        (13, 4, 1, 2),
+        (14, 6, 1, 4),
+        (13, 10, 1, 2),
+        (12, 12, 1, 1),
+    ];
 
-    let stroke = Stroke::new(1.5_f32, color);
+    paint_pixel_rects(painter, center, size, color, SPEAKER);
     if muted || level <= 0.5 {
-        let x0 = center.x + s * 0.32;
-        let x1 = center.x + s * 0.94;
-        let y0 = center.y - s * 0.34;
-        let y1 = center.y + s * 0.34;
-        painter.line_segment([pos2(x0, y0), pos2(x1, y1)], stroke);
-        painter.line_segment([pos2(x0, y1), pos2(x1, y0)], stroke);
+        paint_pixel_rects(painter, center, size, color, MUTE);
     } else {
-        paint_arc(
-            painter,
-            pos2(center.x + s * 0.14, center.y),
-            s * 0.44,
-            -0.75,
-            0.75,
-            stroke,
-        );
+        paint_pixel_rects(painter, center, size, color, INNER_WAVE);
         if level > 45.0 {
-            paint_arc(
-                painter,
-                pos2(center.x + s * 0.14, center.y),
-                s * 0.80,
-                -0.82,
-                0.82,
-                stroke,
-            );
+            paint_pixel_rects(painter, center, size, color, OUTER_WAVE);
         }
     }
 }
 
 pub fn paint_scissors(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let s = size * 0.45;
-    let stroke = Stroke::new(1.5_f32, color);
-    painter.circle_stroke(
-        pos2(center.x - s * 0.58, center.y - s * 0.48),
-        s * 0.27,
-        stroke,
-    );
-    painter.circle_stroke(
-        pos2(center.x - s * 0.58, center.y + s * 0.48),
-        s * 0.27,
-        stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(center.x - s * 0.32, center.y - s * 0.35),
-            pos2(center.x + s * 0.88, center.y + s * 0.48),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(center.x - s * 0.32, center.y + s * 0.35),
-            pos2(center.x + s * 0.88, center.y - s * 0.48),
-        ],
-        stroke,
-    );
+    const RECTS: &[(u8, u8, u8, u8)] = &[
+        // Finger loops
+        (2, 2, 3, 1),
+        (1, 3, 1, 3),
+        (5, 3, 1, 3),
+        (2, 6, 3, 1),
+        (2, 9, 3, 1),
+        (1, 10, 1, 3),
+        (5, 10, 1, 3),
+        (2, 13, 3, 1),
+        // Pivot and blades
+        (5, 6, 2, 1),
+        (5, 9, 2, 1),
+        (6, 7, 3, 2),
+        (8, 6, 3, 1),
+        (10, 5, 3, 1),
+        (12, 4, 3, 1),
+        (8, 9, 3, 1),
+        (10, 10, 3, 1),
+        (12, 11, 3, 1),
+    ];
+
+    paint_pixel_rects(painter, center, size, color, RECTS);
 }
 
 pub fn paint_fullscreen(painter: &Painter, center: Pos2, size: f32, is_fs: bool, color: Color32) {
-    let s = (size * 0.42).round();
-    let arm = (size * 0.26).round();
-    let cx = snap(center.x);
-    let cy = snap(center.y);
-    let stroke = Stroke::new(1.5_f32, color);
-    if !is_fs {
-        let tl = pos2(cx - s, cy - s);
-        let tr = pos2(cx + s, cy - s);
-        let bl = pos2(cx - s, cy + s);
-        let br = pos2(cx + s, cy + s);
-        painter.add(Shape::line(
-            vec![tl + vec2(0.0, arm), tl, tl + vec2(arm, 0.0)],
-            stroke,
-        ));
-        painter.add(Shape::line(
-            vec![tr + vec2(-arm, 0.0), tr, tr + vec2(0.0, arm)],
-            stroke,
-        ));
-        painter.add(Shape::line(
-            vec![bl + vec2(0.0, -arm), bl, bl + vec2(arm, 0.0)],
-            stroke,
-        ));
-        painter.add(Shape::line(
-            vec![br + vec2(-arm, 0.0), br, br + vec2(0.0, -arm)],
-            stroke,
-        ));
-    } else {
-        let d = (s * 0.42).round();
-        let tl = pos2(cx - d, cy - d);
-        let tr = pos2(cx + d, cy - d);
-        let bl = pos2(cx - d, cy + d);
-        let br = pos2(cx + d, cy + d);
-        painter.add(Shape::line(
-            vec![tl + vec2(-arm, 0.0), tl, tl + vec2(0.0, -arm)],
-            stroke,
-        ));
-        painter.add(Shape::line(
-            vec![tr + vec2(arm, 0.0), tr, tr + vec2(0.0, -arm)],
-            stroke,
-        ));
-        painter.add(Shape::line(
-            vec![bl + vec2(-arm, 0.0), bl, bl + vec2(0.0, arm)],
-            stroke,
-        ));
-        painter.add(Shape::line(
-            vec![br + vec2(arm, 0.0), br, br + vec2(0.0, arm)],
-            stroke,
-        ));
-    }
+    const ENTER: &[(u8, u8, u8, u8)] = &[
+        (1, 1, 5, 2),
+        (1, 3, 2, 3),
+        (10, 1, 5, 2),
+        (13, 3, 2, 3),
+        (1, 13, 5, 2),
+        (1, 10, 2, 3),
+        (10, 13, 5, 2),
+        (13, 10, 2, 3),
+    ];
+    const EXIT: &[(u8, u8, u8, u8)] = &[
+        (1, 4, 5, 2),
+        (4, 1, 2, 3),
+        (10, 4, 5, 2),
+        (10, 1, 2, 3),
+        (1, 10, 5, 2),
+        (4, 12, 2, 3),
+        (10, 10, 5, 2),
+        (10, 12, 2, 3),
+    ];
+
+    paint_pixel_rects(
+        painter,
+        center,
+        size,
+        color,
+        if is_fs { EXIT } else { ENTER },
+    );
 }
 
+/// 16x16 pixel-art subtitles icon.
 pub fn paint_subtitles(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let rect = Rect::from_center_size(
-        pos2(snap(center.x), snap(center.y)),
-        Vec2::new((size * 0.92).round(), (size * 0.68).round()),
-    );
-    let stroke = Stroke::new(1.4_f32, color);
-    // Sharp 0px ArtCraft box
-    painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
-    let y1 = snap(center.y + size * 0.04);
-    let y2 = snap(center.y + size * 0.19);
-    painter.line_segment(
-        [
-            pos2(snap(center.x - size * 0.27), y1),
-            pos2(snap(center.x + size * 0.27), y1),
-        ],
-        Stroke::new(1.3_f32, color),
-    );
-    painter.line_segment(
-        [
-            pos2(snap(center.x - size * 0.27), y2),
-            pos2(snap(center.x + size * 0.10), y2),
-        ],
-        Stroke::new(1.3_f32, color),
-    );
+    const RECTS: &[(u8, u8, u8, u8)] = &[
+        // Outer frame
+        (0, 3, 16, 1),
+        (0, 4, 1, 8),
+        (15, 4, 1, 8),
+        (0, 12, 16, 1),
+        // Upper subtitle row
+        (2, 8, 6, 1),
+        (11, 8, 3, 1),
+        // Lower subtitle row
+        (2, 10, 3, 1),
+        (8, 10, 6, 1),
+    ];
+
+    paint_pixel_rects(painter, center, size, color, RECTS);
 }
 
-pub fn paint_sliders(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let s = (size * 0.42).round();
-    let cx = snap(center.x);
-    let cy = snap(center.y);
-    let stroke = Stroke::new(1.3_f32, color);
-    for (dy, knob_x) in [(-4.0, -2.0), (0.0, 2.5), (4.0, -3.0)] {
-        let y = cy + dy;
-        painter.line_segment([pos2(cx - s, y), pos2(cx + s, y)], stroke);
-        // Sharp 3x3 architectural tick knob instead of soft dot
-        painter.rect_filled(
-            Rect::from_center_size(pos2(cx + knob_x, y), vec2(3.5, 3.5)),
-            0.0,
-            color,
-        );
-    }
+/// 16x16 pixel-art settings sliders icon.
+/// Retains the original paint_gear function name for compatibility.
+pub fn paint_gear(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    const RECTS: &[(u8, u8, u8, u8)] = &[
+        // Upper slider
+        (1, 2, 14, 1),
+        (3, 1, 3, 1),
+        (3, 3, 3, 1),
+        // Middle slider
+        (1, 7, 14, 1),
+        (10, 6, 3, 1),
+        (10, 8, 3, 1),
+        // Lower slider
+        (1, 12, 14, 1),
+        (5, 11, 3, 1),
+        (5, 13, 3, 1),
+    ];
+
+    paint_pixel_rects(painter, center, size, color, RECTS);
+}
+
+/// 16x16 pixel-art trash icon.
+pub fn paint_trash(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    const RECTS: &[(u8, u8, u8, u8)] = &[
+        // Handle
+        (6, 1, 4, 2),
+        // Lid
+        (2, 3, 12, 2),
+        // Body
+        (3, 5, 1, 9),
+        (12, 5, 1, 9),
+        (3, 14, 10, 1),
+        // Internal ribs
+        (6, 7, 1, 5),
+        (9, 7, 1, 5),
+    ];
+
+    paint_pixel_rects(painter, center, size, color, RECTS);
 }
 
 pub fn paint_win_minimize(painter: &Painter, center: Pos2, color: Color32) {
@@ -357,6 +374,7 @@ pub fn paint_vide_logo(
     let vw = (h * 0.84).round();
     let mid_x = x + vw * 0.5;
     let tip_half = (t * 0.54).round();
+
     // Left arm
     painter.add(Shape::convex_polygon(
         vec![
@@ -368,6 +386,7 @@ pub fn paint_vide_logo(
         ink,
         Stroke::NONE,
     ));
+
     // Right arm
     painter.add(Shape::convex_polygon(
         vec![
@@ -390,26 +409,31 @@ pub fn paint_vide_logo(
     let dw = (h * 0.80).round();
     let ch = (h * 0.27).round(); // crisp 45° architectural chamfer
     let bevel_in = (t * 0.414).round(); // (sqrt(2) - 1) * t -> exact perpendicular thickness t!
+
     // Left stem
     painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x + t, y1)), 0.0, ink);
+
     // Top bar
     painter.rect_filled(
         Rect::from_min_max(pos2(x, y0), pos2(x + dw - ch, y0 + t)),
         0.0,
         ink,
     );
+
     // Bottom bar
     painter.rect_filled(
         Rect::from_min_max(pos2(x, y1 - t), pos2(x + dw - ch, y1)),
         0.0,
         ink,
     );
+
     // Right vertical bar
     painter.rect_filled(
         Rect::from_min_max(pos2(x + dw - t, y0 + ch), pos2(x + dw, y1 - ch)),
         0.0,
         ink,
     );
+
     // Top-right 45° chamfer wedge
     painter.add(Shape::convex_polygon(
         vec![
@@ -421,6 +445,7 @@ pub fn paint_vide_logo(
         ink,
         Stroke::NONE,
     ));
+
     // Bottom-right 45° chamfer wedge
     painter.add(Shape::convex_polygon(
         vec![
@@ -437,20 +462,24 @@ pub fn paint_vide_logo(
     // --- E (crisp architectural bars with recessed middle stroke) ---
     let ew = (h * 0.70).round();
     let mid_y = ((y0 + y1) * 0.5 - t * 0.5).round();
+
     // Vertical spine
     painter.rect_filled(Rect::from_min_max(pos2(x, y0), pos2(x + t, y1)), 0.0, ink);
+
     // Top bar
     painter.rect_filled(
         Rect::from_min_max(pos2(x, y0), pos2(x + ew, y0 + t)),
         0.0,
         ink,
     );
+
     // Middle bar (slightly recessed for Swiss editorial tension)
     painter.rect_filled(
         Rect::from_min_max(pos2(x, mid_y), pos2(x + (ew * 0.80).round(), mid_y + t)),
         0.0,
         ink,
     );
+
     // Bottom bar
     painter.rect_filled(
         Rect::from_min_max(pos2(x, y1 - t), pos2(x + ew, y1)),
@@ -469,18 +498,4 @@ pub fn paint_vide_logo(
     );
 
     (x + dot_gap + dot) - origin.x.round()
-}
-
-fn paint_arc(painter: &Painter, center: Pos2, radius: f32, a0: f32, a1: f32, stroke: Stroke) {
-    const STEPS: usize = 8;
-    let mut pts = Vec::with_capacity(STEPS + 1);
-    for i in 0..=STEPS {
-        let t = i as f32 / STEPS as f32;
-        let a = a0 + (a1 - a0) * t;
-        pts.push(pos2(
-            center.x + a.cos() * radius,
-            center.y + a.sin() * radius,
-        ));
-    }
-    painter.add(Shape::line(pts, stroke));
 }

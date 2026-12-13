@@ -1,7 +1,7 @@
 pub mod mp4;
 use media_core::{
-    AudioStreamInfo, DataStreamInfo, FrameEntry, Hdr10Metadata, FrameIndex, MediaProbeInfo, Rational, SubtitleStreamInfo,
-    VideoStreamInfo,
+    AudioStreamInfo, DataStreamInfo, FrameEntry, FrameIndex, Hdr10Metadata, MediaProbeInfo,
+    Rational, SubtitleStreamInfo, VideoStreamInfo,
 };
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
@@ -107,10 +107,7 @@ fn parse_size_field(value: &str) -> u32 {
     if let Ok(n) = value.parse::<u32>() {
         return n;
     }
-    let digits: String = value
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
+    let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().unwrap_or(0)
 }
 
@@ -357,9 +354,11 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
                     .unwrap_or(0);
 
                 let side = s.side_data_list.as_deref().unwrap_or(&[]);
-                let dolby_vision = side
-                    .iter()
-                    .any(|sd| sd.side_data_type.as_deref().is_some_and(|t| t.contains("DOVI")));
+                let dolby_vision = side.iter().any(|sd| {
+                    sd.side_data_type
+                        .as_deref()
+                        .is_some_and(|t| t.contains("DOVI"))
+                });
                 let is_pq = s.color_transfer.as_deref() == Some("smpte2084");
                 let mut hdr10 = hdr10_from_side_data(side);
                 if is_pq && hdr10.is_none() {
@@ -564,13 +563,42 @@ fn hdr10_from_side_data(side: &[RawSideData]) -> Option<Hdr10Metadata> {
     for sd in side {
         let kind = sd.side_data_type.as_deref().unwrap_or("");
         if kind.contains("Mastering display") {
-            let c = |v: &Option<String>| v.as_deref().and_then(ratio_value).map(|x| (x * 50_000.0).round() as u64);
-            let l = |v: &Option<String>| v.as_deref().and_then(ratio_value).map(|x| (x * 10_000.0).round() as u64);
-            if let (Some(gx), Some(gy), Some(bx), Some(by), Some(rx), Some(ry), Some(wx), Some(wy), Some(lmax), Some(lmin)) = (
-                c(&sd.green_x), c(&sd.green_y), c(&sd.blue_x), c(&sd.blue_y), c(&sd.red_x), c(&sd.red_y),
-                c(&sd.white_point_x), c(&sd.white_point_y), l(&sd.max_luminance), l(&sd.min_luminance),
+            let c = |v: &Option<String>| {
+                v.as_deref()
+                    .and_then(ratio_value)
+                    .map(|x| (x * 50_000.0).round() as u64)
+            };
+            let l = |v: &Option<String>| {
+                v.as_deref()
+                    .and_then(ratio_value)
+                    .map(|x| (x * 10_000.0).round() as u64)
+            };
+            if let (
+                Some(gx),
+                Some(gy),
+                Some(bx),
+                Some(by),
+                Some(rx),
+                Some(ry),
+                Some(wx),
+                Some(wy),
+                Some(lmax),
+                Some(lmin),
+            ) = (
+                c(&sd.green_x),
+                c(&sd.green_y),
+                c(&sd.blue_x),
+                c(&sd.blue_y),
+                c(&sd.red_x),
+                c(&sd.red_y),
+                c(&sd.white_point_x),
+                c(&sd.white_point_y),
+                l(&sd.max_luminance),
+                l(&sd.min_luminance),
             ) {
-                master = Some(format!("G({gx},{gy})B({bx},{by})R({rx},{ry})WP({wx},{wy})L({lmax},{lmin})"));
+                master = Some(format!(
+                    "G({gx},{gy})B({bx},{by})R({rx},{ry})WP({wx},{wy})L({lmax},{lmin})"
+                ));
             }
         } else if kind.contains("Content light level")
             && let (Some(a), Some(b)) = (sd.max_content, sd.max_average)
@@ -578,7 +606,10 @@ fn hdr10_from_side_data(side: &[RawSideData]) -> Option<Hdr10Metadata> {
             cll = Some(format!("{a},{b}"));
         }
     }
-    (master.is_some() || cll.is_some()).then_some(Hdr10Metadata { master_display: master, max_cll: cll })
+    (master.is_some() || cll.is_some()).then_some(Hdr10Metadata {
+        master_display: master,
+        max_cll: cll,
+    })
 }
 
 #[derive(Deserialize)]
@@ -596,8 +627,18 @@ fn probe_first_frame_hdr10(ffprobe_path: &Path, input: &Path) -> Option<Hdr10Met
     configure_cmd(&mut cmd);
     let out = cmd
         .args([
-            "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
-            "-show_frames", "-show_entries", "frame=side_data_list", "-of", "json", "-i",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "%+#1",
+            "-show_frames",
+            "-show_entries",
+            "frame=side_data_list",
+            "-of",
+            "json",
+            "-i",
         ])
         .arg(safe_input_arg(input))
         .stdin(Stdio::null())

@@ -215,7 +215,9 @@ mod unix_impl {
                         return Startup::Forwarded;
                     }
                     if Instant::now() >= deadline {
-                        tracing::warn!("running vide instance did not answer; opening a separate window");
+                        tracing::warn!(
+                            "running vide instance did not answer; opening a separate window"
+                        );
                         return Startup::Primary(Listener::standalone());
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -246,8 +248,8 @@ mod unix_impl {
 mod windows_impl {
     use super::*;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GetLastError,
+        HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, ReadFile,
@@ -286,13 +288,24 @@ mod windows_impl {
         };
         let user: String = user
             .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         format!("{session}-{user}")
     }
 
     fn create_instance(name: &[u16], first: bool) -> HANDLE {
-        let flags = PIPE_ACCESS_INBOUND | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+        let flags = PIPE_ACCESS_INBOUND
+            | if first {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
         // SAFETY: valid NUL-terminated name; default security (owner and SYSTEM only).
         unsafe {
             CreateNamedPipeW(
@@ -339,7 +352,11 @@ mod windows_impl {
     }
 
     pub fn startup(paths: &[PathBuf]) -> Startup {
-        let scope = scope();
+        startup_scoped(&scope(), paths)
+    }
+
+    /// `startup` with an explicit name scope (tests use their own, away from a running vide).
+    pub(super) fn startup_scoped(scope: &str, paths: &[PathBuf]) -> Startup {
         let mutex_name = wide(&format!("Local\\vide-single-instance-{scope}"));
         let pipe_name = format!(r"\\.\pipe\vide-single-instance-{scope}");
         // SAFETY: valid NUL-terminated name. The handle is kept for the life of the process
@@ -383,9 +400,12 @@ mod windows_impl {
                 let mut handle = pipe.handle as HANDLE;
                 loop {
                     // SAFETY: a pipe instance we created; blocking connect on this thread.
+                    // A launch that connected before we got here reports PIPE_CONNECTED, or
+                    // NO_DATA if it already wrote and exited (the usual case: listening starts
+                    // only once the window exists). Its bytes are still queued: read them.
                     let connected = unsafe {
                         ConnectNamedPipe(handle, std::ptr::null_mut()) != 0
-                            || GetLastError() == ERROR_PIPE_CONNECTED
+                            || matches!(GetLastError(), ERROR_PIPE_CONNECTED | ERROR_NO_DATA)
                     };
                     if connected {
                         let mut data = Vec::new();
@@ -434,10 +454,19 @@ mod tests {
 
     #[test]
     fn paths_round_trip() {
-        let paths = vec![PathBuf::from("/a/b c.mp4"), PathBuf::from("/d/é.mkv")];
+        // Absolute on the platform under test (`/a` is drive-relative on Windows).
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let paths = vec![
+            PathBuf::from(format!("{root}a b{}c.mp4", std::path::MAIN_SEPARATOR)),
+            PathBuf::from(format!("{root}é.mkv")),
+        ];
         let decoded = decode_paths(encode_paths(&paths).as_bytes()).unwrap();
         assert_eq!(decoded, paths);
-        assert!(decode_paths(encode_paths(&[]).as_bytes()).unwrap().is_empty());
+        assert!(
+            decode_paths(encode_paths(&[]).as_bytes())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Several launches at once: exactly one becomes primary and receives every other file.
@@ -466,7 +495,10 @@ mod tests {
         for (i, r) in results {
             if let Startup::Primary(listener) = r {
                 primaries += 1;
-                assert!(listener.socket.is_some(), "launch {i} became primary without a socket");
+                assert!(
+                    listener.socket.is_some(),
+                    "launch {i} became primary without a socket"
+                );
                 let tx = tx.clone();
                 listener.start(move |paths| {
                     let _ = tx.send(paths);
@@ -480,5 +512,46 @@ mod tests {
         got.sort();
         assert_eq!(got.len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: several launches at once elect one primary, which receives every other file.
+    /// Uses its own mutex/pipe scope, so it never talks to a vide that is actually running.
+    #[cfg(windows)]
+    #[test]
+    fn simultaneous_launches_elect_one_primary_windows() {
+        let scope = format!("test-{}", std::process::id());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let primaries: usize = (0..6)
+            .map(|i| {
+                let scope = scope.clone();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let path = PathBuf::from(format!(r"C:\clip{i}.mp4"));
+                    match windows_impl::startup_scoped(&scope, &[path]) {
+                        Startup::Primary(listener) => {
+                            assert!(
+                                listener.pipe.is_some(),
+                                "launch {i}: primary without a pipe"
+                            );
+                            // Serve right away: forwarders are waiting on the pipe.
+                            listener.start(move |paths| {
+                                let _ = tx.send(paths);
+                            });
+                            1
+                        }
+                        Startup::Forwarded => 0,
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
+        assert_eq!(primaries, 1);
+        let mut got: Vec<PathBuf> = (0..5)
+            .flat_map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        got.sort();
+        assert_eq!(got.len(), 5);
     }
 }

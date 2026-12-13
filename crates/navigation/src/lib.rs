@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 const MEDIA_EXTENSIONS: &[&str] = &[
     // Video
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "m2ts", "mts", "3gp", "flv",
-    "ogv", "vob", "wmv", "asf", "rmvb", "divx",
-    // Audio
+    "ogv", "vob", "wmv", "asf", "rmvb", "divx", // Audio
     "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff", "aif", "alac", "wma",
 ];
 
@@ -24,9 +23,7 @@ pub fn is_media_file(path: &Path) -> bool {
 }
 
 fn is_hidden(path: &Path) -> bool {
-    
-    path
-        .file_name()
+    path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with('.'))
 }
@@ -286,7 +283,11 @@ impl FolderContext {
 
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
-                FolderEvent::Enumerated { dir, entries, refresh } => {
+                FolderEvent::Enumerated {
+                    dir,
+                    entries,
+                    refresh,
+                } => {
                     if self.dir.as_ref() == Some(&dir) && !self.explicit_list {
                         let removed = self.apply_new_entries(entries);
                         current_removed |= refresh && removed;
@@ -359,6 +360,20 @@ impl FolderContext {
             self.generation = self.generation.wrapping_add(1);
         }
         true
+    }
+
+    /// Drop a file vide itself deleted, without waiting for a rescan (explicit lists are never
+    /// rescanned). The current file is unchanged unless it was the one removed.
+    pub fn forget(&mut self, path: &Path) {
+        let before = self.entries.len();
+        self.entries.retain(|p| p != path);
+        if self.entries.len() != before {
+            if self.current.as_deref() == Some(path) {
+                self.current = None;
+            }
+            self.recompute_cached_index();
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     pub fn current(&self) -> Option<&PathBuf> {
@@ -525,7 +540,10 @@ mod tests {
     #[test]
     fn natural_sort_handles_huge_numbers_without_overflow() {
         assert_eq!(
-            natural_cmp("vid_999999999999999999999999.mp4", "vid_1000000000000000000000000.mp4"),
+            natural_cmp(
+                "vid_999999999999999999999999.mp4",
+                "vid_1000000000000000000000000.mp4"
+            ),
             Ordering::Less
         );
     }
@@ -549,5 +567,27 @@ mod tests {
         assert!(ctx.next(false).is_none());
         assert_eq!(ctx.next(true), Some(&PathBuf::from("a.mp4")));
         assert_eq!(ctx.previous(false), Some(&PathBuf::from("b.mp4")));
+    }
+
+    /// After a delete, vide has already moved on to the next file; forgetting the deleted one
+    /// keeps that file current and closes the gap.
+    #[test]
+    fn forget_removes_a_deleted_entry_and_keeps_current() {
+        let mut ctx = FolderContext::new();
+        ctx.entries = vec![
+            PathBuf::from("a.mp4"),
+            PathBuf::from("b.mp4"),
+            PathBuf::from("c.mp4"),
+        ];
+        ctx.current = Some(PathBuf::from("c.mp4"));
+        ctx.recompute_cached_index();
+        ctx.forget(Path::new("b.mp4"));
+        assert_eq!(ctx.entries().len(), 2);
+        assert_eq!(ctx.current_index(), Some(1));
+        assert_eq!(ctx.previous(false), Some(&PathBuf::from("a.mp4")));
+
+        ctx.forget(Path::new("c.mp4"));
+        assert!(ctx.current().is_none());
+        assert!(ctx.current_index().is_none());
     }
 }
