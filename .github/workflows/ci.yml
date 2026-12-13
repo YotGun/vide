@@ -146,5 +146,5 @@ jobs:
           dpkg-deb --info "vide_${version}_amd64.deb"
           unzip -t vide-*-portable.zip
           sha256sum "${files[@]}" > SHA256SUMS
-          gh release create "$tag" --target "$GITHUB_SHA" --title "Vide $tag" \
+          gh release create "$tag" --target "$GITHUB_SHA" --title "vide $tag" \
             --notes-file "../releases/$tag.md" "${files[@]}" SHA256SUMS
