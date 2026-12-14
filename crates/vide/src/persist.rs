@@ -37,6 +37,12 @@ pub struct Persist {
 }
 
 impl Persist {
+    #[cfg(test)]
+    pub fn disconnected() -> Self {
+        let (tx, _) = unbounded();
+        Self { tx }
+    }
+
     pub fn start() -> Self {
         let (tx, rx) = unbounded::<Job>();
         let _ = std::thread::Builder::new()

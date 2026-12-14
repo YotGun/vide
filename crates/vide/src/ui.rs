@@ -5011,7 +5011,7 @@ mod landing_tests {
         let ctx = egui::Context::default();
         apply_artcraft_theme(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-        let mut state = AppState::new(std::sync::Arc::new(|| {}));
+        let mut state = AppState::for_ui_test();
         state.snapshot.path = Some("clip.mp4".into());
         state.snapshot.duration_secs = 100.0;
         state.snapshot.position_secs = 20.0;
@@ -5165,7 +5165,7 @@ mod landing_tests {
 
     #[test]
     fn volume_controls_compensate_for_mpv_gain_and_preserve_boost() {
-        let mut state = AppState::new(std::sync::Arc::new(|| {}));
+        let mut state = AppState::for_ui_test();
         state.snapshot.volume = 50.0;
         assert_eq!(state.volume_percent(), 12.5);
         for percent in [0.0, 1.0, 25.0, 50.0, 75.0, 100.0] {
@@ -5185,7 +5185,7 @@ mod landing_tests {
     }
 
     fn trim_test_state() -> AppState {
-        let mut state = AppState::new(std::sync::Arc::new(|| {}));
+        let mut state = AppState::for_ui_test();
         let tb = media_core::Rational::new(1, 30).unwrap();
         let entries = (0..300)
             .map(|i| media_core::FrameEntry {

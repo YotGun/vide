@@ -51,18 +51,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        shell: bash
-        run: |
-          # Surface failed tests in the check summary as well as the full log.
-          set -o pipefail
-          cargo test --workspace --release --locked 2>&1 | awk '
-            { print }
-            /panicked at / { remaining = 4 }
-            /^test .* \.\.\. FAILED/ || remaining > 0 {
-              if (remaining > 0) remaining--
-              print "::error::" $0
-            }
-          '
+        run: cargo test --workspace --release --locked
 
   msrv:
     name: Minimum Rust version (1.88)

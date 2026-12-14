@@ -276,11 +276,39 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(wakeup: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let tools = discover_tools();
+        Self::with_services(
+            wakeup,
+            discover_tools(),
+            MediaLibrary::open_default().ok(),
+            crate::persist::Persist::start(),
+        )
+    }
+
+    /// UI tests supply synthetic snapshots. Keep them independent of native
+    /// playback, encoder probes and the user's settings and recent files.
+    #[cfg(test)]
+    pub fn for_ui_test() -> Self {
+        Self::with_services(
+            Arc::new(|| {}),
+            ToolPaths {
+                ffmpeg: None,
+                ffprobe: None,
+                libmpv: None,
+            },
+            None,
+            crate::persist::Persist::disconnected(),
+        )
+    }
+
+    fn with_services(
+        wakeup: Arc<dyn Fn() + Send + Sync>,
+        tools: ToolPaths,
+        library: Option<MediaLibrary>,
+        persist: crate::persist::Persist,
+    ) -> Self {
         let capabilities = CodecCapabilityTable::default();
         let encoders = EncoderProfileTable::default();
 
-        let library = MediaLibrary::open_default().ok();
         let settings = library
             .as_ref()
             .map(|l| l.load_settings())
@@ -342,7 +370,7 @@ impl AppState {
             snapshot,
             last_snapshot_version,
             library,
-            persist: crate::persist::Persist::start(),
+            persist,
             rename_hold: None,
             settings,
             recent_files,
