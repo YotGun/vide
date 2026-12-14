@@ -105,6 +105,7 @@ vide writes a temporary file before replacing the destination. For native export
 | Rename current video | Click filename in playback bar |
 | Open file(s) | `Ctrl+O` or Drag & Drop files/folders |
 | Toggle Subtitles / Cycle Fit mode | `V` / `A` |
+| Window zoom (25% / 50% / 100% / 200% / Auto Fit) | `Alt+Backquote` / `Alt+1` / `Alt+2` / `Alt+3` / `Alt+4` |
 | Toggle Loop video | `L` |
 | Delete current file (to the Recycle Bin / Trash, after confirming) | `Del`, then `Enter` |
 | Close overlay / Exit Trim / Exit Fullscreen | `Esc` |

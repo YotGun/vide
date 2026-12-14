@@ -715,7 +715,8 @@ impl AppState {
             Some(ext) if !ext.is_empty() => format!("{new_stem}.{ext}"),
             _ => new_stem.clone(),
         };
-        if let Err(message) = crate::fsutil::validate_filename(&new_filename, std::env::consts::OS) {
+        if let Err(message) = crate::fsutil::validate_filename(&new_filename, std::env::consts::OS)
+        {
             self.show_toast(message.into(), true, None);
             return;
         }
@@ -792,10 +793,23 @@ impl AppState {
         new_filename: String,
         reopened_after_unlock: bool,
     ) {
-        // Update all in-memory & persisted references cleanly
+        // Update all in-memory & persisted references cleanly. The backend's snapshot is the
+        // source `self.snapshot` is refreshed from, so it must learn the new name too.
+        if let Some(b) = &self.backend
+            && let Some(old_path) = &self.snapshot.path
+        {
+            b.note_renamed(old_path, &new_path, &new_filename);
+        }
         self.snapshot.path = Some(new_path.clone());
         self.snapshot.title = new_filename.clone();
         self.title_upper = new_filename.to_uppercase();
+        // An index still building was started on the old path: its result would be discarded
+        // (it no longer matches the current path) and its ffprobe may have lost the file, which
+        // leaves trim without an index. Restart it on the new name.
+        if self.indexing_in_progress {
+            self.index_cancel.store(true, Ordering::Relaxed);
+            self.start_background_indexing(new_path.clone());
+        }
         self.folder.open_file(new_path.clone());
         let _ = self.folder.refresh_now();
         self.sync_folder_cache();

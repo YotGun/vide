@@ -129,9 +129,16 @@ impl VideoFbo {
     }
 
     fn blit_to_default(&self, gl: &glow::Context, w: i32, h: i32) {
-        // Same size: a 1:1 copy. Otherwise (window mid-animation) fit the frame, letterboxed.
+        // Same size: a 1:1 copy. Matching aspect (e.g. mid-zoom animation with ±1 px rounding):
+        // fill cleanly with linear filtering to avoid 1 px black-bar flicker. Otherwise fit
+        // letterboxed (e.g. aspect-lock closing in from a mismatched window aspect).
+        let same_aspect = self.height > 0
+            && h > 0
+            && ((w as f32 / h as f32) - (self.width as f32 / self.height as f32)).abs() < 0.02;
         let (x0, y0, x1, y1, filter) = if (self.width, self.height) == (w, h) {
             (0, 0, w, h, glow::NEAREST)
+        } else if same_aspect {
+            (0, 0, w, h, glow::LINEAR)
         } else {
             let s = (w as f32 / self.width as f32).min(h as f32 / self.height as f32);
             let dw = (self.width as f32 * s).round() as i32;
@@ -224,12 +231,15 @@ struct VideApp {
     /// Neither Wayland nor winit's X11 backend can constrain the aspect during the drag.
     #[cfg(all(unix, not(target_os = "macos")))]
     aspect_snap_at: Option<Instant>,
-    /// Window closing in on the video aspect after the lock setting was switched on.
+    /// Window closing in on the video aspect after the lock setting was switched on, or
+    /// smoothly resizing to a WindowZoom preset (`Alt+\``, `Alt+1`..`Alt+4`).
     resize_anim: Option<platform::ResizeAnim>,
-    /// macOS: end of AppKit's window animation (vsync-free presents until then).
-    native_anim_until: Option<Instant>,
-    /// macOS: final inner size of that animation; mpv renders at it throughout.
-    native_anim_target: Option<(i32, i32)>,
+    pending_window_zoom: Option<platform::WindowZoom>,
+    /// Zoom preset requested while fullscreen; applied behind the veil as fullscreen exits.
+    zoom_after_fs_exit: Option<platform::WindowZoom>,
+    /// Guards against re-entrant `render_frame` calls when `SetWindowPos` / resize events
+    /// fire synchronously during a resize animation step.
+    in_render_frame: bool,
     /// The window is minimized or fully covered, so redraws (and with them `AppState::poll`)
     /// may not happen; background events are then polled directly.
     occluded: bool,
@@ -267,8 +277,9 @@ impl VideApp {
             #[cfg(all(unix, not(target_os = "macos")))]
             aspect_snap_at: None,
             resize_anim: None,
-            native_anim_until: None,
-            native_anim_target: None,
+            pending_window_zoom: None,
+            zoom_after_fs_exit: None,
+            in_render_frame: false,
             occluded: false,
         }
     }
@@ -419,6 +430,15 @@ impl VideApp {
     }
 
     fn render_frame(&mut self) {
+        if self.in_render_frame {
+            return;
+        }
+        self.in_render_frame = true;
+        self.render_frame_inner();
+        self.in_render_frame = false;
+    }
+
+    fn render_frame_inner(&mut self) {
         let now = Instant::now();
         // After an idle wait, the gap since the last frame is not animation time. A click is a
         // press and a release ~100 ms apart with no frames between, so animations started by the
@@ -469,6 +489,7 @@ impl VideApp {
                     // so maximized <-> fullscreen plays ONLY our single smooth ArtCraft veil fade!
                     platform::set_dwm_transitions_disabled(&rt.window, true);
                     if entering {
+                        self.zoom_after_fs_exit = None;
                         // macOS simple fullscreen saves and restores the exact pre-fullscreen
                         // frame (zoomed or not) itself, so only Win32 needs the maximize swap.
                         if self.state.is_maximized && !cfg!(target_os = "macos") {
@@ -482,7 +503,20 @@ impl VideApp {
                     } else {
                         platform::set_fullscreen(&rt.window, false);
                         rt.video_fbo.valid = false;
-                        if cfg!(target_os = "macos") {
+                        if let Some(zoom) = self.zoom_after_fs_exit.take() {
+                            self.was_maximized_before_fs = false;
+                            let (vw, vh) = (
+                                self.state.snapshot.video_width,
+                                self.state.snapshot.video_height,
+                            );
+                            if vw > 0
+                                && vh > 0
+                                && let Some(target) =
+                                    platform::video_zoom_size(&rt.window, vw, vh, zoom)
+                            {
+                                platform::set_window_size_centered(&rt.window, target);
+                            }
+                        } else if cfg!(target_os = "macos") {
                             // Frame restored by AppKit; nothing to re-fit.
                         } else if self.was_maximized_before_fs {
                             self.was_maximized_before_fs = false;
@@ -539,30 +573,60 @@ impl VideApp {
                     && !self.state.is_fullscreen
                     && let Some(target) = platform::video_crop_size(&rt.window, vw, vh)
                 {
-                    #[cfg(target_os = "macos")]
-                    if let Some(d) =
-                        platform::macos::animate_to_size(&rt.window, target.width, target.height)
-                    {
-                        // While AppKit animates the frame, presents must not block on vsync:
-                        // its animation timer shares the main thread, and a blocking swap would
-                        // let it step only every other refresh. (No tearing: macOS composites.)
-                        let _ = rt
-                            .gl_surface
-                            .set_swap_interval(&rt.gl_context, SwapInterval::DontWait);
-                        self.native_anim_until =
-                            Some(Instant::now() + Duration::from_secs_f64(d + 0.05));
-                        self.native_anim_target = Some((target.width as i32, target.height as i32));
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        self.resize_anim = platform::ResizeAnim::begin(&rt.window, target);
-                    }
+                    self.resize_anim = platform::ResizeAnim::begin(&rt.window, target);
                 }
             } else {
                 platform::set_locked_aspect_ratio(None);
                 self.resize_anim = None;
             }
         }
+
+        if let Some(zoom) = self.pending_window_zoom.take() {
+            let (vw, vh) = (
+                self.state.snapshot.video_width,
+                self.state.snapshot.video_height,
+            );
+            if self.state.is_video_view_active() && !self.state.is_audio_only() && vw > 0 && vh > 0
+            {
+                if platform::is_fullscreen(&rt.window) {
+                    // Match MPC-HC: exit fullscreen directly into the chosen zoom size behind
+                    // the veil fade so there is no intermediate restore frame.
+                    self.zoom_after_fs_exit = Some(zoom);
+                    self.resize_anim = None;
+                    if self.fs_phase == FsPhase::Idle {
+                        self.fs_phase = FsPhase::FadeIn { entering: false };
+                    }
+                } else if let Some(target) = platform::video_zoom_size(&rt.window, vw, vh, zoom) {
+                    let target_px = (target.width as i32, target.height as i32);
+                    let already_targeting = self
+                        .resize_anim
+                        .as_ref()
+                        .is_some_and(|a| a.target_px() == target_px);
+                    let cur = rt.window.inner_size();
+                    let already_there = self.resize_anim.is_none()
+                        && !self.state.is_maximized
+                        && cur.width.abs_diff(target.width) <= 1
+                        && cur.height.abs_diff(target.height) <= 1;
+                    if !already_targeting && !already_there {
+                        if self.state.is_maximized {
+                            #[cfg(not(target_os = "macos"))]
+                            rt.window.set_maximized(false);
+                            self.maximized_dirty = true;
+                        }
+                        self.resize_anim = platform::ResizeAnim::begin(&rt.window, target);
+                    }
+                }
+            }
+        }
+        // On macOS, wrap the window frame step + OpenGL update + blit + glFinish + swap inside
+        // one CATransaction so the window frame and OpenGL surface commit on the same refresh.
+        let mut animating_step = false;
+        #[cfg(target_os = "macos")]
+        let _ca_tx = if self.resize_anim.as_ref().is_some_and(|a| a.started()) {
+            Some(platform::macos::begin_resize_transaction())
+        } else {
+            None
+        };
         // The first animation frame only renders the video at the target size (mpv rebuilds
         // its scalers on an output-size change, a one-off ~40 ms); the clock starts after it.
         if let Some(anim) = &mut self.resize_anim {
@@ -573,23 +637,17 @@ impl VideApp {
                 {
                     anim.start();
                 }
-            } else if anim.step(&rt.window) {
-                self.resize_anim = None;
+            } else {
+                animating_step = true;
+                if anim.step(&rt.window) {
+                    self.resize_anim = None;
+                    self.maximized_dirty = true;
+                }
             }
         }
 
-        if let Some(until) = self.native_anim_until
-            && Instant::now() >= until
-        {
-            self.native_anim_until = None;
-            self.native_anim_target = None;
-            let _ = rt.gl_surface.set_swap_interval(
-                &rt.gl_context,
-                SwapInterval::Wait(NonZeroU32::new(1).unwrap()),
-            );
-        }
-
         if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
+            self.resize_anim = None;
             platform::fit_window_to_video_aspect(
                 &rt.window,
                 vw,
@@ -609,7 +667,6 @@ impl VideApp {
         {
             rt.gl_surface.resize(&rt.gl_context, nw, nh);
             self.surface_size = (phys.width, phys.height);
-            rt.video_fbo.valid = false;
         }
         let w = phys.width as i32;
         let h = phys.height as i32;
@@ -649,8 +706,9 @@ impl VideApp {
             // While the window animates, mpv keeps rendering at the final size and the frame is
             // scaled into the window: re-rendering mpv at every intermediate size costs ~10 ms.
             let (rw, rh) = self
-                .native_anim_target
-                .or_else(|| self.resize_anim.as_ref().map(|a| a.target_px()))
+                .resize_anim
+                .as_ref()
+                .map(|a| a.target_px())
                 .unwrap_or((w, h));
             let resized = rt.video_fbo.ensure_size(&rt.gl, rw, rh);
             let mpv_updated = backend.check_update();
@@ -667,6 +725,7 @@ impl VideApp {
             {
                 self.state.notify_video_frame_rendered();
                 if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
+                    self.resize_anim = None;
                     platform::fit_window_to_video_aspect(
                         &rt.window,
                         vw,
@@ -770,7 +829,14 @@ impl VideApp {
             &full_output.textures_delta,
         );
 
+        if animating_step {
+            unsafe {
+                rt.gl.finish();
+            }
+        }
         let _ = rt.gl_surface.swap_buffers(&rt.gl_context);
+        #[cfg(target_os = "macos")]
+        drop(_ca_tx);
         if rendered_new_video && let Some(backend) = &self.state.backend {
             backend.report_swap();
         }
@@ -838,6 +904,7 @@ impl VideApp {
 
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
+        let alt = self.modifiers.alt_key();
 
         if ctrl {
             match physical {
@@ -850,6 +917,26 @@ impl VideApp {
                     return;
                 }
                 _ => {}
+            }
+        }
+
+        if alt
+            && !ctrl
+            && !shift
+            && self.state.is_video_view_active()
+            && !self.state.is_audio_only()
+        {
+            let zoom = match physical {
+                PhysicalKey::Code(KeyCode::Backquote) => Some(platform::WindowZoom::Percent(0.25)),
+                PhysicalKey::Code(KeyCode::Digit1) => Some(platform::WindowZoom::Percent(0.5)),
+                PhysicalKey::Code(KeyCode::Digit2) => Some(platform::WindowZoom::Percent(1.0)),
+                PhysicalKey::Code(KeyCode::Digit3) => Some(platform::WindowZoom::Percent(2.0)),
+                PhysicalKey::Code(KeyCode::Digit4) => Some(platform::WindowZoom::AutoFit),
+                _ => None,
+            };
+            if let Some(zoom) = zoom {
+                self.pending_window_zoom = Some(zoom);
+                return;
             }
         }
 
@@ -1116,8 +1203,9 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 {
                     rt.gl_surface.resize(&rt.gl_context, w, h);
                     self.surface_size = (new_size.width, new_size.height);
-                    rt.video_fbo.valid = false;
-                    rt.window.request_redraw();
+                    if !self.in_render_frame {
+                        rt.window.request_redraw();
+                    }
                 }
             }
             WindowEvent::Occluded(occluded) => {
@@ -1194,8 +1282,8 @@ impl ApplicationHandler<UserEvent> for VideApp {
         let mut wait_dur: Option<Duration> = if self.fs_phase != FsPhase::Idle
             || self.state.req_toggle_fullscreen
             || self.state.aspect_lock_changed
+            || self.pending_window_zoom.is_some()
             || self.resize_anim.is_some()
-            || self.native_anim_until.is_some()
         {
             Some(Duration::from_millis(8))
         } else {
@@ -1213,6 +1301,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 if self.state.is_video_view_active()
                     && !self.state.is_maximized
                     && !self.state.is_fullscreen
+                    && self.resize_anim.is_none()
                     && let Some(ratio) = platform::locked_aspect_ratio()
                 {
                     let sz = rt.window.inner_size();
@@ -1220,10 +1309,10 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     let min_h = (270.0 * scale).max(480.0 * scale / ratio);
                     let h = (sz.width as f64 / ratio).max(min_h).round() as u32;
                     let w = (h as f64 * ratio).round() as u32;
-                    if sz.width.abs_diff(w) > 1 || sz.height.abs_diff(h) > 1 {
-                        let _ = rt
-                            .window
-                            .request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                    let target = platform::limit_to_screen(&rt.window, w, h);
+                    if sz.width.abs_diff(target.width) > 1 || sz.height.abs_diff(target.height) > 1
+                    {
+                        let _ = rt.window.request_inner_size(target);
                     }
                 }
             } else {

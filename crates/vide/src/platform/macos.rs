@@ -100,9 +100,24 @@ fn reapply_from_notification(note: &AnyObject) {
     }
 }
 
-/// Wrap winit's live-resize delegate methods (once) so the aspect lock survives them.
+/// Wrap winit's live-resize delegate methods (once) so the aspect lock survives them, and
+/// set a dark window background so newly exposed edges during a grow animation never flash.
 pub fn install_resize_constraint(window: &Window) {
     let Some(w) = ns_window(window) else { return };
+    // Match vide's dark #121316 canvas so any edge exposed mid-resize never flashes white.
+    unsafe {
+        let color_cls = objc2::class!(NSColor);
+        let bg: *mut AnyObject = objc2::msg_send![
+            color_cls,
+            colorWithSRGBRed: 0.071_f64,
+            green: 0.075_f64,
+            blue: 0.086_f64,
+            alpha: 1.0_f64
+        ];
+        if !bg.is_null() {
+            let _: () = objc2::msg_send![&*w, setBackgroundColor: bg];
+        }
+    }
     // SAFETY: plain getter, main thread.
     let Some(delegate) = (unsafe { w.delegate() }) else {
         return;
@@ -287,36 +302,99 @@ pub fn fill_screen(window: &Window) {
     }
 }
 
-/// Animate the window to a new content size, centred on its current frame, the way IINA
-/// removes black bars (`setFrame(_:display:animate:)`). The `animator()` proxy runs the same
-/// native animation without blocking the main thread, so vide keeps rendering the video at
-/// every intermediate size.
-/// Returns the animation's duration.
-pub fn animate_to_size(window: &Window, width_px: u32, height_px: u32) -> Option<f64> {
+/// Usable screen size (excluding menu bar and Dock) in physical pixels.
+pub fn visible_screen_size_px(window: &Window) -> Option<(f64, f64)> {
     let w = ns_window(window)?;
-    let scale = window.scale_factor().max(0.5);
+    let vis = w.screen()?.visibleFrame();
+    let scale = window.scale_factor().max(1.0);
+    Some((vis.size.width * scale, vis.size.height * scale))
+}
+
+/// Compute a target AppKit frame of `(width_px, height_px)` centered on the window's current
+/// frame and clamped inside its screen's visible area (excluding menu bar and Dock).
+fn centered_target_frame(w: &NSWindow, scale: f64, width_px: u32, height_px: u32) -> NSRect {
     let f = w.frame();
     let (nw, nh) = (
         (width_px as f64 / scale).round(),
         (height_px as f64 / scale).round(),
     );
-    let target = NSRect::new(
-        NSPoint::new(
-            (f.origin.x + (f.size.width - nw) / 2.0).round(),
-            (f.origin.y + (f.size.height - nh) / 2.0).round(),
+    let mut x = (f.origin.x + (f.size.width - nw) / 2.0).round();
+    let mut y = (f.origin.y + (f.size.height - nh) / 2.0).round();
+    if let Some(screen) = w.screen() {
+        let vis = screen.visibleFrame();
+        let max_x = vis.origin.x + (vis.size.width - nw).max(0.0);
+        let max_y = vis.origin.y + (vis.size.height - nh).max(0.0);
+        x = x.clamp(vis.origin.x, max_x).round();
+        y = y.clamp(vis.origin.y, max_y).round();
+    }
+    NSRect::new(NSPoint::new(x, y), NSSize::new(nw, nh))
+}
+
+/// Resize the window immediately to `(width_px, height_px)`, centered on its current frame
+/// and clamped within the visible screen area.
+pub fn set_centered_size(window: &Window, width_px: u32, height_px: u32) -> bool {
+    let Some(w) = ns_window(window) else {
+        return false;
+    };
+    let scale = window.scale_factor().max(0.5);
+    let target = centered_target_frame(&w, scale, width_px, height_px);
+    w.setFrame_display(target, true);
+    true
+}
+
+/// Cocoa screen-point rectangle `(x, y, width, height)`.
+pub type FrameRect = (f64, f64, f64, f64);
+
+/// Current and clamped centered target window frames in Cocoa screen points `(x, y, w, h)`.
+pub fn resize_endpoints(
+    window: &Window,
+    width_px: u32,
+    height_px: u32,
+) -> Option<(FrameRect, FrameRect)> {
+    let w = ns_window(window)?;
+    let scale = window.scale_factor().max(0.5);
+    let from = w.frame();
+    let to = centered_target_frame(&w, scale, width_px, height_px);
+    Some((
+        (
+            from.origin.x,
+            from.origin.y,
+            from.size.width,
+            from.size.height,
         ),
-        NSSize::new(nw, nh),
-    );
-    // SAFETY: standard AppKit animation API, main thread.
+        (to.origin.x, to.origin.y, to.size.width, to.size.height),
+    ))
+}
+
+/// Set the window frame in Cocoa screen points in one atomic AppKit call (`display: false` so
+/// AppKit does not flush an empty backing store before our OpenGL swap).
+pub fn set_frame(window: &Window, x: f64, y: f64, w: f64, h: f64) {
+    if let Some(win) = ns_window(window) {
+        win.setFrame_display(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), false);
+    }
+}
+
+/// Scoped `CATransaction` with implicit actions disabled so `NSWindow::setFrame` and the
+/// matching OpenGL `update` + `finish` + `flushBuffer` commit together on the same refresh.
+pub struct ResizeTransaction;
+
+pub fn begin_resize_transaction() -> ResizeTransaction {
+    // SAFETY: CATransaction class methods on the main thread (QuartzCore is linked by AppKit).
     unsafe {
-        let duration = w.animationResizeTime(target);
-        let ctx_cls = objc2::class!(NSAnimationContext);
-        let _: () = objc2::msg_send![ctx_cls, beginGrouping];
-        let ctx: *mut AnyObject = objc2::msg_send![ctx_cls, currentContext];
-        let _: () = objc2::msg_send![ctx, setDuration: duration];
-        let animator: *mut AnyObject = objc2::msg_send![&*w, animator];
-        let _: () = objc2::msg_send![animator, setFrame: target, display: true];
-        let _: () = objc2::msg_send![ctx_cls, endGrouping];
-        Some(duration)
+        let cls = objc2::class!(CATransaction);
+        let _: () = objc2::msg_send![cls, begin];
+        let _: () = objc2::msg_send![cls, setDisableActions: true];
+    }
+    ResizeTransaction
+}
+
+impl Drop for ResizeTransaction {
+    fn drop(&mut self) {
+        // SAFETY: paired 1:1 with `begin_resize_transaction` on the main thread.
+        unsafe {
+            let cls = objc2::class!(CATransaction);
+            let _: () = objc2::msg_send![cls, commit];
+            let _: () = objc2::msg_send![cls, flush];
+        }
     }
 }

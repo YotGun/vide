@@ -2,12 +2,12 @@ use crate::ffi::{
     MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
     MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK,
     MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING, MPV_RENDER_PARAM_API_TYPE,
-    MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
-    MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_PARAM_WL_DISPLAY,
-    MPV_RENDER_PARAM_X11_DISPLAY, MPV_RENDER_UPDATE_FRAME, MpvApi, mpv_event_end_file,
-    mpv_event_property, mpv_handle, mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context,
-    mpv_render_param,
+    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_NONE, MPV_FORMAT_STRING,
+    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y,
+    MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+    MPV_RENDER_PARAM_WL_DISPLAY, MPV_RENDER_PARAM_X11_DISPLAY, MPV_RENDER_UPDATE_FRAME, MpvApi,
+    mpv_event_end_file, mpv_event_property, mpv_handle, mpv_opengl_fbo, mpv_opengl_init_params,
+    mpv_render_context, mpv_render_param,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use media_core::{
@@ -286,6 +286,8 @@ impl MpvBackend {
         observe(&api, handle, 13, "audio-codec-name", MPV_FORMAT_STRING);
         observe(&api, handle, 14, "track-list/count", MPV_FORMAT_INT64);
         observe(&api, handle, 15, "chapter-list/count", MPV_FORMAT_INT64);
+        observe(&api, handle, 16, "aid", MPV_FORMAT_NONE);
+        observe(&api, handle, 17, "sid", MPV_FORMAT_NONE);
 
         // Unbounded: only state changes go through it (positions are an atomic), so it stays
         // small, and an end-of-file or error must never be dropped while the UI isn't reading.
@@ -370,6 +372,20 @@ impl MpvBackend {
         let mode = if active { "nonref" } else { "default" };
         let _ = self.set_prop_async("vd-lavc-skiploopfilter", mode);
         let _ = self.set_prop_async("vd-lavc-skipframe", mode);
+    }
+
+    /// The open file was renamed on disk (mpv keeps its handle, so playback continues): point
+    /// the snapshot at the new name. Without this the next snapshot refresh restores the old
+    /// path. No-op if a different file is open by now.
+    pub fn note_renamed(&self, old_path: &Path, new_path: &Path, new_title: &str) {
+        let mut snap = self.snapshot.write();
+        if snap.path.as_deref() != Some(old_path) {
+            return;
+        }
+        snap.path = Some(new_path.to_path_buf());
+        snap.title = new_title.to_string();
+        drop(snap);
+        self.bump_version();
     }
 
     /// Immediately dispatch any coalesced scrub seek once the previous frame finishes decoding,
@@ -690,37 +706,37 @@ impl PlaybackBackend for MpvBackend {
                     Some(i) => self.set_prop_str("aid", &i.to_string())?,
                     None => self.set_prop_str("aid", "no")?,
                 }
-                refresh_tracks(
-                    &self.api,
-                    self.handle.0,
-                    &self.snapshot,
-                    &self.snapshot_version,
-                    &self.event_tx,
-                );
+                // `set_prop_str` is async; optimistically update `selected` now instead of
+                // reading a stale `track-list`. The `aid` property observer reconciles with
+                // mpv once the core thread applies the switch.
+                {
+                    let mut snap = self.snapshot.write();
+                    for t in &mut snap.tracks {
+                        if t.kind == TrackKind::Audio {
+                            t.selected = id == Some(t.id);
+                        }
+                    }
+                }
+                self.bump_version();
             }
             PlaybackCommand::SelectSubtitleTrack(id) => {
                 match id {
                     Some(i) => self.set_prop_str("sid", &i.to_string())?,
                     None => self.set_prop_str("sid", "no")?,
                 }
-                refresh_tracks(
-                    &self.api,
-                    self.handle.0,
-                    &self.snapshot,
-                    &self.snapshot_version,
-                    &self.event_tx,
-                );
+                {
+                    let mut snap = self.snapshot.write();
+                    for t in &mut snap.tracks {
+                        if t.kind == TrackKind::Subtitle {
+                            t.selected = id == Some(t.id);
+                        }
+                    }
+                }
+                self.bump_version();
             }
             PlaybackCommand::AddExternalSubtitle(path) => {
                 let p = path.to_string_lossy();
                 self.run_cmd(&["sub-add", &p, "select"])?;
-                refresh_tracks(
-                    &self.api,
-                    self.handle.0,
-                    &self.snapshot,
-                    &self.snapshot_version,
-                    &self.event_tx,
-                );
             }
             PlaybackCommand::SetSubtitleDelay(secs) => {
                 self.set_prop_f64("sub-delay", secs)?;
@@ -987,6 +1003,21 @@ fn run_event_loop(
                 if ev.data.is_null() {
                     continue;
                 }
+                // `aid` / `sid` are observed with MPV_FORMAT_NONE (null data pointer), so
+                // handle track/chapter refresh notifications before the data-pointer check.
+                match ev.reply_userdata {
+                    14 | 16 | 17 => {
+                        refresh_tracks(&api, handle.0, &snapshot, &snapshot_version, &event_tx);
+                        wake();
+                        continue;
+                    }
+                    15 => {
+                        refresh_chapters(&api, handle.0, &snapshot, &snapshot_version, &event_tx);
+                        wake();
+                        continue;
+                    }
+                    _ => {}
+                }
                 let prop = unsafe { &*(ev.data as *const mpv_event_property) };
                 if prop.data.is_null() {
                     continue;
@@ -1107,8 +1138,6 @@ fn run_event_loop(
                         snapshot_version.fetch_add(1, Ordering::Release);
                         let _ = event_tx.try_send(ev_dec);
                     }
-                    14 => refresh_tracks(&api, handle.0, &snapshot, &snapshot_version, &event_tx),
-                    15 => refresh_chapters(&api, handle.0, &snapshot, &snapshot_version, &event_tx),
                     _ => {}
                 }
             }

@@ -1,6 +1,6 @@
 name = "vide"
 productName = "vide"
-version = "0.3.1"
+version = "0.3.2"
 identifier = "io.github.yotgun.vide"
 publisher = "YotGun"
 homepage = "https://github.com/YotGun/vide"

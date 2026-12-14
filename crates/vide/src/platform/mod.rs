@@ -69,6 +69,163 @@ pub fn set_fullscreen(window: &Window, on: bool) {
     }
 }
 
+/// Window zoom presets (matching MPC-HC's `Alt+\``, `Alt+1`..`Alt+4`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowZoom {
+    /// Scale relative to native video pixels (`0.25`, `0.5`, `1.0`, `2.0`).
+    Percent(f64),
+    /// Fit comfortably inside the current monitor's usable area.
+    AutoFit,
+}
+
+/// Current monitor's usable work area `(x, y, width, height)` in physical pixels
+/// (top-left origin, matching winit's `outer_position` / `monitor.position()`).
+fn monitor_work_area(window: &Window) -> (f64, f64, f64, f64) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if !hmon.is_null() {
+                let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+                    let r = info.rcWork;
+                    let w = (r.right - r.left).max(1) as f64;
+                    let h = (r.bottom - r.top).max(1) as f64;
+                    return (r.left as f64, r.top as f64, w, h);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some((w, h)) = macos::visible_screen_size_px(window) {
+            let pos = window
+                .current_monitor()
+                .map(|m| m.position())
+                .unwrap_or_default();
+            return (pos.x as f64, pos.y as f64, w, h);
+        }
+    }
+    if let Some(m) = window.current_monitor() {
+        let p = m.position();
+        let s = m.size();
+        (
+            p.x as f64,
+            p.y as f64,
+            s.width.max(1) as f64,
+            s.height.max(1) as f64,
+        )
+    } else {
+        (0.0, 0.0, 1920.0, 1080.0)
+    }
+}
+
+/// Target outer top-left position that keeps the window centered on `(from_pos, from_outer)`
+/// while clamping the new `to_outer` frame inside the work area `(wx, wy, ww, wh)`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn clamped_centered_origin(
+    from_pos: (f64, f64),
+    from_outer: (f64, f64),
+    to_outer: (f64, f64),
+    work: (f64, f64, f64, f64),
+) -> (f64, f64) {
+    let cx = from_pos.0 + from_outer.0 / 2.0;
+    let cy = from_pos.1 + from_outer.1 / 2.0;
+    let mut x = cx - to_outer.0 / 2.0;
+    let mut y = cy - to_outer.1 / 2.0;
+    let max_x = work.0 + (work.2 - to_outer.0).max(0.0);
+    let max_y = work.1 + (work.3 - to_outer.1).max(0.0);
+    x = x.clamp(work.0, max_x);
+    y = y.clamp(work.1, max_y);
+    (x, y)
+}
+
+/// Move and resize the window in a single atomic call on Windows (`SetWindowPos` with
+/// `SWP_NOCOPYBITS` so DWM doesn't copy stale pixels from the old origin before OpenGL swaps).
+/// On Linux falls back to winit's size + position requests.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn set_window_frame_atomic(
+    window: &Window,
+    pos: Option<(i32, i32)>,
+    inner_w: u32,
+    inner_h: u32,
+    border: (f64, f64),
+) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+        };
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            let ow = (inner_w as f64 + border.0).round().max(1.0) as i32;
+            let oh = (inner_h as f64 + border.1).round().max(1.0) as i32;
+            let (x, y, flags) = match pos {
+                Some((x, y)) => (x, y, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS),
+                None => (
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                ),
+            };
+            unsafe {
+                SetWindowPos(hwnd, std::ptr::null_mut(), x, y, ow, oh, flags);
+            }
+            return;
+        }
+    }
+    let _ = border;
+    let _ = window.request_inner_size(PhysicalSize::new(inner_w, inner_h));
+    if let Some((x, y)) = pos {
+        window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+    }
+}
+
+/// Immediately resize the window to `target` (physical inner pixels), centered on its current
+/// frame and clamped inside the current monitor's usable work area.
+pub fn set_window_size_centered(window: &Window, target: PhysicalSize<u32>) {
+    #[cfg(target_os = "macos")]
+    {
+        if !macos::set_centered_size(window, target.width, target.height) {
+            let _ = window.request_inner_size(target);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let inner = window.inner_size();
+        let outer = window.outer_size();
+        let border = (
+            outer.width.saturating_sub(inner.width) as f64,
+            outer.height.saturating_sub(inner.height) as f64,
+        );
+        let next_pos = window.outer_position().ok().map(|p| {
+            let work = monitor_work_area(window);
+            let (x, y) = clamped_centered_origin(
+                (p.x as f64, p.y as f64),
+                (outer.width as f64, outer.height as f64),
+                (
+                    target.width as f64 + border.0,
+                    target.height as f64 + border.1,
+                ),
+                work,
+            );
+            (x.round() as i32, y.round() as i32)
+        });
+        set_window_frame_atomic(window, next_pos, target.width, target.height, border);
+    }
+}
+
 /// Resize the windowed app to match the exact video aspect ratio (zero black bars),
 /// keeping it comfortably within the current monitor bounds. With the lock setting off the
 /// window is left exactly as the user sized it.
@@ -83,8 +240,15 @@ pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32, l
         return;
     }
     if let Some(target) = video_fit_size(window, video_w, video_h) {
-        let _ = window.request_inner_size(target);
+        set_window_size_centered(window, target);
     }
+}
+
+/// If the HUD minimum and video aspect cannot both fit, allow letterboxing
+/// instead of pushing the controls off the screen.
+pub fn limit_to_screen(window: &Window, w: u32, h: u32) -> PhysicalSize<u32> {
+    let (_, _, work_w, work_h) = monitor_work_area(window);
+    PhysicalSize::new(w.min(work_w as u32), h.min(work_h as u32))
 }
 
 /// IINA's "remove black bars": crop the current inner size to the video aspect (the window
@@ -111,34 +275,39 @@ pub fn video_crop_size(window: &Window, video_w: u32, video_h: u32) -> Option<Ph
         h = min_h;
         w = h * r;
     }
-    let (tw, th) = (w.round() as u32, h.round() as u32);
+    let PhysicalSize {
+        width: tw,
+        height: th,
+    } = limit_to_screen(window, w.round() as u32, h.round() as u32);
     (cur.width.abs_diff(tw) > 1 || cur.height.abs_diff(th) > 1).then(|| PhysicalSize::new(tw, th))
 }
 
-/// Inner size that fits the video aspect around the current window, or `None` if the window
-/// already matches (within a pixel).
-pub fn video_fit_size(window: &Window, video_w: u32, video_h: u32) -> Option<PhysicalSize<u32>> {
+/// Pure calculation for `video_fit_size`: preserves the current window's visual area so
+/// switching between portrait and landscape videos keeps a consistent footprint.
+fn compute_fit_size(
+    video_w: u32,
+    video_h: u32,
+    cur: (u32, u32),
+    work_w: f64,
+    work_h: f64,
+    scale: f64,
+) -> Option<PhysicalSize<u32>> {
     if video_w == 0 || video_h == 0 {
         return None;
     }
     let ratio = video_w as f64 / video_h as f64;
 
-    let cur = window.inner_size();
-    let scale = window.scale_factor().max(1.0);
-    let monitor_sz = window
-        .current_monitor()
-        .map(|m| m.size())
-        .unwrap_or(PhysicalSize::new(1920, 1080));
-
-    let max_w = (monitor_sz.width as f64 * 0.86).max(640.0 * scale);
-    let max_h = (monitor_sz.height as f64 * 0.84).max(400.0 * scale);
+    let max_w = (work_w * 0.86).max(640.0 * scale).min(work_w);
+    let max_h = (work_h * 0.84).max(400.0 * scale).min(work_h);
     let min_w_bound = 480.0 * scale;
     let min_h_bound = 270.0 * scale;
 
-    // Keep roughly the current window's visual footprint while locking exact aspect ratio
-    let cur_w = (cur.width as f64).max(520.0 * scale);
-    let mut target_w = cur_w;
-    let mut target_h = target_w / ratio;
+    // Preserve visual area (width * height) instead of width alone, so portrait -> landscape
+    // doesn't inherit the portrait video's narrow width and collapse into a tiny strip.
+    let min_area = (520.0 * scale) * (520.0 * scale / (16.0 / 9.0));
+    let area = (cur.0 as f64 * cur.1 as f64).max(min_area);
+    let mut target_w = (area * ratio).sqrt();
+    let mut target_h = (area / ratio).sqrt();
 
     if target_h > max_h {
         target_h = max_h;
@@ -157,51 +326,165 @@ pub fn video_fit_size(window: &Window, video_w: u32, video_h: u32) -> Option<Phy
         target_w = target_h * ratio;
     }
 
-    let tw = target_w.round().max(1.0) as u32;
-    let th = target_h.round().max(1.0) as u32;
-    (cur.width.abs_diff(tw) > 1 || cur.height.abs_diff(th) > 1).then(|| PhysicalSize::new(tw, th))
+    let tw = target_w.min(work_w).round().max(1.0) as u32;
+    let th = target_h.min(work_h).round().max(1.0) as u32;
+    (cur.0.abs_diff(tw) > 1 || cur.1.abs_diff(th) > 1).then(|| PhysicalSize::new(tw, th))
 }
 
-/// Animated resize of the window to a new inner size, keeping its center fixed. Used when the
-/// aspect lock is switched on so the window visibly closes in on the video. (macOS uses
-/// AppKit's own window animation instead: see `macos::animate_to_size`.)
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+/// Inner size that fits the video aspect around the current window, or `None` if the window
+/// already matches (within a pixel).
+pub fn video_fit_size(window: &Window, video_w: u32, video_h: u32) -> Option<PhysicalSize<u32>> {
+    let cur = window.inner_size();
+    let scale = window.scale_factor().max(1.0);
+    let (_, _, work_w, work_h) = monitor_work_area(window);
+    compute_fit_size(
+        video_w,
+        video_h,
+        (cur.width, cur.height),
+        work_w,
+        work_h,
+        scale,
+    )
+}
+
+/// Pure calculation for `video_zoom_size`: computes the target physical inner size for a
+/// window zoom preset, clamped to the work area and the 480x270 logical HUD minimum.
+fn compute_zoom_size(
+    video_w: u32,
+    video_h: u32,
+    work_w: f64,
+    work_h: f64,
+    scale: f64,
+    zoom: WindowZoom,
+) -> Option<PhysicalSize<u32>> {
+    if video_w == 0 || video_h == 0 {
+        return None;
+    }
+    let ratio = video_w as f64 / video_h as f64;
+    let min_w_bound = 480.0 * scale;
+    let min_h_bound = 270.0 * scale;
+
+    let (mut target_w, mut target_h) = match zoom {
+        WindowZoom::Percent(factor) => (video_w as f64 * factor, video_h as f64 * factor),
+        WindowZoom::AutoFit => {
+            // Identical to MPC-HC's `GetZoomAutoFitScale()` (DEF_MIN_AUTOFIT_SCALE_FACTOR = 40%,
+            // DEF_MAX_AUTOFIT_SCALE_FACTOR = 80% of the monitor work area): keep 100% native size
+            // when it falls inside [40%, 80%], scale up to 40% if smaller, down to 80% if larger.
+            let vw = video_w as f64;
+            let vh = video_h as f64;
+            let s_min = ((work_w * 0.40) / vw).min((work_h * 0.40) / vh);
+            let s_max = ((work_w * 0.80) / vw).min((work_h * 0.80) / vh);
+            let s = if s_min > 1.0 {
+                s_min
+            } else if s_max < 1.0 {
+                s_max
+            } else {
+                1.0
+            };
+            (vw * s, vh * s)
+        }
+    };
+
+    if target_h > work_h {
+        target_h = work_h;
+        target_w = target_h * ratio;
+    }
+    if target_w > work_w {
+        target_w = work_w;
+        target_h = target_w / ratio;
+    }
+    if target_w < min_w_bound {
+        target_w = min_w_bound;
+        target_h = target_w / ratio;
+    }
+    if target_h < min_h_bound {
+        target_h = min_h_bound;
+        target_w = target_h * ratio;
+    }
+
+    let tw = target_w.min(work_w).round().max(1.0) as u32;
+    let th = target_h.min(work_h).round().max(1.0) as u32;
+    Some(PhysicalSize::new(tw, th))
+}
+
+/// Target physical inner size for a `WindowZoom` preset on the window's current monitor.
+pub fn video_zoom_size(
+    window: &Window,
+    video_w: u32,
+    video_h: u32,
+    zoom: WindowZoom,
+) -> Option<PhysicalSize<u32>> {
+    let scale = window.scale_factor().max(1.0);
+    let (_, _, work_w, work_h) = monitor_work_area(window);
+    compute_zoom_size(video_w, video_h, work_w, work_h, scale, zoom)
+}
+
+/// Animated resize of the window to a new inner size, keeping its center fixed (clamped to
+/// the monitor work area). Used uniformly on macOS, Windows, and Linux for aspect-lock and
+/// window zoom presets so each step runs atomically inside the VSync-locked render frame.
 pub struct ResizeAnim {
     start: Option<std::time::Instant>,
     target_px: (i32, i32),
-    /// Center and starting size, in physical pixels.
-    center: Option<(f64, f64)>,
+    /// Starting and final outer top-left position (Cocoa points on macOS, physical pixels
+    /// elsewhere; absent on Wayland).
+    pos: Option<((f64, f64), (f64, f64))>,
+    /// Starting and final size (Cocoa points on macOS, physical inner pixels elsewhere).
     from: (f64, f64),
     to: (f64, f64),
-    /// Outer minus inner size (title bar / frame), physical pixels.
+    /// Outer minus inner size (title bar / frame), physical pixels; zero on macOS.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     border: (f64, f64),
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl ResizeAnim {
-    pub const DURATION: std::time::Duration = std::time::Duration::from_millis(280);
+    pub const DURATION: std::time::Duration = std::time::Duration::from_millis(240);
 
     pub fn begin(window: &Window, target: PhysicalSize<u32>) -> Option<Self> {
-        let inner = window.inner_size();
-        let outer = window.outer_size();
-        // Wayland never reports a position; the window then resizes from its anchor.
-        let center = window.outer_position().ok().map(|p| {
-            (
-                p.x as f64 + outer.width as f64 / 2.0,
-                p.y as f64 + outer.height as f64 / 2.0,
-            )
-        });
-        Some(Self {
-            start: None,
-            target_px: (target.width as i32, target.height as i32),
-            center,
-            from: (inner.width as f64, inner.height as f64),
-            to: (target.width as f64, target.height as f64),
-            border: (
+        #[cfg(target_os = "macos")]
+        {
+            let ((fx, fy, fw, fh), (tx, ty, tw, th)) =
+                macos::resize_endpoints(window, target.width, target.height)?;
+            Some(Self {
+                start: None,
+                target_px: (target.width as i32, target.height as i32),
+                pos: Some(((fx, fy), (tx, ty))),
+                from: (fw, fh),
+                to: (tw, th),
+                border: (0.0, 0.0),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let inner = window.inner_size();
+            let outer = window.outer_size();
+            let border = (
                 outer.width.saturating_sub(inner.width) as f64,
                 outer.height.saturating_sub(inner.height) as f64,
-            ),
-        })
+            );
+            // Wayland never reports a position; the window then resizes from its anchor.
+            let pos = window.outer_position().ok().map(|p| {
+                let from_pos = (p.x as f64, p.y as f64);
+                let work = monitor_work_area(window);
+                let to_pos = clamped_centered_origin(
+                    from_pos,
+                    (outer.width as f64, outer.height as f64),
+                    (
+                        target.width as f64 + border.0,
+                        target.height as f64 + border.1,
+                    ),
+                    work,
+                );
+                (from_pos, to_pos)
+            });
+            Some(Self {
+                start: None,
+                target_px: (target.width as i32, target.height as i32),
+                pos,
+                from: (inner.width as f64, inner.height as f64),
+                to: (target.width as f64, target.height as f64),
+                border,
+            })
+        }
     }
 
     /// Final inner size in physical pixels.
@@ -228,12 +511,33 @@ impl ResizeAnim {
         let e = t * t * (3.0 - 2.0 * t);
         let w = self.from.0 + (self.to.0 - self.from.0) * e;
         let h = self.from.1 + (self.to.1 - self.from.1) * e;
-        let _ = window.request_inner_size(PhysicalSize::new(w.round() as u32, h.round() as u32));
-        if let Some((cx, cy)) = self.center {
-            window.set_outer_position(winit::dpi::PhysicalPosition::new(
-                (cx - (w + self.border.0) / 2.0).round() as i32,
-                (cy - (h + self.border.1) / 2.0).round() as i32,
-            ));
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(((fx, fy), (tx, ty))) = self.pos {
+                macos::set_frame(
+                    window,
+                    (fx + (tx - fx) * e).round(),
+                    (fy + (ty - fy) * e).round(),
+                    w.round().max(1.0),
+                    h.round().max(1.0),
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let pos = self.pos.map(|((fx, fy), (tx, ty))| {
+                (
+                    (fx + (tx - fx) * e).round() as i32,
+                    (fy + (ty - fy) * e).round() as i32,
+                )
+            });
+            set_window_frame_atomic(
+                window,
+                pos,
+                w.round().max(1.0) as u32,
+                h.round().max(1.0) as u32,
+                self.border,
+            );
         }
         t >= 1.0
     }
@@ -316,9 +620,14 @@ unsafe extern "system" fn aspect_ratio_wndproc(
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT,
-        WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+        CallWindowProcW, MNC_CLOSE, WM_MENUCHAR, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+        WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
     };
+
+    // Borderless window has no menu bar; suppress Windows' default exclamation beep on Alt+key.
+    if msg == WM_MENUCHAR {
+        return (MNC_CLOSE << 16) as windows_sys::Win32::Foundation::LRESULT;
+    }
 
     if msg == WM_SIZING && lparam != 0 {
         let ratio = f64::from_bits(LOCKED_ASPECT_BITS.load(Ordering::Acquire));
@@ -572,4 +881,82 @@ fn file_uri(path: &Path) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portrait_to_landscape_preserves_visual_area() {
+        // Portrait 9:16 window (510x907) switching to landscape 16:9 on a 1920x1080 work area.
+        let next = compute_fit_size(1920, 1080, (510, 907), 1920.0, 1080.0, 1.0).unwrap();
+        assert_eq!((next.width, next.height), (907, 510));
+
+        // Symmetric round-trip back to portrait 9:16 restores the original window size.
+        let back =
+            compute_fit_size(1080, 1920, (next.width, next.height), 1920.0, 1080.0, 1.0).unwrap();
+        assert_eq!((back.width, back.height), (510, 907));
+    }
+
+    #[test]
+    fn zoom_presets_scale_native_pixels_and_clamp() {
+        // 1920x1080 video on a 2560x1400 work area at 1x scale.
+        let z25 =
+            compute_zoom_size(1920, 1080, 2560.0, 1400.0, 1.0, WindowZoom::Percent(0.25)).unwrap();
+        let z50 =
+            compute_zoom_size(1920, 1080, 2560.0, 1400.0, 1.0, WindowZoom::Percent(0.5)).unwrap();
+        let z100 =
+            compute_zoom_size(1920, 1080, 2560.0, 1400.0, 1.0, WindowZoom::Percent(1.0)).unwrap();
+        let z200 =
+            compute_zoom_size(1920, 1080, 2560.0, 1400.0, 1.0, WindowZoom::Percent(2.0)).unwrap();
+        let fit = compute_zoom_size(1920, 1080, 2560.0, 1400.0, 1.0, WindowZoom::AutoFit).unwrap();
+
+        assert_eq!((z25.width, z25.height), (480, 270));
+        assert_eq!((z50.width, z50.height), (960, 540));
+        assert_eq!((z100.width, z100.height), (1920, 1080));
+        // 200% (3840x2160) clamps to work height 1400 while preserving 16:9.
+        assert_eq!((z200.width, z200.height), (2489, 1400));
+        // MPC-HC AutoFit (40%-80% work area): 1920x1080 is inside [40%, 80%] of 2560x1400, so
+        // it stays at 100% native pixels; a 4K video scales down to 80% height (1991x1120); a
+        // tiny 360p video scales up to 40% height (996x560).
+        assert_eq!((fit.width, fit.height), (1920, 1080));
+        let fit_4k =
+            compute_zoom_size(3840, 2160, 2560.0, 1400.0, 1.0, WindowZoom::AutoFit).unwrap();
+        assert_eq!((fit_4k.width, fit_4k.height), (1991, 1120));
+        let fit_small =
+            compute_zoom_size(640, 360, 2560.0, 1400.0, 1.0, WindowZoom::AutoFit).unwrap();
+        assert_eq!((fit_small.width, fit_small.height), (996, 560));
+    }
+
+    #[test]
+    fn portrait_minimum_keeps_controls_on_short_screens() {
+        let zoom = compute_zoom_size(1080, 1920, 1366.0, 728.0, 1.0, WindowZoom::AutoFit).unwrap();
+        let fit = compute_fit_size(1080, 1920, (960, 540), 1366.0, 728.0, 1.0).unwrap();
+        assert_eq!((zoom.width, zoom.height), (480, 728));
+        assert_eq!(fit, zoom);
+    }
+
+    #[test]
+    fn zoom_respects_logical_minimum_on_hidpi() {
+        // 1280x720 at 25% would be 320x180, which must clamp up to 480x270 * scale.
+        let z25 =
+            compute_zoom_size(1280, 720, 3024.0, 1800.0, 2.0, WindowZoom::Percent(0.25)).unwrap();
+        assert_eq!((z25.width, z25.height), (960, 540));
+    }
+
+    #[test]
+    fn clamped_centered_origin_keeps_growing_window_on_screen() {
+        // Portrait window near the right edge growing into a wide landscape window.
+        let (x, y) = clamped_centered_origin(
+            (1350.0, 100.0),
+            (510.0, 907.0),
+            (907.0, 510.0),
+            (0.0, 0.0, 1920.0, 1040.0),
+        );
+        assert!(x >= 0.0 && x + 907.0 <= 1920.0);
+        assert!(y >= 0.0 && y + 510.0 <= 1040.0);
+        // Right edge clamped cleanly to 1920.
+        assert!((x - (1920.0 - 907.0)).abs() < 0.01);
+    }
 }

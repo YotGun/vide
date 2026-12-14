@@ -89,13 +89,7 @@ const SCRUBBER_EPS: f32 = 0.00025;
 
 /// Frame-rate-independent exponential ease-out for scrubbers, trim handles, and progress bars.
 /// Keeps requesting repaints until settled within `SCRUBBER_EPS`, then snaps cleanly to idle.
-fn smooth_scrubber(
-    ctx: &egui::Context,
-    id: Id,
-    target: f32,
-    tau_secs: f32,
-    reset: bool,
-) -> f32 {
+fn smooth_scrubber(ctx: &egui::Context, id: Id, target: f32, tau_secs: f32, reset: bool) -> f32 {
     let prev = ctx.data(|d| d.get_temp::<f32>(id));
     let next = match prev {
         Some(cur) if !reset => {
@@ -688,7 +682,12 @@ fn landing_content(
         }
     });
 
-    painter.rect_stroke(panel, 0.0, Stroke::new(1.0_f32, LINE_SOLID), StrokeKind::Inside);
+    painter.rect_stroke(
+        panel,
+        0.0,
+        Stroke::new(1.0_f32, LINE_SOLID),
+        StrokeKind::Inside,
+    );
     action
 }
 
@@ -1272,9 +1271,97 @@ fn playback_speed_badge_x(inner_x1: f32, audio_only: bool) -> f32 {
     inner_x1 + 5.0 - icons - 12.0 - SPEED_BADGE_W
 }
 
+/// Responsive layout for Playback bar row 3: keeps transport dead-center on normal windows,
+/// and smoothly slides it into the available space between the volume slider and right-hand
+/// utility cluster on narrow windows so controls never overlap (down to 480 px and below).
+fn playback_row3_layout(
+    inner_x0: f32,
+    inner_x1: f32,
+    bar_w: f32,
+    audio_only: bool,
+) -> (f32, f32, f32) {
+    let right_start = playback_speed_badge_x(inner_x1, audio_only);
+    let vol_btn_right = inner_x0 - 5.0 + H_BAR_BTN;
+    let mut vol_w = (bar_w * 0.10).clamp(60.0, 112.0);
+    let mut step_dx = 39.0_f32;
+    let gap = 10.0_f32;
+
+    let avail = |vw: f32| right_start - (vol_btn_right + 6.0 + vw);
+    let needed = |dx: f32| (dx + H_BAR_BTN * 0.5) * 2.0 + gap * 2.0;
+    if avail(vol_w) < needed(step_dx) {
+        let deficit = needed(step_dx) - avail(vol_w);
+        vol_w = (vol_w - deficit).max(36.0);
+    }
+    if avail(vol_w) < needed(step_dx) {
+        let deficit = needed(step_dx) - avail(vol_w);
+        step_dx = (step_dx - deficit * 0.5).max(31.0);
+    }
+
+    let left_end = vol_btn_right + 6.0 + vol_w;
+    let half = step_dx + H_BAR_BTN * 0.5;
+    let min_cx = left_end + gap + half;
+    let max_cx = right_start - gap - half;
+    let cx = if min_cx <= max_cx {
+        ((inner_x0 + inner_x1) * 0.5).clamp(min_cx, max_cx)
+    } else {
+        (left_end + right_start) * 0.5
+    };
+    (vol_w, cx, step_dx)
+}
+
+struct TrimRow3Layout {
+    in_w: f32,
+    out_w: f32,
+    in_out_gap: f32,
+    transport_cx: f32,
+    step_dx: f32,
+    speed_x: f32,
+    done_w: f32,
+    export_w: f32,
+}
+
+/// Responsive layout for Trim bar row 3: keeps exact full dimensions at `inner_w >= 460 px`,
+/// and smoothly compacts button widths + clamps transport center so nothing overlaps at 480 px.
+fn trim_row3_layout(inner_x0: f32, inner_x1: f32) -> TrimRow3Layout {
+    let inner_w = (inner_x1 - inner_x0).max(0.0);
+    let t = ((inner_w - 410.0) / 50.0).clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
+
+    let in_w = lerp(56.0, TRIM_IN_W);
+    let out_w = lerp(62.0, TRIM_OUT_W);
+    let in_out_gap = lerp(4.0, 6.0);
+    let done_w = lerp(44.0, TRIM_DONE_W);
+    let export_w = lerp(56.0, TRIM_EXPORT_W);
+    let speed_gap = lerp(6.0, TRIM_SPEED_GAP);
+    let step_dx = lerp(34.0, 39.0);
+
+    let speed_x = inner_x1 - (export_w + TRIM_BTN_GAP + done_w + speed_gap + SPEED_BADGE_W);
+    let left_end = inner_x0 + in_w + in_out_gap + out_w;
+    let half = step_dx + H_BAR_BTN * 0.5;
+    let gap = 8.0_f32;
+    let min_cx = left_end + gap + half;
+    let max_cx = speed_x - gap - half;
+    let transport_cx = if min_cx <= max_cx {
+        ((inner_x0 + inner_x1) * 0.5).clamp(min_cx, max_cx)
+    } else {
+        (left_end + speed_x) * 0.5
+    };
+
+    TrimRow3Layout {
+        in_w,
+        out_w,
+        in_out_gap,
+        transport_cx,
+        step_dx,
+        speed_x,
+        done_w,
+        export_w,
+    }
+}
+
 /// EXPORT, DONE, hairline, then the same badge, packed from the trim bar's right edge.
-fn trim_speed_badge_x(inner_x1: f32) -> f32 {
-    inner_x1 - (TRIM_EXPORT_W + TRIM_BTN_GAP + TRIM_DONE_W + TRIM_SPEED_GAP + SPEED_BADGE_W)
+fn trim_speed_badge_x(inner_x0: f32, inner_x1: f32) -> f32 {
+    trim_row3_layout(inner_x0, inner_x1).speed_x
 }
 
 fn draw_speed_badge(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: f32) {
@@ -1438,7 +1525,11 @@ fn split_playback_title(title: &str) -> (&str, &str) {
 }
 
 /// Only shorten the painted label. The rename editor reads the original path.
-fn playback_title(painter: &egui::Painter, title: &str, max_width: f32) -> std::sync::Arc<egui::Galley> {
+fn playback_title(
+    painter: &egui::Painter,
+    title: &str,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
     let layout = |text| painter.layout_no_wrap(text, mono(T_CONTROL), INK_PRIMARY);
     let full = layout(title.to_owned());
     if full.size().x <= max_width {
@@ -1484,11 +1575,16 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let draw_suffix = |x: f32| {
         if ext_w > 0.0 {
             let clip = Rect::from_min_size(pos2(x, meta_row.top()), vec2(ext_w, meta_row.height()));
-            painter.with_clip_rect(clip).galley_with_override_text_color(
-                pos2(x + EXTENSION_GAP, meta_row.center().y - suffix.size().y * 0.5),
-                suffix.clone(),
-                with_alpha(INK_FAINT, alpha),
-            );
+            painter
+                .with_clip_rect(clip)
+                .galley_with_override_text_color(
+                    pos2(
+                        x + EXTENSION_GAP,
+                        meta_row.center().y - suffix.size().y * 0.5,
+                    ),
+                    suffix.clone(),
+                    with_alpha(INK_FAINT, alpha),
+                );
         }
     };
     let label_width = ((inner_w * 0.5).min(300.0).min(max_title_w) - ext_w).max(80.0);
@@ -1545,11 +1641,13 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
                 meta_row.min.x + 6.0 * ta,
                 meta_row.center().y - galley.size().y * 0.5,
             );
-            painter.with_clip_rect(title_clip).galley_with_override_text_color(
-                pos,
-                galley.clone(),
-                with_alpha(INK_PRIMARY, alpha),
-            );
+            painter
+                .with_clip_rect(title_clip)
+                .galley_with_override_text_color(
+                    pos,
+                    galley.clone(),
+                    with_alpha(INK_PRIMARY, alpha),
+                );
         }
 
         painter.rect_stroke(
@@ -1660,10 +1758,11 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let cy = ctrl_row.center().y;
 
     // --- Center transport ---
-    let cx = ctrl_row.center().x;
+    let (vol_w, cx, step_dx) =
+        playback_row3_layout(inner_x0, inner_x1, bar_rect.width(), state.is_audio_only());
     let play_rect = Rect::from_center_size(pos2(cx, cy), vec2(34.0, H_BAR_BTN));
-    let back_rect = Rect::from_center_size(pos2(cx - 39.0, cy), vec2(H_BAR_BTN, H_BAR_BTN));
-    let fwd_rect = Rect::from_center_size(pos2(cx + 39.0, cy), vec2(H_BAR_BTN, H_BAR_BTN));
+    let back_rect = Rect::from_center_size(pos2(cx - step_dx, cy), vec2(H_BAR_BTN, H_BAR_BTN));
+    let fwd_rect = Rect::from_center_size(pos2(cx + step_dx, cy), vec2(H_BAR_BTN, H_BAR_BTN));
 
     let skip_secs = state.settings.skip_interval_secs.max(1);
     let back_resp = flat_icon_btn(ui, back_rect, "osc_back", alpha, false, |p, c, col| {
@@ -1716,7 +1815,14 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         vec2(H_BAR_BTN, H_BAR_BTN),
     );
     let mute_resp = flat_icon_btn(ui, vol_btn_rect, "osc_mute", alpha, false, |p, c, col| {
-        icons::paint_volume(p, c, 16.0, state.snapshot.muted, state.volume_percent(), col);
+        icons::paint_volume(
+            p,
+            c,
+            16.0,
+            state.snapshot.muted,
+            state.volume_percent(),
+            col,
+        );
     });
     artcraft_hover_tip(
         &ctx,
@@ -1733,7 +1839,6 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         state.send_cmd(PlaybackCommand::SetMute(next));
     }
 
-    let vol_w = (bar_rect.width() * 0.10).clamp(60.0, 112.0);
     let vol_track =
         Rect::from_min_size(pos2(vol_btn_rect.max.x + 6.0, cy - 10.0), vec2(vol_w, 20.0));
     let vol_resp = ui.interact(
@@ -2041,11 +2146,8 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
     }
 
     let hovered = resp.hovered() || resp.dragged() || state.scrubbing_seek;
-    let ht = ease_hover(ctx.animate_bool_with_time(
-        Id::new("osc_seek_ht"),
-        hovered,
-        HOVER_ANIM_SECS,
-    ));
+    let ht =
+        ease_hover(ctx.animate_bool_with_time(Id::new("osc_seek_ht"), hovered, HOVER_ANIM_SECS));
     let disp_frac = smooth_scrubber(
         &ctx,
         Id::new("timeline_playhead_anim"),
@@ -2097,15 +2199,10 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
 
     let tip_x_id = Id::new("osc_seek_tip_x");
     let show_tip = resp.hovered() || state.scrubbing_seek;
-    if show_tip
-        && let Some(hp) = resp
-            .hover_pos()
-            .or_else(|| resp.interact_pointer_pos())
-    {
+    if show_tip && let Some(hp) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
         ctx.data_mut(|d| d.insert_temp(tip_x_id, hp.x));
     }
-    let tip_raw =
-        ctx.animate_bool_with_time(Id::new("osc_seek_tip_a"), show_tip, HOVER_ANIM_SECS);
+    let tip_raw = ctx.animate_bool_with_time(Id::new("osc_seek_tip_a"), show_tip, HOVER_ANIM_SECS);
     let tip_a = ease_hover(tip_raw) * alpha;
     if tip_a > 0.01
         && let Some(hx) = ctx.data(|d| d.get_temp::<f32>(tip_x_id))
@@ -2248,28 +2345,31 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     let ctx = ui.ctx().clone();
     let row3 = Rect::from_min_size(pos2(inner_x0, row2.max.y + S_MD), vec2(inner_w, H_BAR_BTN));
     let cy = row3.center().y;
-    let cx = row3.center().x;
+    let layout = trim_row3_layout(inner_x0, inner_x1);
+    let cx = layout.transport_cx;
     let marks_ready = state.current_index.is_some();
     let is_playing = state.snapshot.state == PlaybackState::Playing;
 
-    let in_rect = Rect::from_min_size(row3.min, vec2(TRIM_IN_W, H_BAR_BTN));
+    let in_rect = Rect::from_min_size(row3.min, vec2(layout.in_w, H_BAR_BTN));
     let out_rect = Rect::from_min_size(
-        pos2(in_rect.max.x + 6.0, row3.min.y),
-        vec2(TRIM_OUT_W, H_BAR_BTN),
+        pos2(in_rect.max.x + layout.in_out_gap, row3.min.y),
+        vec2(layout.out_w, H_BAR_BTN),
     );
     let play_rect = Rect::from_center_size(pos2(cx, cy), vec2(34.0, H_BAR_BTN));
-    let back_rect = Rect::from_center_size(pos2(cx - 39.0, cy), vec2(H_BAR_BTN, H_BAR_BTN));
-    let fwd_rect = Rect::from_center_size(pos2(cx + 39.0, cy), vec2(H_BAR_BTN, H_BAR_BTN));
+    let back_rect =
+        Rect::from_center_size(pos2(cx - layout.step_dx, cy), vec2(H_BAR_BTN, H_BAR_BTN));
+    let fwd_rect =
+        Rect::from_center_size(pos2(cx + layout.step_dx, cy), vec2(H_BAR_BTN, H_BAR_BTN));
     let export_rect = Rect::from_min_size(
-        pos2(row3.max.x - TRIM_EXPORT_W, row3.min.y),
-        vec2(TRIM_EXPORT_W, H_BAR_BTN),
+        pos2(row3.max.x - layout.export_w, row3.min.y),
+        vec2(layout.export_w, H_BAR_BTN),
     );
     let done_rect = Rect::from_min_size(
-        pos2(export_rect.min.x - TRIM_BTN_GAP - TRIM_DONE_W, row3.min.y),
-        vec2(TRIM_DONE_W, H_BAR_BTN),
+        pos2(export_rect.min.x - TRIM_BTN_GAP - layout.done_w, row3.min.y),
+        vec2(layout.done_w, H_BAR_BTN),
     );
     let speed_rect = Rect::from_min_size(
-        pos2(trim_speed_badge_x(inner_x1), row3.min.y),
+        pos2(layout.speed_x, row3.min.y),
         vec2(SPEED_BADGE_W, H_BAR_BTN),
     );
 
@@ -2817,10 +2917,12 @@ fn draw_active_popover(
     let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
     let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
     let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * state.trim_anim;
+    let bar_left = screen.center().x - bar_w * 0.5;
     let bar_right = screen.center().x + bar_w * 0.5;
+    let inner_x0 = bar_left + 18.0;
     let inner_x1 = bar_right - 18.0;
     let badge_x = if state.trim_anim > 0.5 {
-        trim_speed_badge_x(inner_x1)
+        trim_speed_badge_x(inner_x0, inner_x1)
     } else {
         playback_speed_badge_x(inner_x1, state.is_audio_only())
     };
@@ -3854,13 +3956,8 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                             None => (0.0, "PREPARING…".into()),
                         };
                         ctx.data_mut(|d| d.insert_temp(prog_label_id, label.clone()));
-                        let disp = smooth_scrubber(
-                            ctx,
-                            prog_anim_id,
-                            frac.clamp(0.0, 1.0),
-                            0.065,
-                            false,
-                        );
+                        let disp =
+                            smooth_scrubber(ctx, prog_anim_id, frac.clamp(0.0, 1.0), 0.065, false);
                         (disp, label)
                     } else {
                         let disp = ctx.data(|d| d.get_temp::<f32>(prog_anim_id)).unwrap_or(0.0);
@@ -4890,7 +4987,10 @@ mod landing_tests {
         for _ in 0..5 {
             t += 1.0 / 60.0;
             let cur = run_step(&ctx, t, 0.9, false);
-            assert!(cur > prev && cur < 0.9, "expected glide between {prev} and 0.9, got {cur}");
+            assert!(
+                cur > prev && cur < 0.9,
+                "expected glide between {prev} and 0.9, got {cur}"
+            );
             prev = cur;
         }
 
@@ -4994,9 +5094,9 @@ mod landing_tests {
             .expect("full-screen backdrop shape");
         let modal_idx = shapes
             .iter()
-            .position(|s| {
-                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "EXPORT CLIP")
-            })
+            .position(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "EXPORT CLIP"),
+            )
             .expect("export modal title shape");
         assert!(
             bar_idx < backdrop_idx,
@@ -5205,8 +5305,7 @@ mod landing_tests {
                         egui::Area::new(Id::new("trim_test_area"))
                             .fixed_pos(track.min)
                             .show(ctx, |ui| {
-                                let (r, _) =
-                                    ui.allocate_exact_size(track.size(), Sense::hover());
+                                let (r, _) = ui.allocate_exact_size(track.size(), Sense::hover());
                                 draw_artcraft_trim_timeline(ui, state, r);
                             });
                     },
@@ -5280,5 +5379,45 @@ mod landing_tests {
             "playhead jumped on release: before={mid_pos}, after={}",
             state.playhead_position_secs()
         );
+    }
+
+    #[test]
+    fn transport_controls_never_overlap_at_minimum_window_width() {
+        for win_w in [480.0_f32, 520.0, 640.0, 1280.0] {
+            let margin_x = (win_w * 0.035).clamp(14.0, 48.0);
+            let bar_w = (win_w - margin_x * 2.0).clamp(360.0, 1440.0);
+            let inner_x0 = 18.0;
+            let inner_x1 = bar_w - 18.0;
+
+            // Playback bar: volume slider < back button, fwd button < speed badge.
+            let (vol_w, cx, step_dx) = playback_row3_layout(inner_x0, inner_x1, bar_w, false);
+            let vol_max_x = inner_x0 - 5.0 + H_BAR_BTN + 6.0 + vol_w;
+            let back_min_x = cx - step_dx - H_BAR_BTN * 0.5;
+            let fwd_max_x = cx + step_dx + H_BAR_BTN * 0.5;
+            let spd_min_x = playback_speed_badge_x(inner_x1, false);
+            assert!(
+                vol_max_x + 4.0 <= back_min_x,
+                "playback left/center overlap at {win_w}px: vol={vol_max_x}, back={back_min_x}"
+            );
+            assert!(
+                fwd_max_x + 4.0 <= spd_min_x,
+                "playback center/right overlap at {win_w}px: fwd={fwd_max_x}, spd={spd_min_x}"
+            );
+
+            // Trim bar: SET OUT < prev frame, next frame < speed badge.
+            let trim = trim_row3_layout(inner_x0, inner_x1);
+            let out_max_x = inner_x0 + trim.in_w + trim.in_out_gap + trim.out_w;
+            let t_back_min = trim.transport_cx - trim.step_dx - H_BAR_BTN * 0.5;
+            let t_fwd_max = trim.transport_cx + trim.step_dx + H_BAR_BTN * 0.5;
+            assert!(
+                out_max_x + 4.0 <= t_back_min,
+                "trim left/center overlap at {win_w}px: out={out_max_x}, back={t_back_min}"
+            );
+            assert!(
+                t_fwd_max + 4.0 <= trim.speed_x,
+                "trim center/right overlap at {win_w}px: fwd={t_fwd_max}, spd={}",
+                trim.speed_x
+            );
+        }
     }
 }
