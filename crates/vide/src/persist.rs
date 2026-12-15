@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use crossbeam_channel::{Sender, bounded, unbounded};
 use media_core::{FileFingerprint, FrameIndex};
-use media_library::{AppSettings, MediaLibrary, SavedPlaybackPosition};
+use media_library::{AppSettings, MediaLibrary, SavedPlaybackPosition, SavedWindowPlacement};
 
 enum Job {
     Recent(PathBuf),
     ClearRecent,
     Position(PathBuf, SavedPlaybackPosition),
     Settings(AppSettings),
+    WindowPlacement(SavedWindowPlacement),
     Encoders(Vec<String>),
     FrameIndex(PathBuf, FileFingerprint, Box<FrameIndex>),
     ExportRecord {
@@ -67,6 +68,7 @@ impl Persist {
                         Job::ClearRecent => lib.clear_recent_files(),
                         Job::Position(p, pos) => lib.save_position(&p, &pos),
                         Job::Settings(s) => lib.save_settings(&s),
+                        Job::WindowPlacement(p) => lib.save_window_placement(p),
                         Job::Encoders(e) => lib.save_cached_encoders(&e),
                         Job::FrameIndex(p, fp, idx) => lib.cache_frame_index(&p, fp, &idx),
                         Job::ExportRecord {
@@ -107,6 +109,10 @@ impl Persist {
 
     pub fn save_settings(&self, settings: AppSettings) {
         self.send(Job::Settings(settings));
+    }
+
+    pub fn save_window_placement(&self, placement: SavedWindowPlacement) {
+        self.send(Job::WindowPlacement(placement));
     }
 
     pub fn save_encoders(&self, encoders: Vec<String>) {

@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+use media_library::SavedWindowPlacement;
 use std::path::Path;
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
@@ -15,6 +16,54 @@ pub const NATIVE_DECORATIONS: bool = cfg!(not(windows));
 static LOCKED_ASPECT_BITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+/// Linux: the latest resize vide itself requested (when, and the inner size if known).
+/// X11/Wayland apply size, maximize, and fullscreen requests asynchronously, so they come back
+/// as `Resized` events after the call returns; this tells those apart from a user's border drag.
+#[cfg(all(unix, not(target_os = "macos")))]
+static PROGRAMMATIC_RESIZE: std::sync::Mutex<Option<(std::time::Instant, Option<(u32, u32)>)>> =
+    std::sync::Mutex::new(None);
+
+/// Any `Resized` this soon after a programmatic request is attributed to it.
+#[cfg(all(unix, not(target_os = "macos")))]
+const PROGRAMMATIC_RESIZE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+/// A late `Resized` landing exactly on the requested size is still attributed to it.
+#[cfg(all(unix, not(target_os = "macos")))]
+const PROGRAMMATIC_RESIZE_EXACT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Record that vide just asked the window manager for a new window size (`Some`) or a
+/// maximize/fullscreen change of unknown resulting size (`None`). No-op off Linux, where
+/// such resizes are synchronous.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(unused_variables))]
+pub fn note_programmatic_resize(size: Option<(u32, u32)>) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Ok(mut g) = PROGRAMMATIC_RESIZE.lock() {
+        *g = Some((std::time::Instant::now(), size));
+    }
+}
+
+/// Whether a `Resized` to `size` is the window manager applying a resize vide requested,
+/// rather than the user dragging a window border. Always `false` off Linux.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(unused_variables))]
+pub fn is_programmatic_resize(size: (u32, u32)) -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Ok(mut g) = PROGRAMMATIC_RESIZE.lock()
+        && let Some((at, target)) = *g
+    {
+        let age = at.elapsed();
+        let exact = target.is_some_and(|(w, h)| w.abs_diff(size.0) <= 1 && h.abs_diff(size.1) <= 1);
+        if exact && age <= PROGRAMMATIC_RESIZE_EXACT {
+            // The requested size has landed; only the short grace window remains.
+            *g = Some((at, None));
+            return true;
+        }
+        if age <= PROGRAMMATIC_RESIZE_GRACE {
+            return true;
+        }
+        *g = None;
+    }
+    false
+}
 
 /// Set or clear the window's locked aspect ratio (width / height).
 pub fn set_locked_aspect_ratio(ratio: Option<f64>) {
@@ -65,6 +114,7 @@ pub fn set_fullscreen(window: &Window, on: bool) {
     #[cfg(not(target_os = "macos"))]
     {
         use winit::window::Fullscreen;
+        note_programmatic_resize(None);
         window.set_fullscreen(on.then(|| Fullscreen::Borderless(window.current_monitor())));
     }
 }
@@ -197,6 +247,7 @@ fn set_window_frame_atomic(
         }
     }
     let _ = border;
+    note_programmatic_resize(Some((inner_w, inner_h)));
     let _ = window.request_inner_size(PhysicalSize::new(inner_w, inner_h));
     if let Some((x, y)) = pos {
         window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
@@ -834,6 +885,7 @@ pub fn sync_win_maximized(window: &Window, maximized: bool) {
     }
     #[cfg(not(windows))]
     {
+        note_programmatic_resize(None);
         window.set_maximized(maximized);
     }
 }
@@ -860,6 +912,322 @@ pub fn bring_to_foreground(window: &Window) {
     }
     window.set_minimized(false);
     window.focus_window();
+}
+
+/// Minimum plausible saved window dimensions (rejects degenerate/minimized rects).
+#[cfg(not(target_os = "macos"))]
+const MIN_SAVED_WINDOW_W: u32 = 200;
+#[cfg(not(target_os = "macos"))]
+const MIN_SAVED_WINDOW_H: u32 = 150;
+
+/// Clamp a saved Linux window placement against the currently connected monitors `(x, y, w, h)`
+/// in physical pixels so a disconnected display can never strand the window off-screen.
+/// On Wayland (`x`/`y` are `None`), only the dimensions are bounded; coordinates stay `None`.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn clamp_placement_to_monitors(
+    saved: SavedWindowPlacement,
+    monitors: &[(i32, i32, u32, u32)],
+) -> (Option<(i32, i32)>, u32, u32) {
+    let min_w = 540_u32;
+    let min_h = 340_u32;
+    if monitors.is_empty() {
+        return (
+            saved.x.zip(saved.y),
+            saved.width.max(min_w),
+            saved.height.max(min_h),
+        );
+    }
+
+    let Some((x, y)) = saved.x.zip(saved.y) else {
+        let (max_w, max_h) = monitors
+            .iter()
+            .max_by_key(|&&(_, _, w, h)| u64::from(w) * u64::from(h))
+            .map(|&(_, _, w, h)| (w, h))
+            .unwrap_or((1920, 1080));
+        let w = saved.width.clamp(min_w.min(max_w), max_w.max(1));
+        let h = saved.height.clamp(min_h.min(max_h), max_h.max(1));
+        return (None, w, h);
+    };
+
+    let rx1 = i64::from(x);
+    let ry1 = i64::from(y);
+    let rx2 = rx1 + i64::from(saved.width);
+    let ry2 = ry1 + i64::from(saved.height);
+    let rcx = (rx1 + rx2) / 2;
+    let rcy = (ry1 + ry2) / 2;
+
+    // Prefer the monitor with the largest overlap; if none overlap (e.g. unplugged monitor),
+    // pick the closest connected monitor by center distance.
+    let target = monitors
+        .iter()
+        .copied()
+        .max_by_key(|&(mx, my, mw, mh)| {
+            let mx1 = i64::from(mx);
+            let my1 = i64::from(my);
+            let mx2 = mx1 + i64::from(mw);
+            let my2 = my1 + i64::from(mh);
+            let ix = (rx2.min(mx2) - rx1.max(mx1)).max(0);
+            let iy = (ry2.min(my2) - ry1.max(my1)).max(0);
+            let overlap = ix * iy;
+            let mcx = (mx1 + mx2) / 2;
+            let mcy = (my1 + my2) / 2;
+            let dist_sq = (rcx - mcx).saturating_pow(2) + (rcy - mcy).saturating_pow(2);
+            (overlap, std::cmp::Reverse(dist_sq))
+        })
+        .unwrap();
+
+    let (mx, my, mw, mh) = target;
+    let w = saved.width.clamp(min_w.min(mw), mw.max(1));
+    let h = saved.height.clamp(min_h.min(mh), mh.max(1));
+    let max_x = mx.saturating_add(mw.saturating_sub(w) as i32);
+    let max_y = my.saturating_add(mh.saturating_sub(h) as i32);
+    let cx = x.clamp(mx, max_x.max(mx));
+    let cy = y.clamp(my, max_y.max(my));
+    (Some((cx, cy)), w, h)
+}
+
+/// The window's actual outer rect (`GetWindowRect`, screen coordinates) converted to the
+/// workspace coordinates `WINDOWPLACEMENT` uses: screen coordinates offset by how far the
+/// monitor's work area is inset from the monitor (a taskbar docked left or top).
+#[cfg(windows)]
+fn win32_window_rect_in_workspace_coords(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Option<windows_sys::Win32::Foundation::RECT> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(hwnd, &mut r) } == 0 || r.right <= r.left || r.bottom <= r.top {
+        return None;
+    }
+    let hmon = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_null() {
+        return None;
+    }
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(hmon, &mut info) } == 0 {
+        return None;
+    }
+    let dx = info.rcMonitor.left - info.rcWork.left;
+    let dy = info.rcMonitor.top - info.rcWork.top;
+    Some(RECT {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    })
+}
+
+/// Capture the window's current placement for persistence on Windows and Linux.
+///
+/// - **Windows:** queries `GetWindowPlacement` for the show state. Maximized windows save the
+///   un-maximized `rcNormalPosition`; normal (including snapped) windows save their actual
+///   rect; minimized windows keep `prev`'s rect. All in workspace coordinates.
+/// - **macOS:** persists natively via `macos::save_window_frame` (`NSWindow` `UserDefaults`);
+///   returns `None`.
+/// - **Linux:** records `outer_position()` (X11; `None` on Wayland) and `inner_size()`,
+///   preserving `prev`'s un-maximized rect while maximized.
+pub fn capture_window_placement(
+    window: &Window,
+    prev: Option<SavedWindowPlacement>,
+) -> Option<SavedWindowPlacement> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT,
+            WPF_RESTORETOMAXIMIZED,
+        };
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return None;
+        };
+        let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+        let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) } == 0 {
+            return None;
+        }
+        let minimized = wp.showCmd == SW_SHOWMINIMIZED as u32;
+        let maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32
+            || (minimized && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
+        // A snapped window (Win+Arrow, edge drag, Snap Layouts, vertical maximize) still reports
+        // SW_SHOWNORMAL, but `rcNormalPosition` is its pre-snap floating rect. Like Chrome and
+        // VS Code, save where the window actually is so it reopens exactly where it was left.
+        // While minimized the visible rect is meaningless, so keep the last one captured.
+        if minimized && let Some(mut p) = prev {
+            p.maximized = maximized;
+            return Some(p);
+        }
+        let r = if !minimized && !maximized {
+            win32_window_rect_in_workspace_coords(hwnd).unwrap_or(wp.rcNormalPosition)
+        } else {
+            wp.rcNormalPosition
+        };
+        if r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        let width = (r.right - r.left) as u32;
+        let height = (r.bottom - r.top) as u32;
+        if width < MIN_SAVED_WINDOW_W || height < MIN_SAVED_WINDOW_H {
+            return None;
+        }
+        Some(SavedWindowPlacement {
+            x: Some(r.left),
+            y: Some(r.top),
+            width,
+            height,
+            maximized,
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (window, prev);
+        None
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let maximized = window.is_maximized();
+        if maximized && let Some(mut p) = prev {
+            p.maximized = true;
+            return Some(p);
+        }
+        let inner = window.inner_size();
+        if inner.width < MIN_SAVED_WINDOW_W || inner.height < MIN_SAVED_WINDOW_H {
+            return prev;
+        }
+        let pos = window.outer_position().ok();
+        Some(SavedWindowPlacement {
+            x: pos.map(|p| p.x),
+            y: pos.map(|p| p.y),
+            width: inner.width,
+            height: inner.height,
+            maximized,
+        })
+    }
+}
+
+/// Restore the window's saved monitor, position, and size while the window is still hidden.
+/// Returns `true` if the window should be revealed maximized.
+///
+/// - **Windows:** applies `SetWindowPlacement` with `SW_HIDE`, so Windows itself validates and
+///   clamps `rcNormalPosition` onto an active monitor before any frame is shown.
+/// - **macOS:** delegates to AppKit's native `-[NSWindow setFrameUsingName:]`.
+/// - **Linux:** clamps X11 coordinates against `available_monitors()`, sets `inner_size` and
+///   (on X11) `outer_position`; Wayland restores size/maximized state and lets the compositor place.
+pub fn restore_window_placement(window: &Window, saved: Option<SavedWindowPlacement>) -> bool {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_HIDE, SetWindowPlacement, WINDOWPLACEMENT,
+        };
+        let Some(saved) = saved else {
+            return false;
+        };
+        let (Some(x), Some(y)) = (saved.x, saved.y) else {
+            return false;
+        };
+        if saved.width < MIN_SAVED_WINDOW_W || saved.height < MIN_SAVED_WINDOW_H {
+            return false;
+        }
+        let Ok(handle) = window.window_handle() else {
+            return false;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return false;
+        };
+        let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+        let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        wp.showCmd = SW_HIDE as u32;
+        wp.rcNormalPosition = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(saved.width as i32),
+            bottom: y.saturating_add(saved.height as i32),
+        };
+        unsafe {
+            let dpi_before = GetDpiForWindow(hwnd);
+            if SetWindowPlacement(hwnd, &wp) != 0 {
+                // On cross-DPI monitor moves, winit's WM_DPICHANGED handler can rescale the
+                // rect on the first call; re-applying once restores the exact saved bounds.
+                let dpi_after = GetDpiForWindow(hwnd);
+                if dpi_after != dpi_before {
+                    let _ = SetWindowPlacement(hwnd, &wp);
+                }
+            }
+        }
+        saved.maximized
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = saved;
+        let _ = macos::restore_window_frame(window);
+        false
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let Some(saved) = saved else {
+            return false;
+        };
+        if saved.width < MIN_SAVED_WINDOW_W || saved.height < MIN_SAVED_WINDOW_H {
+            return false;
+        }
+        let monitors: Vec<(i32, i32, u32, u32)> = window
+            .available_monitors()
+            .map(|m| {
+                let p = m.position();
+                let s = m.size();
+                (p.x, p.y, s.width, s.height)
+            })
+            .collect();
+        let (pos, w, h) = clamp_placement_to_monitors(saved, &monitors);
+        note_programmatic_resize(Some((w, h)));
+        let _ = window.request_inner_size(PhysicalSize::new(w, h));
+        if let Some((x, y)) = pos {
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+        saved.maximized
+    }
+}
+
+/// Reveal the window after pre-rendering dark startup frames, optionally maximized in one step.
+pub fn reveal_window(window: &Window, maximized: bool) {
+    #[cfg(windows)]
+    {
+        if maximized {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWMAXIMIZED, ShowWindow};
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::Win32(win32) = handle.as_raw()
+            {
+                let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+                unsafe {
+                    ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                }
+            }
+        }
+        window.set_visible(true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = maximized;
+        window.set_visible(true);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        window.set_visible(true);
+        if maximized {
+            note_programmatic_resize(None);
+            window.set_maximized(true);
+        }
+    }
 }
 
 /// Reveal an exported file in the native OS file manager (`explorer.exe /select,<path>` on Windows).
@@ -1001,5 +1369,72 @@ mod tests {
         assert!(y >= 0.0 && y + 510.0 <= 1040.0);
         // Right edge clamped cleanly to 1920.
         assert!((x - (1920.0 - 907.0)).abs() < 0.01);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn programmatic_resizes_are_not_user_resizes() {
+        use std::time::{Duration, Instant};
+        let set = |age: Duration, target: Option<(u32, u32)>| {
+            *PROGRAMMATIC_RESIZE.lock().unwrap() = Some((Instant::now() - age, target));
+        };
+
+        // The window manager applying vide's request, plus any follow-up within the grace.
+        note_programmatic_resize(Some((1280, 720)));
+        assert!(is_programmatic_resize((1280, 720)));
+        assert!(is_programmatic_resize((1300, 700)));
+
+        // After the grace window, other sizes are the user's.
+        set(Duration::from_secs(1), Some((1280, 720)));
+        assert!(!is_programmatic_resize((1600, 900)));
+        assert!(!is_programmatic_resize((1280, 720)));
+
+        // A slow window manager landing exactly on the requested size still counts, once.
+        set(Duration::from_secs(1), Some((1280, 720)));
+        assert!(is_programmatic_resize((1280, 720)));
+        assert!(!is_programmatic_resize((1280, 720)));
+
+        // Maximize/fullscreen requests have no known size: grace window only.
+        set(Duration::from_millis(100), None);
+        assert!(is_programmatic_resize((2560, 1440)));
+        set(Duration::from_secs(1), None);
+        assert!(!is_programmatic_resize((2560, 1440)));
+    }
+
+    #[test]
+    fn clamp_placement_to_monitors_preserves_second_monitor_and_handles_disconnect() {
+        let dual = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+        let on_second = SavedWindowPlacement {
+            x: Some(2100),
+            y: Some(150),
+            width: 1240,
+            height: 720,
+            maximized: false,
+        };
+        // Window fully inside the second monitor keeps its exact position and size.
+        assert_eq!(
+            clamp_placement_to_monitors(on_second, &dual),
+            (Some((2100, 150)), 1240, 720)
+        );
+
+        // If the second monitor is unplugged, clamp cleanly onto the primary monitor.
+        let single = [(0, 0, 1920, 1080)];
+        assert_eq!(
+            clamp_placement_to_monitors(on_second, &single),
+            (Some((1920 - 1240, 150)), 1240, 720)
+        );
+
+        // Wayland (no saved coordinates) preserves size without fabricating a position.
+        let wayland = SavedWindowPlacement {
+            x: None,
+            y: None,
+            width: 1600,
+            height: 900,
+            maximized: true,
+        };
+        assert_eq!(
+            clamp_placement_to_monitors(wayland, &single),
+            (None, 1600, 900)
+        );
     }
 }

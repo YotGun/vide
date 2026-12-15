@@ -247,6 +247,15 @@ struct VideApp {
     /// The window is minimized or fully covered, so redraws (and with them `AppState::poll`)
     /// may not happen; background events are then polled directly.
     occluded: bool,
+    /// True once the initial hidden window has been revealed; prevents startup geometry
+    /// events from overwriting the persisted placement before restore completes.
+    window_revealed: bool,
+    /// Last known non-fullscreen window placement (Windows/Linux) for restoring across launches.
+    last_window_placement: Option<media_library::SavedWindowPlacement>,
+    /// Last placement already queued to SQLite so unchanged moves/resizes don't re-write.
+    last_persisted_placement: Option<media_library::SavedWindowPlacement>,
+    /// Debounced deadline to persist window placement after moving/resizing.
+    placement_save_at: Option<Instant>,
 }
 
 impl VideApp {
@@ -286,6 +295,10 @@ impl VideApp {
             user_resized_window: false,
             in_render_frame: false,
             occluded: false,
+            window_revealed: false,
+            last_window_placement: None,
+            last_persisted_placement: None,
+            placement_save_at: None,
         }
     }
 
@@ -334,6 +347,18 @@ impl VideApp {
         platform::configure_borderless_window(&window);
         #[cfg(target_os = "macos")]
         platform::macos::install_resize_constraint(&window);
+
+        let saved_placement = if cfg!(target_os = "macos") {
+            None
+        } else {
+            self.state
+                .library
+                .as_ref()
+                .and_then(|l| l.load_window_placement())
+        };
+        let restore_maximized = platform::restore_window_placement(&window, saved_placement);
+        self.last_window_placement = saved_placement;
+        self.last_persisted_placement = saved_placement;
 
         let raw_window_handle = window.window_handle().ok().map(|h| h.as_raw());
         let gl_display = gl_config.display();
@@ -428,9 +453,23 @@ impl VideApp {
         self.render_frame();
         self.render_frame();
         if let Some(rt) = &self.gl_rt {
-            rt.window.set_visible(true);
+            platform::reveal_window(&rt.window, restore_maximized);
             rt.window.focus_window();
             rt.window.request_redraw();
+        }
+        self.window_revealed = true;
+        self.maximized_dirty = true;
+        if restore_maximized {
+            if let Some(rt) = self.gl_rt.as_mut() {
+                let sz = rt.window.inner_size();
+                if let (Some(w), Some(h)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height))
+                    && (sz.width, sz.height) != self.surface_size
+                {
+                    rt.gl_surface.resize(&rt.gl_context, w, h);
+                    self.surface_size = (sz.width, sz.height);
+                }
+            }
+            self.render_frame();
         }
     }
 
@@ -494,6 +533,19 @@ impl VideApp {
                     // so maximized <-> fullscreen plays ONLY our single smooth ArtCraft veil fade!
                     platform::set_dwm_transitions_disabled(&rt.window, true);
                     if entering {
+                        // Snapshot the normal/maximized placement BEFORE leaving maximize or
+                        // resizing into fullscreen so quitting from fullscreen never overwrites
+                        // the user's restored window position.
+                        if self.window_revealed {
+                            #[cfg(target_os = "macos")]
+                            platform::macos::save_window_frame(&rt.window);
+                            if let Some(p) = platform::capture_window_placement(
+                                &rt.window,
+                                self.last_window_placement,
+                            ) {
+                                self.last_window_placement = Some(p);
+                            }
+                        }
                         self.zoom_after_fs_exit = None;
                         // macOS simple fullscreen saves and restores the exact pre-fullscreen
                         // frame (zoomed or not) itself, so only Win32 needs the maximize swap.
@@ -1086,7 +1138,48 @@ impl VideApp {
                 .is_some_and(|rt| rt.window.is_minimized() == Some(true))
     }
 
+    /// Record the current non-fullscreen window placement and debounce saving it to disk.
+    fn capture_and_schedule_placement(&mut self) {
+        if !self.window_revealed || self.state.is_fullscreen || self.fs_phase != FsPhase::Idle {
+            return;
+        }
+        if let Some(rt) = &self.gl_rt
+            && let Some(p) =
+                platform::capture_window_placement(&rt.window, self.last_window_placement)
+        {
+            self.last_window_placement = Some(p);
+        }
+        self.placement_save_at = Some(Instant::now() + Duration::from_millis(500));
+    }
+
+    /// Persist the latest non-fullscreen window placement (SQLite on Windows/Linux;
+    /// AppKit `UserDefaults` on macOS).
+    fn flush_window_placement(&mut self, refresh: bool) {
+        self.placement_save_at = None;
+        if refresh
+            && self.window_revealed
+            && !self.state.is_fullscreen
+            && self.fs_phase == FsPhase::Idle
+            && let Some(rt) = &self.gl_rt
+        {
+            #[cfg(target_os = "macos")]
+            platform::macos::save_window_frame(&rt.window);
+            if let Some(p) =
+                platform::capture_window_placement(&rt.window, self.last_window_placement)
+            {
+                self.last_window_placement = Some(p);
+            }
+        }
+        if let Some(p) = self.last_window_placement
+            && self.last_persisted_placement != Some(p)
+        {
+            self.state.persist.save_window_placement(p);
+            self.last_persisted_placement = Some(p);
+        }
+    }
+
     fn shutdown(&mut self) {
+        self.flush_window_placement(true);
         self.state.save_current_state_before_switch();
         // The resume position and settings must reach the disk before the process exits.
         self.state.persist.flush(Duration::from_secs(3));
@@ -1217,6 +1310,10 @@ impl ApplicationHandler<UserEvent> for VideApp {
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.maximized_dirty = true;
+                self.capture_and_schedule_placement();
+            }
+            WindowEvent::Moved(_) => {
+                self.capture_and_schedule_placement();
             }
             WindowEvent::Resized(new_size) => {
                 // Only a real size change can flip the zoomed state. (winit's macOS `is_maximized`
@@ -1230,6 +1327,10 @@ impl ApplicationHandler<UserEvent> for VideApp {
                         && self.state.is_video_view_active()
                         && !self.state.is_fullscreen
                         && !self.state.is_maximized
+                        // Linux applies vide's own resize/maximize requests asynchronously
+                        // (placement restore, open-size preset, aspect fit); those aren't
+                        // the user resizing the window.
+                        && !platform::is_programmatic_resize((new_size.width, new_size.height))
                     {
                         self.user_resized_window = true;
                     }
@@ -1250,6 +1351,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
                         rt.window.request_redraw();
                     }
                 }
+                self.capture_and_schedule_placement();
             }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
@@ -1316,6 +1418,15 @@ impl ApplicationHandler<UserEvent> for VideApp {
             event_loop.exit();
             return;
         }
+        let mut placement_wait: Option<Duration> = None;
+        if let Some(at) = self.placement_save_at {
+            let now = Instant::now();
+            if now >= at {
+                self.flush_window_placement(true);
+            } else {
+                placement_wait = Some(at.saturating_duration_since(now));
+            }
+        }
         let Some(rt) = &self.gl_rt else {
             return;
         };
@@ -1368,6 +1479,10 @@ impl ApplicationHandler<UserEvent> for VideApp {
         if self.window_hidden() && self.state.snapshot.state == PlaybackState::Playing {
             self.state.poll();
             let d = Duration::from_secs(1);
+            wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
+        }
+
+        if let Some(d) = placement_wait {
             wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
         }
 

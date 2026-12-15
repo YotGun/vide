@@ -16,7 +16,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::sel;
 use objc2_app_kit::{NSApplication, NSApplicationTerminateReply, NSView, NSWindow, NSWindowButton};
-use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSURL};
+use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -98,6 +98,32 @@ fn reapply_from_notification(note: &AnyObject) {
     if let Some(w) = w {
         apply_aspect(w);
     }
+}
+
+const WINDOW_FRAME_AUTOSAVE_NAME: &str = "VideMainWindow";
+
+/// Restore the window's last saved screen, position, and size via AppKit's native
+/// `-[NSWindow setFrameUsingName:]` (backed by `UserDefaults`). AppKit natively handles
+/// multi-monitor coordinates, disconnected displays, and Menu Bar / Dock clamping.
+pub fn restore_window_frame(window: &Window) -> bool {
+    let Some(w) = ns_window(window) else {
+        return false;
+    };
+    let name = NSString::from_str(WINDOW_FRAME_AUTOSAVE_NAME);
+    // SAFETY: main-thread AppKit call with a valid NSString.
+    unsafe { objc2::msg_send![&*w, setFrameUsingName: &*name] }
+}
+
+/// Persist the window's current screen, position, and size via AppKit's native
+/// `-[NSWindow saveFrameUsingName:]`. Saving explicitly (instead of permanently binding
+/// `frameAutosaveName`) keeps simple-fullscreen frames from overwriting the normal frame.
+pub fn save_window_frame(window: &Window) {
+    let Some(w) = ns_window(window) else {
+        return;
+    };
+    let name = NSString::from_str(WINDOW_FRAME_AUTOSAVE_NAME);
+    // SAFETY: main-thread AppKit call with a valid NSString.
+    let _: () = unsafe { objc2::msg_send![&*w, saveFrameUsingName: &*name] };
 }
 
 /// Wrap winit's live-resize delegate methods (once) so the aspect lock survives them, and

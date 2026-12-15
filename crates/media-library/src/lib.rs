@@ -44,6 +44,25 @@ pub enum DefaultVideoSize {
     AutoFit,
 }
 
+/// Saved window placement persisted across sessions (Windows and Linux; macOS uses AppKit's
+/// native `NSWindow` frame autosave in `UserDefaults`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWindowPlacement {
+    /// Normal (un-maximized) window top-left coordinate:
+    /// - Windows: `WINDOWPLACEMENT.rcNormalPosition` in workspace coordinates.
+    /// - Linux X11: outer window top-left in physical pixels.
+    /// - Linux Wayland: `None` (the compositor owns global window coordinates).
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    /// Normal (un-maximized) window dimensions:
+    /// - Windows: `rcNormalPosition` width and height in workspace coordinates.
+    /// - Linux: inner (client) width and height in physical pixels.
+    pub width: u32,
+    pub height: u32,
+    /// Whether the window should reopen maximized.
+    pub maximized: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub wrap_folder_navigation: bool,
@@ -480,6 +499,35 @@ impl MediaLibrary {
         )?;
         Ok(())
     }
+
+    pub fn load_window_placement(&self) -> Option<SavedWindowPlacement> {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'window_placement_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        row.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save_window_placement(
+        &self,
+        placement: SavedWindowPlacement,
+    ) -> Result<(), LibraryError> {
+        let json = serde_json::to_string(&placement)?;
+        self.conn.execute(
+            r#"
+            INSERT INTO settings (key, value) VALUES ('window_placement_v1', ?1)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            "#,
+            params![json],
+        )?;
+        Ok(())
+    }
 }
 
 /// vide's per-user data directory (database, frame-index cache, logs).
@@ -568,5 +616,32 @@ mod tests {
             .unwrap();
         let legacy = lib.load_frame_index(path, fp).unwrap().unwrap();
         assert_eq!(legacy.entries, idx.entries);
+    }
+
+    #[test]
+    fn window_placement_round_trips() {
+        let lib = MediaLibrary::open_in_memory().unwrap();
+        assert_eq!(lib.load_window_placement(), None);
+
+        let p = SavedWindowPlacement {
+            x: Some(2600),
+            y: Some(180),
+            width: 1240,
+            height: 720,
+            maximized: true,
+        };
+        lib.save_window_placement(p).unwrap();
+        assert_eq!(lib.load_window_placement(), Some(p));
+
+        // Wayland-style placement without coordinates.
+        let wayland = SavedWindowPlacement {
+            x: None,
+            y: None,
+            width: 1400,
+            height: 820,
+            maximized: false,
+        };
+        lib.save_window_placement(wayland).unwrap();
+        assert_eq!(lib.load_window_placement(), Some(wayland));
     }
 }
