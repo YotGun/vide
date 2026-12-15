@@ -237,6 +237,10 @@ struct VideApp {
     pending_window_zoom: Option<platform::WindowZoom>,
     /// Zoom preset requested while fullscreen; applied behind the veil as fullscreen exits.
     zoom_after_fs_exit: Option<platform::WindowZoom>,
+    /// True once the user has manually resized the window (border drag or `Alt+\``/`Alt+1..4`)
+    /// during this session: subsequent video switches then keep their chosen footprint instead
+    /// of re-applying `default_video_size`.
+    user_resized_window: bool,
     /// Guards against re-entrant `render_frame` calls when `SetWindowPos` / resize events
     /// fire synchronously during a resize animation step.
     in_render_frame: bool,
@@ -279,6 +283,7 @@ impl VideApp {
             resize_anim: None,
             pending_window_zoom: None,
             zoom_after_fs_exit: None,
+            user_resized_window: false,
             in_render_frame: false,
             occluded: false,
         }
@@ -581,6 +586,10 @@ impl VideApp {
             }
         }
 
+        if self.state.snapshot.path.is_none() && !self.state.loading_from_landing {
+            self.user_resized_window = false;
+        }
+
         if let Some(zoom) = self.pending_window_zoom.take() {
             let (vw, vh) = (
                 self.state.snapshot.video_width,
@@ -588,6 +597,7 @@ impl VideApp {
             );
             if self.state.is_video_view_active() && !self.state.is_audio_only() && vw > 0 && vh > 0
             {
+                self.user_resized_window = true;
                 if platform::is_fullscreen(&rt.window) {
                     // Match MPC-HC: exit fullscreen directly into the chosen zoom size behind
                     // the veil fade so there is no intermediate restore frame.
@@ -648,13 +658,22 @@ impl VideApp {
 
         if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
             self.resize_anim = None;
-            platform::apply_open_video_size(
-                &rt.window,
-                vw,
-                vh,
-                self.state.settings.lock_aspect_ratio,
-                self.state.settings.default_video_size,
-            );
+            if !self.user_resized_window {
+                platform::apply_open_video_size(
+                    &rt.window,
+                    vw,
+                    vh,
+                    self.state.settings.lock_aspect_ratio,
+                    self.state.settings.default_video_size,
+                );
+            } else {
+                platform::fit_window_to_video_aspect(
+                    &rt.window,
+                    vw,
+                    vh,
+                    self.state.settings.lock_aspect_ratio,
+                );
+            }
         }
 
         let phys = rt.window.inner_size();
@@ -727,13 +746,22 @@ impl VideApp {
                 self.state.notify_video_frame_rendered();
                 if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
                     self.resize_anim = None;
-                    platform::apply_open_video_size(
-                        &rt.window,
-                        vw,
-                        vh,
-                        self.state.settings.lock_aspect_ratio,
-                        self.state.settings.default_video_size,
-                    );
+                    if !self.user_resized_window {
+                        platform::apply_open_video_size(
+                            &rt.window,
+                            vw,
+                            vh,
+                            self.state.settings.lock_aspect_ratio,
+                            self.state.settings.default_video_size,
+                        );
+                    } else {
+                        platform::fit_window_to_video_aspect(
+                            &rt.window,
+                            vw,
+                            vh,
+                            self.state.settings.lock_aspect_ratio,
+                        );
+                    }
                 }
             }
         }
@@ -1164,6 +1192,9 @@ impl ApplicationHandler<UserEvent> for VideApp {
             && let Some(rt) = &self.gl_rt
         {
             self.resize_anim = None;
+            if self.state.is_video_view_active() {
+                self.user_resized_window = true;
+            }
             let _ = rt.window.drag_resize_window(dir);
             return;
         }
@@ -1192,6 +1223,16 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 // itself emits a same-size Resized; re-querying on that would loop every frame.)
                 if (new_size.width, new_size.height) != self.surface_size {
                     self.maximized_dirty = true;
+                    if platform::NATIVE_DECORATIONS
+                        && !self.in_render_frame
+                        && self.resize_anim.is_none()
+                        && self.fs_phase == FsPhase::Idle
+                        && self.state.is_video_view_active()
+                        && !self.state.is_fullscreen
+                        && !self.state.is_maximized
+                    {
+                        self.user_resized_window = true;
+                    }
                     #[cfg(all(unix, not(target_os = "macos")))]
                     {
                         self.aspect_snap_at = Some(Instant::now() + Duration::from_millis(120));

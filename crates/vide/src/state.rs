@@ -684,7 +684,7 @@ impl AppState {
             && dims.1 > 0
         {
             let prev_dims = self.last_fitted_dims;
-            let same_size = prev_dims == dims;
+            let same_dims = prev_dims == dims;
             self.switching_video = false;
             self.switch_target_path = None;
             self.switch_started_at = None;
@@ -693,7 +693,7 @@ impl AppState {
             // Brief subtle dip (0 ms hold when dimensions match, 16 ms when window resizes)
             self.load_fade_t = self.load_fade_t.max(0.68);
             self.load_fade_alpha = smoothstep(self.load_fade_t);
-            self.load_fade_hold_until = if same_size {
+            self.load_fade_hold_until = if same_dims {
                 None
             } else {
                 Some(Instant::now() + Duration::from_millis(16))

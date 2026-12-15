@@ -335,8 +335,8 @@ fn compute_fit_size(
     }
     let ratio = video_w as f64 / video_h as f64;
 
-    let max_w = (work_w * 0.86).max(640.0 * scale).min(work_w);
-    let max_h = (work_h * 0.84).max(400.0 * scale).min(work_h);
+    let max_w = work_w;
+    let max_h = work_h;
     let min_w_bound = 480.0 * scale;
     let min_h_bound = 270.0 * scale;
 
@@ -935,6 +935,11 @@ mod tests {
         let back =
             compute_fit_size(1080, 1920, (next.width, next.height), 1920.0, 1080.0, 1.0).unwrap();
         assert_eq!((back.width, back.height), (510, 907));
+
+        // A large user-sized window (e.g. 100% 1080p filling the work area) stays full size
+        // on switch instead of shrinking down to an artificial 84% cap.
+        let same_big = compute_fit_size(1920, 1080, (1835, 1032), 1920.0, 1032.0, 1.0);
+        assert_eq!(same_big, None);
     }
 
     #[test]

@@ -3158,7 +3158,7 @@ fn draw_active_popover(
                         ui.add_space(S_SM);
                         if artcraft_secondary_btn(
                             ui,
-                            "LOAD SUBTITLE FILE…",
+                            "LOAD SUBTITLE FILE",
                             true,
                             vec2(pop_w, H_BAR_BTN),
                         )
@@ -3377,7 +3377,7 @@ fn draw_active_popover(
                                     }
                                     ui.add_space(6.0);
                                     ui.label(
-                                        egui::RichText::new("DEFAULT OPEN SIZE")
+                                        egui::RichText::new("WINDOW SIZE ON FIRST OPEN")
                                             .size(T_LABEL)
                                             .family(FontFamily::Monospace)
                                             .color(INK_MUTED),
@@ -3503,7 +3503,7 @@ fn draw_active_popover(
                                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                                         if artcraft_secondary_btn(
                                             ui,
-                                            "OPEN FILE…",
+                                            "OPEN FILE",
                                             true,
                                             vec2(half_w, H_BAR_BTN),
                                         )
