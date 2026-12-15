@@ -21,8 +21,9 @@ static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 /// X11/Wayland apply size, maximize, and fullscreen requests asynchronously, so they come back
 /// as `Resized` events after the call returns; this tells those apart from a user's border drag.
 #[cfg(all(unix, not(target_os = "macos")))]
-static PROGRAMMATIC_RESIZE: std::sync::Mutex<Option<(std::time::Instant, Option<(u32, u32)>)>> =
-    std::sync::Mutex::new(None);
+type ProgrammaticResize = Option<(std::time::Instant, Option<(u32, u32)>)>;
+#[cfg(all(unix, not(target_os = "macos")))]
+static PROGRAMMATIC_RESIZE: std::sync::Mutex<ProgrammaticResize> = std::sync::Mutex::new(None);
 
 /// Any `Resized` this soon after a programmatic request is attributed to it.
 #[cfg(all(unix, not(target_os = "macos")))]
