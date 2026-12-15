@@ -78,6 +78,17 @@ pub enum WindowZoom {
     AutoFit,
 }
 
+impl WindowZoom {
+    pub fn from_default_size(size: media_library::DefaultVideoSize) -> Self {
+        match size {
+            media_library::DefaultVideoSize::Half => Self::Percent(0.5),
+            media_library::DefaultVideoSize::Native => Self::Percent(1.0),
+            media_library::DefaultVideoSize::Double => Self::Percent(2.0),
+            media_library::DefaultVideoSize::AutoFit => Self::AutoFit,
+        }
+    }
+}
+
 /// Current monitor's usable work area `(x, y, width, height)` in physical pixels
 /// (top-left origin, matching winit's `outer_position` / `monitor.position()`).
 fn monitor_work_area(window: &Window) -> (f64, f64, f64, f64) {
@@ -223,6 +234,33 @@ pub fn set_window_size_centered(window: &Window, target: PhysicalSize<u32>) {
             (x.round() as i32, y.round() as i32)
         });
         set_window_frame_atomic(window, next_pos, target.width, target.height, border);
+    }
+}
+
+/// Resize the windowed app when a video opens according to the user's `default_video_size`
+/// preset (`50%`, `100%`, `200%`, or `AutoFit`), and update the aspect-ratio drag lock.
+pub fn apply_open_video_size(
+    window: &Window,
+    video_w: u32,
+    video_h: u32,
+    lock: bool,
+    default_size: media_library::DefaultVideoSize,
+) {
+    if video_w == 0 || video_h == 0 {
+        set_locked_aspect_ratio(None);
+        return;
+    }
+    set_locked_aspect_ratio(lock.then_some(video_w as f64 / video_h as f64));
+
+    if is_fullscreen(window) || window.is_maximized() {
+        return;
+    }
+    let zoom = WindowZoom::from_default_size(default_size);
+    if let Some(target) = video_zoom_size(window, video_w, video_h, zoom) {
+        let cur = window.inner_size();
+        if cur.width.abs_diff(target.width) > 1 || cur.height.abs_diff(target.height) > 1 {
+            set_window_size_centered(window, target);
+        }
     }
 }
 

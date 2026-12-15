@@ -648,11 +648,12 @@ impl VideApp {
 
         if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
             self.resize_anim = None;
-            platform::fit_window_to_video_aspect(
+            platform::apply_open_video_size(
                 &rt.window,
                 vw,
                 vh,
                 self.state.settings.lock_aspect_ratio,
+                self.state.settings.default_video_size,
             );
         }
 
@@ -726,11 +727,12 @@ impl VideApp {
                 self.state.notify_video_frame_rendered();
                 if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
                     self.resize_anim = None;
-                    platform::fit_window_to_video_aspect(
+                    platform::apply_open_video_size(
                         &rt.window,
                         vw,
                         vh,
                         self.state.settings.lock_aspect_ratio,
+                        self.state.settings.default_video_size,
                     );
                 }
             }

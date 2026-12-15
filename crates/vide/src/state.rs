@@ -26,6 +26,12 @@ pub enum ActivePopover {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Playback,
+    Interface,
+}
+
 /// What the OS calls the place deleted files go.
 const TRASH_NAME: &str = if cfg!(windows) {
     "RECYCLE BIN"
@@ -183,6 +189,12 @@ pub struct AppState {
     export_tab_t: f32,
     pub export_tab_alpha: f32,
     last_export_mode: RequestedExportMode,
+
+    // Settings popover 2-tab switch (Playback / Interface)
+    pub settings_tab: SettingsTab,
+    settings_tab_t: f32,
+    pub settings_tab_alpha: f32,
+    last_settings_tab: SettingsTab,
 
     // Inline video title editing (renames file on disk cleanly)
     pub editing_title: bool,
@@ -420,6 +432,10 @@ impl AppState {
             export_tab_t: 1.0,
             export_tab_alpha: 1.0,
             last_export_mode: RequestedExportMode::Native,
+            settings_tab: SettingsTab::Playback,
+            settings_tab_t: 1.0,
+            settings_tab_alpha: 1.0,
+            last_settings_tab: SettingsTab::Playback,
             editing_title: false,
             delete_confirm_open: false,
             delete_confirm_t: 0.0,
@@ -668,20 +684,16 @@ impl AppState {
             && dims.1 > 0
         {
             let prev_dims = self.last_fitted_dims;
-            let same_aspect = prev_dims.0 > 0
-                && prev_dims.1 > 0
-                && ((prev_dims.0 as f64 / prev_dims.1 as f64) - (dims.0 as f64 / dims.1 as f64))
-                    .abs()
-                    < 0.01;
+            let same_size = prev_dims == dims;
             self.switching_video = false;
             self.switch_target_path = None;
             self.switch_started_at = None;
             self.last_fitted_dims = dims;
             self.pending_aspect_fit = Some(dims);
-            // Brief subtle dip (0 ms hold when aspect ratio matches, 16 ms when window resizes)
+            // Brief subtle dip (0 ms hold when dimensions match, 16 ms when window resizes)
             self.load_fade_t = self.load_fade_t.max(0.68);
             self.load_fade_alpha = smoothstep(self.load_fade_t);
-            self.load_fade_hold_until = if same_aspect {
+            self.load_fade_hold_until = if same_size {
                 None
             } else {
                 Some(Instant::now() + Duration::from_millis(16))
@@ -2223,6 +2235,14 @@ impl AppState {
         self.export_tab_t = move_linear(self.export_tab_t, 1.0, dt_secs / 0.14);
         self.export_tab_alpha = smoothstep(self.export_tab_t);
 
+        // Settings tab switch (PLAYBACK | INTERFACE) smooth 140 ms content fade/settle
+        if self.settings_tab != self.last_settings_tab {
+            self.last_settings_tab = self.settings_tab;
+            self.settings_tab_t = 0.0;
+        }
+        self.settings_tab_t = move_linear(self.settings_tab_t, 1.0, dt_secs / 0.14);
+        self.settings_tab_alpha = smoothstep(self.settings_tab_t);
+
         // Playback <-> Trim timeline smooth 170 ms morph
         let trim_target = if self.trim_mode { 1.0 } else { 0.0 };
         self.trim_t = move_linear(self.trim_t, trim_target, dt_secs / 0.17);
@@ -2259,6 +2279,7 @@ impl AppState {
             || (self.delete_confirm_t > 0.0 && self.delete_confirm_t < 1.0)
             || (self.sheet_t > 0.0 && self.sheet_t < 1.0)
             || (self.export_tab_t > 0.0 && self.export_tab_t < 1.0)
+            || (self.settings_tab_t > 0.0 && self.settings_tab_t < 1.0)
             || (self.trim_t > 0.0 && self.trim_t < 1.0)
             || (self.title_edit_t > 0.0 && self.title_edit_t < 1.0)
             || self.load_fade_hold_until.is_some()

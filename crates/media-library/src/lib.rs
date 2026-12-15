@@ -34,6 +34,16 @@ fn default_skip_interval() -> u32 {
     10
 }
 
+/// Default window size when opening a video (matches the `Alt+1`..`Alt+4` zoom presets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DefaultVideoSize {
+    Half,
+    Native,
+    Double,
+    #[default]
+    AutoFit,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub wrap_folder_navigation: bool,
@@ -63,6 +73,9 @@ pub struct AppSettings {
     /// auto-play next, since a looping file never ends.
     #[serde(default)]
     pub loop_video: bool,
+    /// Initial window zoom preset applied whenever a video opens.
+    #[serde(default)]
+    pub default_video_size: DefaultVideoSize,
 }
 
 fn default_true() -> bool {
@@ -84,6 +97,7 @@ impl Default for AppSettings {
             quality_first_encoding: false,
             edit_list_cuts: false,
             loop_video: false,
+            default_video_size: DefaultVideoSize::AutoFit,
         }
     }
 }

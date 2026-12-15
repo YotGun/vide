@@ -1,6 +1,6 @@
 use crate::icons;
 use crate::platform::show_in_folder;
-use crate::state::{ActivePopover, AppState, UpdateUi};
+use crate::state::{ActivePopover, AppState, SettingsTab, UpdateUi};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
     FontId, Id, LayerId, Layout, Order, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
@@ -10,6 +10,7 @@ use media_core::{
     StepDirection, StreamAction, TrackKind, VideoFitMode, time::format_micros_hms_ms,
     time::format_secs_compact,
 };
+use media_library::DefaultVideoSize;
 
 // ============================================================================
 // ArtCraft Swiss-Editorial Design Tokens (getartcraft.com)
@@ -1967,7 +1968,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         alpha,
         set_active,
         |p, c, col| {
-            icons::paint_gear(p, c + egui::vec2(0.0, 1.0), 15.0, col);
+            icons::paint_gear(p, c + egui::vec2(0.0, 1.0), 16.0, col);
         },
     );
     artcraft_hover_tip(&ctx, &set_resp, "osc_settings", "SETTINGS");
@@ -1992,7 +1993,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         alpha,
         sub_active,
         |p, c, col| {
-            icons::paint_subtitles(p, c, 15.0, col);
+            icons::paint_subtitles(p, c, 16.0, col);
         },
     );
     artcraft_hover_tip(&ctx, &sub_resp, "osc_tracks", "AUDIO & SUBTITLES  [V]");
@@ -2961,570 +2962,629 @@ fn draw_active_popover(
                 .stroke(Stroke::new(1.0_f32, LINE_STRONG))
                 .corner_radius(CornerRadius::same(0))
                 .inner_margin(egui::Margin::same(14));
-            // A short window can't fit the whole panel (settings is ~500 px): scroll instead
-            // of letting its top run off-screen. Frame margin + stroke take 30 px.
-            let max_content_h = (screen.height() - POPOVER_SCREEN_MARGIN * 2.0 - 30.0).max(48.0);
-
             let resp = frame.show(ui, |ui| {
                 ui.set_width(pop_w);
-                egui::ScrollArea::vertical()
-                    .id_salt(("osc_popover_scroll", format!("{pop_kind:?}")))
-                    .max_height(max_content_h)
-                    .show(ui, |ui| {
-                        ui.set_width(pop_w);
-                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-                        match pop_kind {
-                            ActivePopover::Speed => {
-                                ui.label(
-                                    egui::RichText::new("01 / PLAYBACK SPEED")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_FAINT),
-                                );
-                                ui.add_space(10.0);
+                match pop_kind {
+                    ActivePopover::Speed => {
+                        ui.label(
+                            egui::RichText::new("01 / PLAYBACK SPEED")
+                                .size(T_LABEL)
+                                .family(FontFamily::Monospace)
+                                .color(INK_FAINT),
+                        );
+                        ui.add_space(10.0);
 
-                                // Crisp 4×2 equal-width ArtCraft hairline grid (zero ragged edges!)
-                                let rows = [
+                        // Crisp 4×2 equal-width ArtCraft hairline grid (zero ragged edges!)
+                        let rows = [
+                            [
+                                (0.25, "0.25X"),
+                                (0.5, "0.5X"),
+                                (0.75, "0.75X"),
+                                (1.0, "1.0X"),
+                            ],
+                            [(1.25, "1.25X"), (1.5, "1.5X"), (2.0, "2.0X"), (3.0, "3.0X")],
+                        ];
+                        let cell_h = 28.0;
+                        let grid_h = cell_h * 2.0;
+                        let (grid_rect, _) =
+                            ui.allocate_exact_size(vec2(pop_w, grid_h), Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(grid_rect, 0.0, BG_SUNKEN);
+                        p.rect_stroke(
+                            grid_rect,
+                            0.0,
+                            Stroke::new(1.0_f32, LINE_SOLID),
+                            StrokeKind::Inside,
+                        );
+
+                        let inner_w = grid_rect.width() - 2.0;
+                        for (r_idx, row) in rows.iter().enumerate() {
+                            let y0 = grid_rect.min.y + 1.0 + r_idx as f32 * (cell_h - 1.0);
+                            let y1 = if r_idx == 1 {
+                                grid_rect.max.y - 1.0
+                            } else {
+                                grid_rect.min.y + cell_h
+                            };
+                            if r_idx == 1 {
+                                p.line_segment(
                                     [
-                                        (0.25, "0.25X"),
-                                        (0.5, "0.5X"),
-                                        (0.75, "0.75X"),
-                                        (1.0, "1.0X"),
+                                        pos2(grid_rect.min.x + 1.0, y0),
+                                        pos2(grid_rect.max.x - 1.0, y0),
                                     ],
-                                    [(1.25, "1.25X"), (1.5, "1.5X"), (2.0, "2.0X"), (3.0, "3.0X")],
-                                ];
-                                let cell_h = 28.0;
-                                let grid_h = cell_h * 2.0;
-                                let (grid_rect, _) =
-                                    ui.allocate_exact_size(vec2(pop_w, grid_h), Sense::hover());
-                                let p = ui.painter();
-                                p.rect_filled(grid_rect, 0.0, BG_SUNKEN);
-                                p.rect_stroke(
-                                    grid_rect,
-                                    0.0,
                                     Stroke::new(1.0_f32, LINE_SOLID),
-                                    StrokeKind::Inside,
                                 );
-
-                                let inner_w = grid_rect.width() - 2.0;
-                                for (r_idx, row) in rows.iter().enumerate() {
-                                    let y0 = grid_rect.min.y + 1.0 + r_idx as f32 * (cell_h - 1.0);
-                                    let y1 = if r_idx == 1 {
-                                        grid_rect.max.y - 1.0
-                                    } else {
-                                        grid_rect.min.y + cell_h
-                                    };
-                                    if r_idx == 1 {
-                                        p.line_segment(
-                                            [
-                                                pos2(grid_rect.min.x + 1.0, y0),
-                                                pos2(grid_rect.max.x - 1.0, y0),
-                                            ],
-                                            Stroke::new(1.0_f32, LINE_SOLID),
-                                        );
-                                    }
-                                    for (c_idx, &(rate, lbl)) in row.iter().enumerate() {
-                                        let x0 = grid_rect.min.x
-                                            + 1.0
-                                            + (inner_w * c_idx as f32 / 4.0).round();
-                                        let x1 = if c_idx == 3 {
-                                            grid_rect.max.x - 1.0
-                                        } else {
-                                            grid_rect.min.x
-                                                + 1.0
-                                                + (inner_w * (c_idx + 1) as f32 / 4.0).round()
-                                        };
-                                        let cell = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
-                                        let resp = ui
-                                            .interact(
-                                                cell,
-                                                Id::new(("spd_grid", r_idx, c_idx)),
-                                                Sense::click(),
-                                            )
-                                            .on_hover_cursor(CursorIcon::PointingHand);
-                                        let selected = (state.snapshot.rate - rate).abs() < 0.02;
-                                        let ht = ease_hover(ui.ctx().animate_bool_with_time(
-                                            Id::new(("spd_grid_h", r_idx, c_idx)),
-                                            resp.hovered(),
-                                            HOVER_ANIM_SECS,
-                                        ));
-                                        if selected {
-                                            p.rect_filled(
-                                                cell,
-                                                0.0,
-                                                lerp_color(INVERT_BG, INVERT_BG_HOVER, ht),
-                                            );
-                                        } else if ht > 0.01 {
-                                            p.rect_filled(
-                                                cell,
-                                                0.0,
-                                                lerp_color(BG_SUNKEN, INVERT_BG, ht),
-                                            );
-                                        }
-                                        if c_idx > 0 {
-                                            p.line_segment(
-                                                [pos2(x0, y0), pos2(x0, y1)],
-                                                Stroke::new(1.0_f32, LINE_SOLID),
-                                            );
-                                        }
-                                        p.text(
-                                            cell.center(),
-                                            Align2::CENTER_CENTER,
-                                            lbl,
-                                            mono(T_CONTROL),
-                                            if selected {
-                                                INVERT_FG
-                                            } else {
-                                                lerp_color(INK_MUTED, INVERT_FG, ht)
-                                            },
-                                        );
-                                        if resp.clicked() {
-                                            state.send_cmd(PlaybackCommand::SetRate(rate));
-                                            state.active_popover = ActivePopover::None;
-                                        }
-                                    }
-                                }
                             }
-                            ActivePopover::Tracks => {
-                                ui.label(
-                                    egui::RichText::new("01 / AUDIO")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_FAINT),
-                                );
-                                ui.add_space(6.0);
-
-                                let mut picked_audio = None;
-                                let mut audio_count = 0usize;
-                                for t in &state.snapshot.tracks {
-                                    if t.kind != TrackKind::Audio {
-                                        continue;
-                                    }
-                                    audio_count += 1;
-                                    if artcraft_select_row(
-                                        ui,
-                                        ("aud", t.id),
-                                        &t.display_label().to_uppercase(),
-                                        t.selected,
-                                        pop_w,
-                                    )
-                                    .clicked()
-                                    {
-                                        picked_audio = Some(t.id);
-                                    }
-                                }
-                                if audio_count == 0 {
-                                    ui.label(
-                                        egui::RichText::new("NO AUDIO TRACKS")
-                                            .size(T_LABEL)
-                                            .family(FontFamily::Monospace)
-                                            .color(INK_FAINT),
-                                    );
-                                }
-                                if let Some(id) = picked_audio {
-                                    state.send_cmd(PlaybackCommand::SelectAudioTrack(Some(id)));
-                                }
-
-                                ui.add_space(S_MD);
-                                draw_hairline(ui, pop_w);
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new("02 / SUBTITLES")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_FAINT),
-                                );
-                                ui.add_space(6.0);
-
-                                let any_sub = state
-                                    .snapshot
-                                    .tracks
-                                    .iter()
-                                    .any(|t| t.kind == TrackKind::Subtitle && t.selected);
-                                let mut picked_sub: Option<Option<i64>> = None;
-                                if artcraft_select_row(
-                                    ui,
-                                    ("sub_off", 0i64),
-                                    "OFF",
-                                    !any_sub,
-                                    pop_w,
-                                )
-                                .clicked()
-                                {
-                                    picked_sub = Some(None);
-                                }
-                                for t in &state.snapshot.tracks {
-                                    if t.kind != TrackKind::Subtitle {
-                                        continue;
-                                    }
-                                    if artcraft_select_row(
-                                        ui,
-                                        ("sub", t.id),
-                                        &t.display_label().to_uppercase(),
-                                        t.selected,
-                                        pop_w,
-                                    )
-                                    .clicked()
-                                    {
-                                        picked_sub = Some(Some(t.id));
-                                    }
-                                }
-                                if let Some(sel) = picked_sub {
-                                    state.send_cmd(PlaybackCommand::SelectSubtitleTrack(sel));
-                                }
-
-                                ui.add_space(S_SM);
-                                if artcraft_secondary_btn(
-                                    ui,
-                                    "LOAD SUBTITLE FILE…",
-                                    true,
-                                    vec2(pop_w, H_BAR_BTN),
-                                )
-                                .clicked()
-                                {
-                                    state.open_subtitle_dialog();
-                                }
-
-                                // Aligned subtitle delay stepper row
-                                ui.add_space(10.0);
-                                let (delay_rect, _) =
-                                    ui.allocate_exact_size(vec2(pop_w, 26.0), Sense::hover());
-                                ui.painter().text(
-                                    pos2(delay_rect.min.x, delay_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    format!("DELAY  {:+.1}S", state.snapshot.subtitle_delay),
-                                    mono(T_LABEL),
-                                    INK_MUTED,
-                                );
-                                let step_rect = Rect::from_min_size(
-                                    pos2(delay_rect.max.x - 126.0, delay_rect.min.y),
-                                    vec2(126.0, 26.0),
-                                );
-                                let p = ui.painter();
-                                p.rect_filled(step_rect, 0.0, BG_SUNKEN);
-                                p.rect_stroke(
-                                    step_rect,
-                                    0.0,
-                                    Stroke::new(1.0_f32, LINE_SOLID),
-                                    StrokeKind::Inside,
-                                );
-                                let step_items: [(&str, f64); 3] =
-                                    [("-0.1", -0.1), ("0", 0.0), ("+0.1", 0.1)];
-                                let sw = (step_rect.width() - 2.0) / 3.0;
-                                for (idx, (lbl, delta)) in step_items.iter().enumerate() {
-                                    let x0 = step_rect.min.x + 1.0 + (sw * idx as f32).round();
-                                    let x1 = if idx == 2 {
-                                        step_rect.max.x - 1.0
-                                    } else {
-                                        step_rect.min.x + 1.0 + (sw * (idx + 1) as f32).round()
-                                    };
-                                    let cell = Rect::from_min_max(
-                                        pos2(x0, step_rect.min.y + 1.0),
-                                        pos2(x1, step_rect.max.y - 1.0),
-                                    );
-                                    let r = ui
-                                        .interact(cell, Id::new(("sub_delay", idx)), Sense::click())
-                                        .on_hover_cursor(CursorIcon::PointingHand);
-                                    let ht = ease_hover(ui.ctx().animate_bool_with_time(
-                                        Id::new(("sub_delay_h", idx)),
-                                        r.hovered(),
-                                        HOVER_ANIM_SECS,
-                                    ));
-                                    if ht > 0.01 {
-                                        p.rect_filled(
-                                            cell,
-                                            0.0,
-                                            lerp_color(BG_SUNKEN, INVERT_BG, ht),
-                                        );
-                                    }
-                                    if idx > 0 {
-                                        p.line_segment(
-                                            [
-                                                pos2(x0, step_rect.min.y + 1.0),
-                                                pos2(x0, step_rect.max.y - 1.0),
-                                            ],
-                                            Stroke::new(1.0_f32, LINE_SOLID),
-                                        );
-                                    }
-                                    p.text(
-                                        cell.center(),
-                                        Align2::CENTER_CENTER,
-                                        *lbl,
-                                        mono(T_LABEL),
-                                        lerp_color(INK_PRIMARY, INVERT_FG, ht),
-                                    );
-                                    if r.clicked() {
-                                        let next = if *delta == 0.0 {
-                                            0.0
-                                        } else {
-                                            state.snapshot.subtitle_delay + *delta
-                                        };
-                                        state.send_cmd(PlaybackCommand::SetSubtitleDelay(next));
-                                    }
-                                }
-
-                                ui.add_space(S_MD);
-                                draw_hairline(ui, pop_w);
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new("03 / VIDEO FIT")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_FAINT),
-                                );
-                                ui.add_space(6.0);
-                                let mut fit = state.snapshot.fit_mode;
-                                if artcraft_segmented_strip(
-                                    ui,
-                                    "pop_fit_seg",
-                                    &[
-                                        (VideoFitMode::Fit, "FIT"),
-                                        (VideoFitMode::Fill, "FILL"),
-                                        (VideoFitMode::Original, "1:1"),
-                                    ],
-                                    &mut fit,
-                                    true,
-                                    true,
-                                ) {
-                                    state.send_cmd(PlaybackCommand::SetVideoFitMode(fit));
-                                }
-                            }
-                            ActivePopover::Settings => {
-                                ui.label(
-                                    egui::RichText::new("01 / PLAYBACK")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_FAINT),
-                                );
-                                ui.add_space(S_SM);
-                                let mut changed = false;
-                                changed |= artcraft_mono_toggle_row(
-                                    ui,
-                                    "WRAP FOLDER NAVIGATION",
-                                    pop_w,
-                                    &mut state.settings.wrap_folder_navigation,
-                                );
-                                ui.add_space(6.0);
-                                if artcraft_mono_toggle_row(
-                                    ui,
-                                    "LOOP FILE",
-                                    pop_w,
-                                    &mut state.settings.loop_video,
-                                ) {
-                                    state.send_cmd(PlaybackCommand::SetLoopFile(
-                                        state.settings.loop_video,
-                                    ));
-                                    changed = true;
-                                }
-                                ui.add_space(6.0);
-                                changed |= artcraft_mono_toggle_row(
-                                    ui,
-                                    "AUTO-PLAY NEXT IN FOLDER",
-                                    pop_w,
-                                    &mut state.settings.auto_advance_folder,
-                                );
-                                ui.add_space(6.0);
-                                changed |= artcraft_mono_toggle_row(
-                                    ui,
-                                    "RESUME WHERE YOU LEFT OFF",
-                                    pop_w,
-                                    &mut state.settings.resume_playback,
-                                );
-                                ui.add_space(6.0);
-                                if artcraft_mono_toggle_row(
-                                    ui,
-                                    "LOCK WINDOW ASPECT RATIO",
-                                    pop_w,
-                                    &mut state.settings.lock_aspect_ratio,
-                                ) {
-                                    state.aspect_lock_changed = true;
-                                    changed = true;
-                                }
-                                ui.add_space(6.0);
-                                if artcraft_mono_toggle_row(
-                                    ui,
-                                    "MP4/MOV: EXACT CUT BY HIDING FRAMES",
-                                    pop_w,
-                                    &mut state.settings.edit_list_cuts,
-                                ) {
-                                    state.recompute_export_plan();
-                                    changed = true;
-                                }
-                                ui.add_space(6.0);
-                                if artcraft_mono_toggle_row(
-                                    ui,
-                                    "CPU ENCODING (SLOWER / BETTER QUALITY)",
-                                    pop_w,
-                                    &mut state.settings.quality_first_encoding,
-                                ) {
-                                    state.recompute_export_plan();
-                                    changed = true;
-                                }
-                                ui.add_space(6.0);
-                                let mut hw = state.snapshot.hwdec_enabled;
-                                if artcraft_mono_toggle_row(
-                                    ui,
-                                    "HARDWARE DECODING (PLAYBACK)",
-                                    pop_w,
-                                    &mut hw,
-                                ) {
-                                    state.send_cmd(PlaybackCommand::SetHardwareDecode(hw));
-                                    state.settings.hardware_decode = hw;
-                                    changed = true;
-                                }
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new("SKIP INTERVAL")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_MUTED),
-                                );
-                                ui.add_space(6.0);
-                                if artcraft_segmented_strip(
-                                    ui,
-                                    "pop_skip_seg",
-                                    &[(5u32, "5"), (10, "10"), (15, "15"), (30, "30")],
-                                    &mut state.settings.skip_interval_secs,
-                                    true,
-                                    true,
-                                ) {
-                                    changed = true;
-                                }
-                                if changed {
-                                    state.save_settings();
-                                }
-
-                                ui.add_space(S_MD);
-                                draw_hairline(ui, pop_w);
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new("02 / DIAGNOSTICS")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_FAINT),
-                                );
-                                ui.add_space(6.0);
-                                let codec_info = if state.snapshot.video_width > 0 {
-                                    let codec = if state.snapshot.video_codec.is_empty() {
-                                        "VIDEO".to_string()
-                                    } else {
-                                        state.snapshot.video_codec.to_uppercase()
-                                    };
-                                    format!(
-                                        "{}×{} / {} ({})",
-                                        state.snapshot.video_width,
-                                        state.snapshot.video_height,
-                                        codec,
-                                        if state.snapshot.active_hwdec.is_empty() {
-                                            "SW".to_string()
-                                        } else {
-                                            state.snapshot.active_hwdec.to_uppercase()
-                                        }
-                                    )
-                                } else if state.switching_video
-                                    || state.loading_from_landing
-                                    || state.snapshot.state == PlaybackState::Loading
-                                {
-                                    "READING…".into()
-                                } else if state.is_audio_only() {
-                                    format!("AUDIO  {}", state.snapshot.audio_codec.to_uppercase())
+                            for (c_idx, &(rate, lbl)) in row.iter().enumerate() {
+                                let x0 =
+                                    grid_rect.min.x + 1.0 + (inner_w * c_idx as f32 / 4.0).round();
+                                let x1 = if c_idx == 3 {
+                                    grid_rect.max.x - 1.0
                                 } else {
-                                    "NO VIDEO".into()
+                                    grid_rect.min.x
+                                        + 1.0
+                                        + (inner_w * (c_idx + 1) as f32 / 4.0).round()
                                 };
-                                ui.label(
-                                    egui::RichText::new(codec_info)
-                                        .size(T_CONTROL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_PRIMARY),
-                                );
-                                ui.add_space(S_XS);
-                                let enc_info = if state.available_hw_encoders.is_empty() {
-                                    "ENCODERS: SOFTWARE (X264/X265)".to_string()
-                                } else {
-                                    format!(
-                                        "HW ENCODERS: {}",
-                                        state
-                                            .available_hw_encoders
-                                            .iter()
-                                            .map(|enc| enc.split('@').next().unwrap_or(enc))
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                            .to_uppercase()
+                                let cell = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+                                let resp = ui
+                                    .interact(
+                                        cell,
+                                        Id::new(("spd_grid", r_idx, c_idx)),
+                                        Sense::click(),
                                     )
-                                };
-                                ui.label(
-                                    egui::RichText::new(enc_info)
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_MUTED),
-                                );
-
-                                ui.add_space(S_MD);
-                                // Two equal-width full-bleed action buttons spanning exact pop_w
-                                let half_w = ((pop_w - S_SM) * 0.5).floor();
-                                let right_w = pop_w - half_w - S_SM;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                                    if artcraft_secondary_btn(
-                                        ui,
-                                        "OPEN FILE…",
-                                        true,
-                                        vec2(half_w, H_BAR_BTN),
-                                    )
-                                    .clicked()
-                                    {
-                                        state.active_popover = ActivePopover::None;
-                                        state.open_file_dialog();
-                                    }
-                                    ui.add_space(S_SM);
-                                    if artcraft_secondary_btn(
-                                        ui,
-                                        "COPY DIAGNOSTICS",
-                                        true,
-                                        vec2(right_w, H_BAR_BTN),
-                                    )
-                                    .clicked()
-                                    {
-                                        state.req_copy_diagnostics =
-                                            Some(state.build_diagnostics_text());
-                                        state.show_toast("DIAGNOSTICS COPIED".into(), false, None);
-                                    }
-                                });
-                                ui.add_space(S_SM);
-                                // The check's state and result are shown on the button itself.
-                                let ver = env!("CARGO_PKG_VERSION");
-                                let update_label = match &state.update_ui {
-                                    UpdateUi::Idle => format!("CHECK FOR UPDATES  /  V{ver}"),
-                                    UpdateUi::Checking => "CHECKING…".to_string(),
-                                    UpdateUi::UpToDate => format!("UP TO DATE  /  V{ver}"),
-                                    UpdateUi::NoReleases => "NO RELEASES PUBLISHED YET".to_string(),
-                                    UpdateUi::Available { version, .. } => {
-                                        format!("VIDE {version} AVAILABLE  ↗")
-                                    }
-                                    UpdateUi::Failed => "COULDN'T CHECK  /  RETRY".to_string(),
-                                };
-                                let (rect, _) =
-                                    ui.allocate_exact_size(vec2(pop_w, H_BAR_BTN), Sense::hover());
-                                // Stable id: the hover animation survives the label changing.
-                                let resp = artcraft_secondary_btn_at(
-                                    ui,
-                                    rect,
-                                    "update_check_btn",
-                                    &update_label,
-                                    state.update_ui != UpdateUi::Checking,
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                let selected = (state.snapshot.rate - rate).abs() < 0.02;
+                                let ht = ease_hover(ui.ctx().animate_bool_with_time(
+                                    Id::new(("spd_grid_h", r_idx, c_idx)),
+                                    resp.hovered(),
+                                    HOVER_ANIM_SECS,
+                                ));
+                                if selected {
+                                    p.rect_filled(
+                                        cell,
+                                        0.0,
+                                        lerp_color(INVERT_BG, INVERT_BG_HOVER, ht),
+                                    );
+                                } else if ht > 0.01 {
+                                    p.rect_filled(cell, 0.0, lerp_color(BG_SUNKEN, INVERT_BG, ht));
+                                }
+                                if c_idx > 0 {
+                                    p.line_segment(
+                                        [pos2(x0, y0), pos2(x0, y1)],
+                                        Stroke::new(1.0_f32, LINE_SOLID),
+                                    );
+                                }
+                                p.text(
+                                    cell.center(),
+                                    Align2::CENTER_CENTER,
+                                    lbl,
+                                    mono(T_CONTROL),
+                                    if selected {
+                                        INVERT_FG
+                                    } else {
+                                        lerp_color(INK_MUTED, INVERT_FG, ht)
+                                    },
                                 );
                                 if resp.clicked() {
-                                    if let UpdateUi::Available { url, .. } = &state.update_ui {
-                                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                    state.send_cmd(PlaybackCommand::SetRate(rate));
+                                    state.active_popover = ActivePopover::None;
+                                }
+                            }
+                        }
+                    }
+                    ActivePopover::Tracks => {
+                        ui.label(
+                            egui::RichText::new("01 / AUDIO")
+                                .size(T_LABEL)
+                                .family(FontFamily::Monospace)
+                                .color(INK_FAINT),
+                        );
+                        ui.add_space(6.0);
+
+                        let mut picked_audio = None;
+                        let mut audio_count = 0usize;
+                        for t in &state.snapshot.tracks {
+                            if t.kind != TrackKind::Audio {
+                                continue;
+                            }
+                            audio_count += 1;
+                            if artcraft_select_row(
+                                ui,
+                                ("aud", t.id),
+                                &t.display_label().to_uppercase(),
+                                t.selected,
+                                pop_w,
+                            )
+                            .clicked()
+                            {
+                                picked_audio = Some(t.id);
+                            }
+                        }
+                        if audio_count == 0 {
+                            ui.label(
+                                egui::RichText::new("NO AUDIO TRACKS")
+                                    .size(T_LABEL)
+                                    .family(FontFamily::Monospace)
+                                    .color(INK_FAINT),
+                            );
+                        }
+                        if let Some(id) = picked_audio {
+                            state.send_cmd(PlaybackCommand::SelectAudioTrack(Some(id)));
+                        }
+
+                        ui.add_space(S_MD);
+                        draw_hairline(ui, pop_w);
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("02 / SUBTITLES")
+                                .size(T_LABEL)
+                                .family(FontFamily::Monospace)
+                                .color(INK_FAINT),
+                        );
+                        ui.add_space(6.0);
+
+                        let any_sub = state
+                            .snapshot
+                            .tracks
+                            .iter()
+                            .any(|t| t.kind == TrackKind::Subtitle && t.selected);
+                        let mut picked_sub: Option<Option<i64>> = None;
+                        if artcraft_select_row(ui, ("sub_off", 0i64), "OFF", !any_sub, pop_w)
+                            .clicked()
+                        {
+                            picked_sub = Some(None);
+                        }
+                        for t in &state.snapshot.tracks {
+                            if t.kind != TrackKind::Subtitle {
+                                continue;
+                            }
+                            if artcraft_select_row(
+                                ui,
+                                ("sub", t.id),
+                                &t.display_label().to_uppercase(),
+                                t.selected,
+                                pop_w,
+                            )
+                            .clicked()
+                            {
+                                picked_sub = Some(Some(t.id));
+                            }
+                        }
+                        if let Some(sel) = picked_sub {
+                            state.send_cmd(PlaybackCommand::SelectSubtitleTrack(sel));
+                        }
+
+                        ui.add_space(S_SM);
+                        if artcraft_secondary_btn(
+                            ui,
+                            "LOAD SUBTITLE FILE…",
+                            true,
+                            vec2(pop_w, H_BAR_BTN),
+                        )
+                        .clicked()
+                        {
+                            state.open_subtitle_dialog();
+                        }
+
+                        // Aligned subtitle delay stepper row
+                        ui.add_space(10.0);
+                        let (delay_rect, _) =
+                            ui.allocate_exact_size(vec2(pop_w, 26.0), Sense::hover());
+                        ui.painter().text(
+                            pos2(delay_rect.min.x, delay_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("DELAY  {:+.1}S", state.snapshot.subtitle_delay),
+                            mono(T_LABEL),
+                            INK_MUTED,
+                        );
+                        let step_rect = Rect::from_min_size(
+                            pos2(delay_rect.max.x - 126.0, delay_rect.min.y),
+                            vec2(126.0, 26.0),
+                        );
+                        let p = ui.painter();
+                        p.rect_filled(step_rect, 0.0, BG_SUNKEN);
+                        p.rect_stroke(
+                            step_rect,
+                            0.0,
+                            Stroke::new(1.0_f32, LINE_SOLID),
+                            StrokeKind::Inside,
+                        );
+                        let step_items: [(&str, f64); 3] =
+                            [("-0.1", -0.1), ("0", 0.0), ("+0.1", 0.1)];
+                        let sw = (step_rect.width() - 2.0) / 3.0;
+                        for (idx, (lbl, delta)) in step_items.iter().enumerate() {
+                            let x0 = step_rect.min.x + 1.0 + (sw * idx as f32).round();
+                            let x1 = if idx == 2 {
+                                step_rect.max.x - 1.0
+                            } else {
+                                step_rect.min.x + 1.0 + (sw * (idx + 1) as f32).round()
+                            };
+                            let cell = Rect::from_min_max(
+                                pos2(x0, step_rect.min.y + 1.0),
+                                pos2(x1, step_rect.max.y - 1.0),
+                            );
+                            let r = ui
+                                .interact(cell, Id::new(("sub_delay", idx)), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            let ht = ease_hover(ui.ctx().animate_bool_with_time(
+                                Id::new(("sub_delay_h", idx)),
+                                r.hovered(),
+                                HOVER_ANIM_SECS,
+                            ));
+                            if ht > 0.01 {
+                                p.rect_filled(cell, 0.0, lerp_color(BG_SUNKEN, INVERT_BG, ht));
+                            }
+                            if idx > 0 {
+                                p.line_segment(
+                                    [
+                                        pos2(x0, step_rect.min.y + 1.0),
+                                        pos2(x0, step_rect.max.y - 1.0),
+                                    ],
+                                    Stroke::new(1.0_f32, LINE_SOLID),
+                                );
+                            }
+                            p.text(
+                                cell.center(),
+                                Align2::CENTER_CENTER,
+                                *lbl,
+                                mono(T_LABEL),
+                                lerp_color(INK_PRIMARY, INVERT_FG, ht),
+                            );
+                            if r.clicked() {
+                                let next = if *delta == 0.0 {
+                                    0.0
+                                } else {
+                                    state.snapshot.subtitle_delay + *delta
+                                };
+                                state.send_cmd(PlaybackCommand::SetSubtitleDelay(next));
+                            }
+                        }
+                    }
+                    ActivePopover::Settings => {
+                        // PLAYBACK | INTERFACE — mirrors Export's NATIVE | GIF segmented tabs.
+                        let mut tab = state.settings_tab;
+                        if artcraft_segmented_strip(
+                            ui,
+                            "settings_tab_seg",
+                            &[
+                                (SettingsTab::Playback, "PLAYBACK"),
+                                (SettingsTab::Interface, "INTERFACE"),
+                            ],
+                            &mut tab,
+                            true,
+                            true,
+                        ) {
+                            state.settings_tab = tab;
+                        }
+
+                        ui.add_space(S_MD);
+
+                        // Fixed body height matching both tabs' exact content height so switching
+                        // never jumps and top/bottom frame margins stay symmetric (no bottom chin).
+                        const BODY_H: f32 = 268.0;
+                        let tab_a = state.settings_tab_alpha.clamp(0.0, 1.0);
+                        let tab_slide = (1.0 - tab_a) * 5.0;
+                        let (body_rect, _) =
+                            ui.allocate_exact_size(vec2(pop_w, BODY_H), Sense::hover());
+                        let animated_body = Rect::from_min_size(
+                            pos2(body_rect.min.x, body_rect.min.y + tab_slide),
+                            body_rect.size(),
+                        );
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(animated_body), |ui| {
+                            ui.set_clip_rect(body_rect);
+                            ui.multiply_opacity(tab_a);
+                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                            let mut changed = false;
+                            match state.settings_tab {
+                                SettingsTab::Playback => {
+                                    if artcraft_mono_toggle_row(
+                                        ui,
+                                        "LOOP FILE",
+                                        pop_w,
+                                        &mut state.settings.loop_video,
+                                    ) {
+                                        state.send_cmd(PlaybackCommand::SetLoopFile(
+                                            state.settings.loop_video,
+                                        ));
+                                        changed = true;
+                                    }
+                                    ui.add_space(7.0);
+                                    changed |= artcraft_mono_toggle_row(
+                                        ui,
+                                        "AUTO-PLAY NEXT IN FOLDER",
+                                        pop_w,
+                                        &mut state.settings.auto_advance_folder,
+                                    );
+                                    ui.add_space(7.0);
+                                    changed |= artcraft_mono_toggle_row(
+                                        ui,
+                                        "WRAP FOLDER NAVIGATION",
+                                        pop_w,
+                                        &mut state.settings.wrap_folder_navigation,
+                                    );
+                                    ui.add_space(7.0);
+                                    changed |= artcraft_mono_toggle_row(
+                                        ui,
+                                        "RESUME WHERE YOU LEFT OFF",
+                                        pop_w,
+                                        &mut state.settings.resume_playback,
+                                    );
+                                    ui.add_space(7.0);
+                                    let mut hw = state.snapshot.hwdec_enabled;
+                                    if artcraft_mono_toggle_row(
+                                        ui,
+                                        "HARDWARE DECODING",
+                                        pop_w,
+                                        &mut hw,
+                                    ) {
+                                        state.send_cmd(PlaybackCommand::SetHardwareDecode(hw));
+                                        state.settings.hardware_decode = hw;
+                                        changed = true;
+                                    }
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        egui::RichText::new("SKIP INTERVAL")
+                                            .size(T_LABEL)
+                                            .family(FontFamily::Monospace)
+                                            .color(INK_MUTED),
+                                    );
+                                    ui.add_space(6.0);
+                                    if artcraft_segmented_strip(
+                                        ui,
+                                        "pop_skip_seg",
+                                        &[(5u32, "5"), (10, "10"), (15, "15"), (30, "30")],
+                                        &mut state.settings.skip_interval_secs,
+                                        true,
+                                        true,
+                                    ) {
+                                        changed = true;
+                                    }
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        egui::RichText::new("VIDEO FIT")
+                                            .size(T_LABEL)
+                                            .family(FontFamily::Monospace)
+                                            .color(INK_MUTED),
+                                    );
+                                    ui.add_space(6.0);
+                                    let mut fit = state.snapshot.fit_mode;
+                                    if artcraft_segmented_strip(
+                                        ui,
+                                        "pop_fit_seg",
+                                        &[
+                                            (VideoFitMode::Fit, "FIT"),
+                                            (VideoFitMode::Fill, "FILL"),
+                                            (VideoFitMode::Original, "1:1"),
+                                        ],
+                                        &mut fit,
+                                        true,
+                                        true,
+                                    ) {
+                                        state.send_cmd(PlaybackCommand::SetVideoFitMode(fit));
+                                    }
+                                }
+                                SettingsTab::Interface => {
+                                    if artcraft_mono_toggle_row(
+                                        ui,
+                                        "LOCK WINDOW ASPECT RATIO",
+                                        pop_w,
+                                        &mut state.settings.lock_aspect_ratio,
+                                    ) {
+                                        state.aspect_lock_changed = true;
+                                        changed = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new("DEFAULT OPEN SIZE")
+                                            .size(T_LABEL)
+                                            .family(FontFamily::Monospace)
+                                            .color(INK_MUTED),
+                                    );
+                                    ui.add_space(6.0);
+                                    if artcraft_segmented_strip(
+                                        ui,
+                                        "pop_open_size_seg",
+                                        &[
+                                            (DefaultVideoSize::Half, "50%"),
+                                            (DefaultVideoSize::Native, "100%"),
+                                            (DefaultVideoSize::Double, "200%"),
+                                            (DefaultVideoSize::AutoFit, "AUTO"),
+                                        ],
+                                        &mut state.settings.default_video_size,
+                                        true,
+                                        true,
+                                    ) {
+                                        changed = true;
+                                    }
+
+                                    ui.add_space(11.0);
+                                    draw_hairline(ui, pop_w);
+                                    ui.add_space(5.0);
+
+                                    if artcraft_mono_toggle_row(
+                                        ui,
+                                        "MP4/MOV: EXACT CUT BY HIDING FRAMES",
+                                        pop_w,
+                                        &mut state.settings.edit_list_cuts,
+                                    ) {
+                                        state.recompute_export_plan();
+                                        changed = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    if artcraft_mono_toggle_row(
+                                        ui,
+                                        "CPU ENCODING (SLOWER / BETTER QUALITY)",
+                                        pop_w,
+                                        &mut state.settings.quality_first_encoding,
+                                    ) {
+                                        state.recompute_export_plan();
+                                        changed = true;
+                                    }
+
+                                    ui.add_space(6.0);
+                                    draw_hairline(ui, pop_w);
+                                    ui.add_space(10.0);
+
+                                    let codec_info = if state.snapshot.video_width > 0 {
+                                        let codec = if state.snapshot.video_codec.is_empty() {
+                                            "VIDEO".to_string()
+                                        } else {
+                                            state.snapshot.video_codec.to_uppercase()
+                                        };
+                                        format!(
+                                            "{}×{} / {} ({})",
+                                            state.snapshot.video_width,
+                                            state.snapshot.video_height,
+                                            codec,
+                                            if state.snapshot.active_hwdec.is_empty() {
+                                                "SW".to_string()
+                                            } else {
+                                                state.snapshot.active_hwdec.to_uppercase()
+                                            }
+                                        )
+                                    } else if state.switching_video
+                                        || state.loading_from_landing
+                                        || state.snapshot.state == PlaybackState::Loading
+                                    {
+                                        "READING…".into()
+                                    } else if state.is_audio_only() {
+                                        format!(
+                                            "AUDIO  {}",
+                                            state.snapshot.audio_codec.to_uppercase()
+                                        )
                                     } else {
-                                        state.check_for_updates();
+                                        "NO VIDEO".into()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&codec_info)
+                                                .size(T_CONTROL)
+                                                .family(FontFamily::Monospace)
+                                                .color(INK_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&codec_info);
+                                    ui.add_space(3.0);
+                                    let enc_info = if state.available_hw_encoders.is_empty() {
+                                        "ENCODERS: SOFTWARE (X264/X265)".to_string()
+                                    } else {
+                                        format!(
+                                            "HW ENCODERS: {}",
+                                            state
+                                                .available_hw_encoders
+                                                .iter()
+                                                .map(|enc| enc.split('@').next().unwrap_or(enc))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                                .to_uppercase()
+                                        )
+                                    };
+                                    // Keep diagnostics strictly single-line so multi-GPU encoder
+                                    // lists can never wrap and clip the action buttons below.
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&enc_info)
+                                                .size(T_LABEL)
+                                                .family(FontFamily::Monospace)
+                                                .color(INK_MUTED),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&enc_info);
+
+                                    ui.add_space(8.0);
+                                    // Two equal-width full-bleed action buttons spanning exact pop_w
+                                    let half_w = ((pop_w - S_SM) * 0.5).floor();
+                                    let right_w = pop_w - half_w - S_SM;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                        if artcraft_secondary_btn(
+                                            ui,
+                                            "OPEN FILE…",
+                                            true,
+                                            vec2(half_w, H_BAR_BTN),
+                                        )
+                                        .clicked()
+                                        {
+                                            state.active_popover = ActivePopover::None;
+                                            state.open_file_dialog();
+                                        }
+                                        ui.add_space(S_SM);
+                                        if artcraft_secondary_btn(
+                                            ui,
+                                            "COPY DIAGNOSTICS",
+                                            true,
+                                            vec2(right_w, H_BAR_BTN),
+                                        )
+                                        .clicked()
+                                        {
+                                            state.req_copy_diagnostics =
+                                                Some(state.build_diagnostics_text());
+                                            state.show_toast(
+                                                "DIAGNOSTICS COPIED".into(),
+                                                false,
+                                                None,
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    // The check's state and result are shown on the button itself.
+                                    let ver = env!("CARGO_PKG_VERSION");
+                                    let update_label = match &state.update_ui {
+                                        UpdateUi::Idle => {
+                                            format!("CHECK FOR UPDATES  /  V{ver}")
+                                        }
+                                        UpdateUi::Checking => "CHECKING…".to_string(),
+                                        UpdateUi::UpToDate => {
+                                            format!("UP TO DATE  /  V{ver}")
+                                        }
+                                        UpdateUi::NoReleases => {
+                                            "NO RELEASES PUBLISHED YET".to_string()
+                                        }
+                                        UpdateUi::Available { version, .. } => {
+                                            format!("VIDE {version} AVAILABLE  ↗")
+                                        }
+                                        UpdateUi::Failed => "COULDN'T CHECK  /  RETRY".to_string(),
+                                    };
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        vec2(pop_w, H_BAR_BTN),
+                                        Sense::hover(),
+                                    );
+                                    // Stable id: the hover animation survives the label changing.
+                                    let resp = artcraft_secondary_btn_at(
+                                        ui,
+                                        rect,
+                                        "update_check_btn",
+                                        &update_label,
+                                        state.update_ui != UpdateUi::Checking,
+                                    );
+                                    if resp.clicked() {
+                                        if let UpdateUi::Available { url, .. } = &state.update_ui {
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                        } else {
+                                            state.check_for_updates();
+                                        }
                                     }
                                 }
                             }
-                            ActivePopover::None => {}
-                        }
-                    });
+                            if changed {
+                                state.save_settings();
+                            }
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    Id::new("settings_tab_used_h"),
+                                    ui.min_rect().height(),
+                                );
+                                d.insert_temp(Id::new("settings_tab_body_h"), BODY_H);
+                            });
+                        });
+                    }
+                    ActivePopover::None => {}
+                }
             });
             if pointer_pos.is_some_and(|p| resp.response.rect.contains(p)) {
                 hovered = true;
@@ -5050,7 +5110,7 @@ mod landing_tests {
         // the popover there (e.g. CHECK FOR UPDATES) belongs to the popover, not the bar.
         let ctx = egui::Context::default();
         apply_artcraft_theme(&ctx);
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 300.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 420.0));
         let mut state = AppState::for_ui_test();
         state.snapshot.path = Some("clip.mp4".into());
         state.snapshot.duration_secs = 100.0;
@@ -5121,6 +5181,89 @@ mod landing_tests {
         assert!(!pop.contains(bar_pos));
         assert!(!is_overlay_layer_at(&ctx, bar_pos));
         assert!(is_overlay_layer_at(&ctx, pos));
+    }
+
+    #[test]
+    fn settings_tabs_fit_without_clipping_or_jumping() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        // Alt+1 on 1080p: 960x540 window — settings must sit cleanly above the bar with no scroll.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let mut state = AppState::for_ui_test();
+        state.snapshot.path = Some("clip.mp4".into());
+        state.snapshot.duration_secs = 100.0;
+        state.snapshot.video_width = 1920;
+        state.snapshot.video_height = 1080;
+        state.snapshot.video_codec = "h264".into();
+        state.snapshot.active_hwdec = "d3d11va".into();
+        state.available_hw_encoders = vec![
+            "h264_amf@amd".into(),
+            "hevc_amf@amd".into(),
+            "av1_amf@amd".into(),
+            "h264_qsv@intel".into(),
+            "hevc_qsv@intel".into(),
+            "av1_qsv@intel".into(),
+            "h264_nvenc@nvidia".into(),
+            "hevc_nvenc@nvidia".into(),
+        ];
+        state.hud_alpha = 1.0;
+        state.active_popover = ActivePopover::Settings;
+        state.rendered_popover = ActivePopover::Settings;
+        state.popover_alpha = 1.0;
+
+        let mut measure = |tab: SettingsTab, t: f64| {
+            state.settings_tab = tab;
+            state.settings_tab_alpha = 1.0;
+            for step in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t + step as f64 / 60.0),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        draw_ui(ctx, &mut state);
+                    },
+                );
+            }
+            let pop = ctx
+                .memory(|m| m.area_rect(Id::new("osc_popover")))
+                .expect("settings popover rect");
+            let bar = ctx
+                .data(|d| d.get_temp::<Rect>(Id::new("osc_bar_rect")))
+                .expect("bottom bar rect");
+            let used_h = ctx
+                .data(|d| d.get_temp::<f32>(Id::new("settings_tab_used_h")))
+                .expect("used height recorded");
+            let body_h = ctx
+                .data(|d| d.get_temp::<f32>(Id::new("settings_tab_body_h")))
+                .expect("body height recorded");
+            (pop, bar, used_h, body_h)
+        };
+
+        let (pop_pb, bar, used_pb, body_h) = measure(SettingsTab::Playback, 0.0);
+        let (pop_iface, _, used_iface, _) = measure(SettingsTab::Interface, 1.0);
+
+        assert!(
+            used_pb <= body_h && (body_h - used_pb) < 0.5,
+            "Playback tab content ({used_pb}px) must exactly match BODY_H ({body_h}px)"
+        );
+        assert!(
+            used_iface <= body_h && (body_h - used_iface) < 0.5,
+            "Interface tab content ({used_iface}px) must exactly match BODY_H ({body_h}px)"
+        );
+        assert!(
+            (used_pb - used_iface).abs() < 0.5,
+            "Playback ({used_pb}px) and Interface ({used_iface}px) content heights must match"
+        );
+        assert!(
+            (pop_pb.height() - pop_iface.height()).abs() < 0.5,
+            "switching settings tabs must not jump height: {pop_pb:?} vs {pop_iface:?}"
+        );
+        assert!(
+            pop_pb.max.y <= bar.min.y,
+            "settings popover ({pop_pb:?}) should sit above the bottom bar ({bar:?}) at 960x540"
+        );
     }
 
     #[test]

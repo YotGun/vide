@@ -6,6 +6,26 @@ fn snap(v: f32) -> f32 {
     v.round()
 }
 
+/// Compute physical-pixel-snapped rect bounds for a single `(x, y, w, h)` cell on the 16x16 grid.
+/// Snapping the grid origin first keeps icons identical across window widths, and clamping non-zero
+/// spans to at least 1 physical pixel guarantees thin 1-unit borders never collapse to 0 px.
+#[inline]
+fn snapped_pixel_rect(origin: Pos2, scale: f32, ppp: f32, (x, y, w, h): (u8, u8, u8, u8)) -> Rect {
+    let ox = (origin.x * ppp).round();
+    let oy = (origin.y * ppp).round();
+    let x0 = ox + (x as f32 * scale * ppp).round();
+    let mut x1 = ox + ((x + w) as f32 * scale * ppp).round();
+    if w > 0 && x1 <= x0 {
+        x1 = x0 + 1.0;
+    }
+    let y0 = oy + (y as f32 * scale * ppp).round();
+    let mut y1 = oy + ((y + h) as f32 * scale * ppp).round();
+    if h > 0 && y1 <= y0 {
+        y1 = y0 + 1.0;
+    }
+    Rect::from_min_max(pos2(x0 / ppp, y0 / ppp), pos2(x1 / ppp, y1 / ppp))
+}
+
 /// Render rectangular regions on a 16x16 pixel-art grid.
 #[inline]
 fn paint_pixel_rects(
@@ -21,15 +41,9 @@ fn paint_pixel_rects(
     // Snap shared edges to physical pixels. A mesh keeps even isolated 1x1
     // details intact without antialiasing each rectangle separately.
     let ppp = painter.ctx().pixels_per_point();
-    let point = |x: u8, y: u8| {
-        pos2(
-            ((origin.x + x as f32 * scale) * ppp).round() / ppp,
-            ((origin.y + y as f32 * scale) * ppp).round() / ppp,
-        )
-    };
     let mut mesh = egui::Mesh::default();
-    for &(x, y, w, h) in rects {
-        mesh.add_colored_rect(Rect::from_min_max(point(x, y), point(x + w, y + h)), color);
+    for &rect in rects {
+        mesh.add_colored_rect(snapped_pixel_rect(origin, scale, ppp, rect), color);
     }
     painter.add(mesh);
 }
@@ -382,4 +396,33 @@ pub fn paint_app_icon(painter: &Painter, center: Pos2, side: f32) {
         Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
         Color32::WHITE,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_icon_thin_edges_never_collapse_across_origins_and_dpi() {
+        let subtitle_left_edge = (0, 4, 1, 8);
+        let subtitle_right_edge = (15, 4, 1, 8);
+        let subtitle_top_edge = (0, 3, 16, 1);
+
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            for size in [15.0_f32, 16.0] {
+                let scale = size / 16.0;
+                for sub_px in 0..20 {
+                    let frac = sub_px as f32 * 0.05;
+                    let origin = pos2(100.0 + frac, 200.0 + frac);
+                    for cell in [subtitle_left_edge, subtitle_right_edge, subtitle_top_edge] {
+                        let r = snapped_pixel_rect(origin, scale, ppp, cell);
+                        assert!(
+                            r.width() * ppp >= 0.99 && r.height() * ppp >= 0.99,
+                            "collapsed rect {r:?} at ppp={ppp} size={size} origin={origin:?} cell={cell:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
