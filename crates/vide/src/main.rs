@@ -1433,21 +1433,18 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     && self.state.settings_alpha <= 0.01
                     && (!consumed_by_egui
                         || (self.state.trim_mode
-                            && self.state.active_popover == ActivePopover::None
-                            && (self.modifiers.control_key()
-                                || self.modifiers.super_key()
-                                || self.modifiers.shift_key()))) =>
+                            && self.state.active_popover == ActivePopover::None)) =>
             {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(x, y) => {
-                        if y == 0. && self.modifiers.shift_key() {
+                        if y == 0. && (self.modifiers.shift_key() || self.state.trim_mode) {
                             x as f64
                         } else {
                             y as f64
                         }
                     }
                     MouseScrollDelta::PixelDelta(p) => {
-                        if p.y == 0. && self.modifiers.shift_key() {
+                        if p.y == 0. && (self.modifiers.shift_key() || self.state.trim_mode) {
                             p.x / 40.
                         } else {
                             p.y / 40.0
@@ -1455,11 +1452,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     }
                 };
                 if dy.abs() > 0.01 {
-                    if self.state.trim_mode
-                        && (self.modifiers.control_key()
-                            || self.modifiers.super_key()
-                            || self.modifiers.shift_key())
-                    {
+                    if self.state.trim_mode {
                         let cursor = self
                             .gl_rt
                             .as_ref()
@@ -1472,11 +1465,11 @@ impl ApplicationHandler<UserEvent> for VideApp {
                             .map_or(0.5, |(bar, p)| {
                                 ((p.x - bar.left() - 18.) / (bar.width() - 36.)).clamp(0., 1.)
                             });
-                        if self.modifiers.shift_key() {
-                            self.state.zoom_timeline(cursor, 1., -0.1 * dy as f32)
-                        } else {
+                        if self.modifiers.control_key() || self.modifiers.super_key() {
                             self.state
                                 .zoom_timeline(cursor, 1.25f32.powf(-dy as f32), 0.)
+                        } else {
+                            self.state.zoom_timeline(cursor, 1., -0.1 * dy as f32)
                         }
                     } else if self.state.settings.preferences.scroll_seek {
                         let delta_secs = dy * self.state.settings.skip_interval_secs as f64;

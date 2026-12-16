@@ -353,7 +353,7 @@ fn native_summary(ui: &mut egui::Ui, s: &AppState, w: f32, dur: i64) {
     );
 }
 
-fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str) {
+fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str) -> bool {
     const TOKENS: &[(&str, &str, &str)] = &[
         ("{name}", "+{NAME}", "SOURCE FILENAME"),
         (
@@ -388,6 +388,8 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
         rows.last_mut().unwrap().push((tok, label, desc, chip_w));
     }
 
+    let mut inserted = false;
+    let row_count = rows.len();
     for (ri, row_tokens) in rows.into_iter().enumerate() {
         let (line, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
         if ri == 0 {
@@ -396,7 +398,7 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
                 Align2::LEFT_CENTER,
                 "TOKENS",
                 mono(T_LABEL),
-                INK_FAINT,
+                INK_PRIMARY,
             );
         }
         let mut x = line.min.x + left_offset;
@@ -423,7 +425,7 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
                 Align2::CENTER_CENTER,
                 label,
                 mono(T_MICRO),
-                lerp_color(INK_MUTED, INK_STRONG, ht),
+                lerp_color(INK_PRIMARY, INK_STRONG, ht),
             );
             resp.clone()
                 .artcraft_tip(format!("INSERT {} — {desc}", tok.to_uppercase()));
@@ -432,11 +434,46 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
                     pattern.push('_');
                 }
                 pattern.push_str(tok);
+                inserted = true;
             }
             x += cw + 4.0;
         }
-        ui.add_space(2.0);
+        if ri + 1 < row_count {
+            ui.add_space(4.0);
+        }
     }
+    inserted
+}
+
+fn token_chips_height(ui: &egui::Ui, w: f32) -> f32 {
+    const LABELS: &[&str] = &[
+        "+{NAME}",
+        "+{INDEX:03}",
+        "+{IN}",
+        "+{OUT}",
+        "+{DATE}",
+        "+{TIME}",
+    ];
+    let avail_w = (w - 78.0).max(80.0);
+    let mut rows = 1usize;
+    let mut row_w = 0.0_f32;
+    for &label in LABELS {
+        let chip_w = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), mono(T_MICRO), INK_MUTED)
+            .size()
+            .x
+            + 10.0;
+        if row_w > 0.0 && row_w + 4.0 + chip_w > avail_w {
+            rows += 1;
+            row_w = 0.0;
+        }
+        if row_w > 0.0 {
+            row_w += 4.0;
+        }
+        row_w += chip_w;
+    }
+    rows as f32 * 20.0 + rows.saturating_sub(1) as f32 * 4.0
 }
 
 fn quick_fields(
@@ -496,20 +533,74 @@ fn quick_fields(
             },
             |p| p.display().to_string().to_uppercase(),
         );
+    ui.add_space(4.);
     detail_row(ui, w, "FOLDER", &path, INK_MUTED);
-    ui.add_space(6.);
+    ui.add_space(10.);
+    let mut pattern_resp = None;
     artcraft_form_row(ui, "FILE NAME", w, |ui| {
-        field(
+        let resp = field(
             ui,
             &format!("{id_prefix}_pattern"),
             &mut q.pattern,
             "{name}_clip_{index:03}",
             ui.available_width(),
-        )
-        .changed()
+        );
+        let changed = resp.changed();
+        pattern_resp = Some(resp);
+        changed
     });
+    let tokens_rect_key = Id::new((id_prefix, "tokens_rect"));
+    let tokens_open_key = Id::new((id_prefix, "tokens_open"));
+    let was_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(tokens_open_key))
+        .unwrap_or(false);
+    let pointer_in_tokens = was_open
+        && ui
+            .ctx()
+            .data(|d| d.get_temp::<Rect>(tokens_rect_key))
+            .is_some_and(|tr| {
+                ui.ctx().input(|i| {
+                    i.pointer
+                        .interact_pos()
+                        .or_else(|| i.pointer.hover_pos())
+                        .is_some_and(|p| tr.expand(4.0).contains(p))
+                })
+            });
+    let field_focused = pattern_resp.as_ref().is_some_and(|r| r.has_focus());
+    let show_tokens = field_focused || pointer_in_tokens;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(tokens_open_key, show_tokens));
+    let tokens_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        Id::new((id_prefix, "tokens_anim")),
+        show_tokens,
+        if reset { 0.0 } else { 0.18 },
+    ));
+    if tokens_t > 0.01 {
+        let full_h = 6.0 + token_chips_height(ui, w);
+        let (slot, _) = ui.allocate_exact_size(vec2(w, full_h * tokens_t), Sense::hover());
+        ui.ctx().data_mut(|d| d.insert_temp(tokens_rect_key, slot));
+        let slide = -(1.0 - tokens_t) * 6.0;
+        let inner = Rect::from_min_size(slot.min + vec2(0.0, 6.0 + slide), vec2(w, full_h - 6.0));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        child.set_clip_rect(child.clip_rect().intersect(slot));
+        child.multiply_opacity(tokens_t);
+        if !show_tokens {
+            child.disable();
+        }
+        child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        let inserted = token_chips(&mut child, w, &mut q.pattern, id_prefix);
+        if inserted && let Some(resp) = &pattern_resp {
+            resp.request_focus();
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<Rect>(tokens_rect_key));
+    }
     ui.add_space(4.);
-    token_chips(ui, w, &mut q.pattern, id_prefix);
     if let Some(t) = sel.as_ref() {
         match s.preview_path(q, t) {
             Ok(path) => detail_row(
@@ -535,7 +626,7 @@ fn quick_fields(
         detail_row(ui, w, "PREVIEW", "ENTER A FILENAME PATTERN", DANGER_RED);
         valid = false;
     }
-    ui.add_space(6.);
+    ui.add_space(10.);
     artcraft_form_row(ui, "MODE", w, |ui| {
         artcraft_segmented_strip(
             ui,
@@ -550,7 +641,7 @@ fn quick_fields(
             true,
         )
     });
-    ui.add_space(S_SM);
+    ui.add_space(10.);
     // Keep the mode switch and save action stationary. Both panels occupy four rows.
     let id = Id::new(if id_prefix == "quick" {
         "quick_mode_transition"

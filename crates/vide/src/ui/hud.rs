@@ -88,11 +88,7 @@ fn status_chip(
     } else {
         lerp_color(LINE_SOLID, LINE_STRONG, ht)
     };
-    let fg = if chip.accent {
-        lerp_color(INK_PRIMARY, INK_STRONG, ht)
-    } else {
-        lerp_color(INK_MUTED, INK_STRONG, ht)
-    };
+    let fg = lerp_color(INK_PRIMARY, INK_STRONG, ht);
     p.rect_filled(rect, 0.0, with_alpha(bg, chip.alpha));
     p.rect_stroke(
         rect,
@@ -188,7 +184,8 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
         ActivePopover::Folder,
         a,
     );
-    x -= width + 4.;
+    // Match visual glyph-to-border spacing with the PiP-to-Pin gap (5px inner icon pad + 10px = 15px).
+    x -= width + 10.;
 
     if !s.is_audio_only() {
         let pip_rect = Rect::from_center_size(pos2(x - 12., y), vec2(24., 22.));

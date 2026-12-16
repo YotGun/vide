@@ -47,7 +47,6 @@ struct SettingMeta {
     id: SettingId,
     category: SettingsCategory,
     title: &'static str,
-    description: &'static str,
     keywords: &'static str,
 }
 
@@ -56,183 +55,157 @@ const SETTINGS_META: &[SettingMeta] = &[
         id: SettingId::LoopVideo,
         category: SettingsCategory::Playback,
         title: "LOOP CURRENT FILE",
-        description: "RESTART VIDEO AUTOMATICALLY AT THE END.",
-        keywords: "repeat loop replay playback",
+        keywords: "repeat loop replay playback restart end automatically",
     },
     SettingMeta {
         id: SettingId::ResumePlayback,
         category: SettingsCategory::Playback,
         title: "RESUME PLAYBACK POSITION",
-        description: "SAVE AND RESTORE WHERE YOU LEFT OFF PER FILE.",
-        keywords: "resume position timestamp remember history",
+        keywords: "resume position timestamp remember history save restore left off",
     },
     SettingMeta {
         id: SettingId::RememberTracks,
         category: SettingsCategory::Playback,
         title: "REMEMBER TRACKS & SPEED",
-        description: "RESTORE AUDIO, SUBTITLES AND PLAYBACK SPEED PER FILE.",
-        keywords: "tracks audio subtitle speed rate recall per file",
+        keywords: "tracks audio subtitle speed rate recall restore per file",
     },
     SettingMeta {
         id: SettingId::SkipInterval,
         category: SettingsCategory::Playback,
         title: "ARROW KEY SKIP INTERVAL",
-        description: "HOLD SHIFT WITH LEFT/RIGHT TO JUMP 2× (MIN 30S).",
-        keywords: "seek skip jump arrow left right seconds 5s 10s 15s 30s",
+        keywords: "seek skip jump arrow left right shift 2x seconds 5s 10s 15s 30s",
     },
     SettingMeta {
         id: SettingId::AutoAdvance,
         category: SettingsCategory::Playback,
         title: "AUTO-PLAY NEXT FILE IN FOLDER",
-        description: "OPEN THE NEXT FILE AUTOMATICALLY WHEN PLAYBACK ENDS.",
-        keywords: "autoplay next folder playlist queue advance",
+        keywords: "autoplay next folder playlist queue advance ends automatically",
     },
     SettingMeta {
         id: SettingId::WrapFolder,
         category: SettingsCategory::Playback,
         title: "LOOP FOLDER AT START & END",
-        description: "WRAP FROM THE LAST FILE BACK TO THE FIRST.",
-        keywords: "wrap folder navigation loop playlist cycle",
+        keywords: "wrap folder navigation loop playlist cycle first last",
     },
     SettingMeta {
         id: SettingId::HardwareDecode,
         category: SettingsCategory::VideoAudio,
         title: "HARDWARE DECODING",
-        description: "USE GPU ACCELERATION FOR LOWER CPU USAGE.",
-        keywords: "hwdec gpu dxva d3d11 vulkan performance decode",
+        keywords: "hwdec gpu acceleration cpu usage dxva d3d11 vulkan performance decode",
     },
     SettingMeta {
         id: SettingId::VideoFit,
         category: SettingsCategory::VideoAudio,
         title: "VIDEO FIT MODE",
-        description: "HOW VIDEO SCALES IN WINDOW. PRESS A ANYTIME TO CYCLE.",
-        keywords: "fit fill crop scale 1:1 original aspect zoom",
+        keywords: "fit fill crop scale 1:1 original aspect zoom window cycle",
     },
     SettingMeta {
         id: SettingId::VolumeBoost,
         category: SettingsCategory::VideoAudio,
         title: "VOLUME BOOST UP TO 200%",
-        description: "ALLOW VOLUME PAST 100% WITH PEAK LIMITING.",
-        keywords: "audio gain boost 200 limiter loud amplifier sound",
+        keywords: "audio gain boost 200 peak limiter limiting loud amplifier sound",
     },
     SettingMeta {
         id: SettingId::SubLanguages,
         category: SettingsCategory::Subtitles,
         title: "PREFERRED SUBTITLE LANGUAGES",
-        description: "COMMA-SEPARATED ISO CODES IN PRIORITY ORDER (EN,FR,JA).",
-        keywords: "subtitle language iso captions preferred default",
+        keywords: "subtitle language iso codes priority captions preferred default en fr ja",
     },
     SettingMeta {
         id: SettingId::SubSize,
         category: SettingsCategory::Subtitles,
         title: "SUBTITLE TEXT SIZE",
-        description: "FONT SCALE FOR RENDERED SUBTITLE TRACKS.",
-        keywords: "subtitle font size captions text scale",
+        keywords: "subtitle font size captions text scale rendered",
     },
     SettingMeta {
         id: SettingId::SubPosition,
         category: SettingsCategory::Subtitles,
         title: "SUBTITLE VERTICAL POSITION",
-        description: "PLACE SUBTITLES AT TOP, RAISED OR BOTTOM.",
-        keywords: "subtitle position top raised bottom base captions",
+        keywords: "subtitle position top raised bottom vertical base captions",
     },
     SettingMeta {
         id: SettingId::SubOutline,
         category: SettingsCategory::Subtitles,
         title: "SUBTITLE OUTLINE THICKNESS",
-        description: "BORDER STROKE AROUND SUBTITLES FOR CONTRAST.",
-        keywords: "subtitle outline border stroke readability captions",
+        keywords: "subtitle outline border thickness stroke contrast readability captions",
     },
     SettingMeta {
         id: SettingId::SubBackground,
         category: SettingsCategory::Subtitles,
         title: "DARK SUBTITLE BACKDROP",
-        description: "SEMI-TRANSPARENT DARK BOX BEHIND SUBTITLES.",
-        keywords: "subtitle background box opaque backdrop captions",
+        keywords: "subtitle background box dark opaque transparent backdrop captions",
     },
     SettingMeta {
         id: SettingId::PinPlaying,
         category: SettingsCategory::WindowControls,
         title: "PIN WINDOW WHILE PLAYING",
-        description: "STAY ON TOP DURING PLAYBACK. CTRL+P TO PIN ANYTIME.",
-        keywords: "always on top pin float topmost window",
+        keywords: "always on top pin float topmost window ctrl+p",
     },
     SettingMeta {
         id: SettingId::PauseMinimized,
         category: SettingsCategory::WindowControls,
         title: "PAUSE WHEN MINIMIZED",
-        description: "PAUSE AUTOMATICALLY WHEN WINDOW IS MINIMIZED.",
-        keywords: "minimize pause background window",
+        keywords: "minimize minimized pause background window automatically",
     },
     SettingMeta {
         id: SettingId::LockAspect,
         category: SettingsCategory::WindowControls,
         title: "LOCK WINDOW ASPECT RATIO",
-        description: "KEEP WINDOW PROPORTIONS MATCHED TO VIDEO ON RESIZE.",
-        keywords: "aspect ratio lock resize window borders black bars",
+        keywords: "aspect ratio lock proportions resize window borders black bars",
     },
     SettingMeta {
         id: SettingId::OpenSize,
         category: SettingsCategory::WindowControls,
         title: "DEFAULT WINDOW SIZE ON OPEN",
-        description: "INITIAL SCALE WHEN OPENING FROM START SCREEN.",
-        keywords: "window size first open 50 100 200 auto scale",
+        keywords: "window size first open initial scale start screen 50 100 200 auto",
     },
     SettingMeta {
         id: SettingId::ProgressLine,
         category: SettingsCategory::WindowControls,
         title: "PROGRESS BAR WHEN CONTROLS HIDE",
-        description: "SHOW A 2PX PLAYBACK LINE ALONG THE BOTTOM EDGE.",
-        keywords: "progress line bar hud hidden minimal bottom",
+        keywords: "progress line bar 2px hud hidden controls minimal bottom edge",
     },
     SettingMeta {
         id: SettingId::ClickAction,
         category: SettingsCategory::WindowControls,
         title: "SINGLE-CLICK ON VIDEO",
-        description: "CHOOSE WHETHER CLICKING TOGGLES CONTROLS OR PAUSES.",
-        keywords: "mouse click video play pause hide hud controls input",
+        keywords: "mouse single click video play pause hide controls hud input",
     },
     SettingMeta {
         id: SettingId::ScrollAction,
         category: SettingsCategory::WindowControls,
         title: "MOUSE WHEEL ACTION",
-        description: "CHOOSE WHETHER SCROLLING ADJUSTS VOLUME OR SEEKS.",
-        keywords: "scroll wheel mouse volume seek scrub input",
+        keywords: "scroll wheel mouse volume seek scrub action input",
     },
     SettingMeta {
         id: SettingId::KeepRecents,
         category: SettingsCategory::FilesHistory,
         title: "KEEP RECENT FILES LIST",
-        description: "SHOW RECENTLY OPENED FILES ON START SCREEN.",
-        keywords: "recent files history start screen landing privacy",
+        keywords: "recent files history start screen landing list privacy",
     },
     SettingMeta {
         id: SettingId::ClearRecents,
         category: SettingsCategory::FilesHistory,
         title: "CLEAR RECENT FILES",
-        description: "REMOVE ALL SAVED ENTRIES FROM START SCREEN.",
-        keywords: "clear history recent files delete wipe privacy",
+        keywords: "clear history recent files remove delete wipe start screen privacy",
     },
     SettingMeta {
         id: SettingId::EditListCuts,
         category: SettingsCategory::Export,
         title: "EXACT CUT VIA MP4/MOV EDIT LIST",
-        description: "KEEP ORIGINAL QUALITY BY HIDING EXTRA FRAMES.",
-        keywords: "edit list mp4 mov lossless copy trim hiding frames export",
+        keywords: "edit list mp4 mov lossless original quality copy trim hiding frames export",
     },
     SettingMeta {
         id: SettingId::CpuEncoding,
         category: SettingsCategory::Export,
         title: "PREFER CPU ENCODING",
-        description: "USE SOFTWARE ENCODING (X264/X265) WHEN RE-ENCODING.",
-        keywords: "cpu software hardware gpu encoder x264 x265 nvenc quality export",
+        keywords: "cpu software hardware gpu encoder x264 x265 nvenc re-encode quality export",
     },
     SettingMeta {
         id: SettingId::QuickExport,
         category: SettingsCategory::Export,
         title: "QUICK EXPORT PRESET",
-        description: "DEFAULT FOLDER, FILENAME PATTERN & MODE FOR CTRL+SHIFT+E.",
-        keywords: "quick export folder pattern naming token preset target mb custom native",
+        keywords: "quick export folder filename pattern naming token preset target mb custom native ctrl+shift+e",
     },
 ];
 
@@ -371,10 +344,10 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
     };
     let modal_h = if compact {
         (screen.height() - 28.0).max(220.0)
-    } else if screen.height() < 540.0 {
+    } else if screen.height() < 560.0 {
         (screen.height() - 48.0).max(300.0)
     } else {
-        484.0
+        508.0
     };
 
     let modal_resp = egui::Area::new(Id::new("settings_modal"))
@@ -405,7 +378,7 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
             p.text(
                 pos2(head.min.x + 18.0, head.center().y),
                 Align2::LEFT_CENTER,
-                "01  /  SETTINGS",
+                "VIDE  /  SETTINGS",
                 mono(T_LABEL),
                 INK_FAINT,
             );
@@ -413,7 +386,7 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
                 pos2(head.max.x - 18.0 - 14.0, head.center().y),
                 vec2(28.0, 26.0),
             );
-            let close_resp = artcraft_secondary_btn_at(ui, close_rect, "settings_close", "×", true);
+            let close_resp = artcraft_secondary_btn_at(ui, close_rect, "settings_close", "X", true);
             artcraft_hover_tip(state, ctx, &close_resp, "settings_close", "CLOSE  [ESC]");
             if close_resp.clicked() {
                 state.settings_open = false;
@@ -520,9 +493,9 @@ fn draw_two_pane_body(ui: &mut egui::Ui, s: &mut AppState, body: Rect) {
         },
     );
 
-    // Right Scrollable Content Pane: 20px left margin, 8px right outer margin + 12px gutter = symmetric 20/20!
+    // Right Scrollable Content Pane: optical 14px top/bottom padding and symmetric 20px left/right!
     let pane_rect = Rect::from_min_max(
-        pos2(content.min.x + 20.0, content.min.y + 14.0),
+        pos2(content.min.x + 20.0, content.min.y + 12.0),
         pos2(content.max.x - 8.0, content.max.y - 14.0),
     );
     draw_content_pane(ui, s, pane_rect, 12.0);
@@ -611,7 +584,7 @@ fn draw_search_input(ui: &mut egui::Ui, s: &mut AppState, id: &str, w: f32) {
     let has_text = !s.player.settings_search.is_empty();
     let (r, _) = ui.allocate_exact_size(vec2(w, H_FORM_ROW), Sense::hover());
     ui.painter().rect_filled(r, 0.0, BG_SUNKEN);
-    let clear_w = if has_text { 22.0 } else { 0.0 };
+    let clear_w = if has_text { 24.0 } else { 0.0 };
     let edit_rect = Rect::from_min_max(
         r.min + vec2(8.0, 2.0),
         pos2(r.max.x - 8.0 - clear_w, r.max.y - 2.0),
@@ -658,7 +631,7 @@ fn draw_search_input(ui: &mut egui::Ui, s: &mut AppState, id: &str, w: f32) {
         StrokeKind::Inside,
     );
     if has_text {
-        let cr = Rect::from_min_size(pos2(r.max.x - 24.0, r.min.y + 3.0), vec2(20.0, 22.0));
+        let cr = Rect::from_min_size(pos2(r.max.x - 25.0, r.min.y + 2.0), vec2(22.0, 24.0));
         let cresp = ui
             .interact(cr, Id::new((id, "clear")), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
@@ -670,7 +643,7 @@ fn draw_search_input(ui: &mut egui::Ui, s: &mut AppState, id: &str, w: f32) {
         ui.painter().text(
             cr.center(),
             Align2::CENTER_CENTER,
-            "×",
+            "X",
             mono(T_CONTROL),
             lerp_color(INK_MUTED, INK_STRONG, ch),
         );
@@ -717,7 +690,8 @@ fn sidebar_row(
     } else {
         lerp_color(INK_MUTED, INK_STRONG, ht)
     };
-    p.text(
+    let clip = rect.shrink2(vec2(8.0, 0.0));
+    p.with_clip_rect(clip).text(
         pos2(rect.min.x + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         title,
@@ -750,9 +724,20 @@ fn footer_row(ui: &mut egui::Ui, id: &str, label: &str, detail: &str, w: f32) ->
         ),
         StrokeKind::Inside,
     );
+    // Align left & right text edges pixel-for-pixel with the centered `UPDATES  /  V0.3.4` button below.
+    let ref_w = p
+        .layout_no_wrap(
+            format!("UPDATES  /  V{}", env!("CARGO_PKG_VERSION")),
+            mono(T_CONTROL),
+            INK_PRIMARY,
+        )
+        .size()
+        .x;
+    let left_x = (rect.center().x - ref_w * 0.5).max(rect.min.x + 8.0);
+    let right_x = (rect.center().x + ref_w * 0.5).min(rect.max.x - 8.0);
     let right_limit = if !detail.is_empty() {
         let dr = p.text(
-            pos2(rect.max.x - 8.0, rect.center().y),
+            pos2(right_x, rect.center().y),
             Align2::RIGHT_CENTER,
             detail,
             mono(T_CONTROL),
@@ -760,11 +745,11 @@ fn footer_row(ui: &mut egui::Ui, id: &str, label: &str, detail: &str, w: f32) ->
         );
         dr.left() - 6.0
     } else {
-        rect.max.x - 8.0
+        right_x
     };
-    let clip = Rect::from_min_max(rect.min, pos2(right_limit, rect.max.y));
+    let clip = Rect::from_min_max(pos2(left_x, rect.min.y), pos2(right_limit, rect.max.y));
     p.with_clip_rect(clip).text(
-        pos2(rect.min.x + 8.0, rect.center().y),
+        pos2(left_x, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         mono(T_CONTROL),
@@ -808,40 +793,39 @@ fn draw_content_pane(ui: &mut egui::Ui, s: &mut AppState, pane: Rect, gutter: f3
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     let mut changed = false;
 
+                    #[cfg(test)]
+                    ui.ctx().data_mut(|d| {
+                        d.remove::<Vec<String>>(Id::new("settings_rendered_sections"))
+                    });
+
                     if !query.is_empty() {
                         changed |= draw_search_results(ui, s, &query, w);
                     } else {
+                        let mut sections = SectionCounter::new();
                         match s.settings_category {
                             SettingsCategory::Playback => {
-                                page_title(ui, "PLAYBACK");
-                                section_heading(ui, "BEHAVIOR");
+                                sections.heading(ui, "BEHAVIOR", w);
                                 changed |= draw_setting(ui, s, SettingId::LoopVideo, w);
                                 changed |= draw_setting(ui, s, SettingId::ResumePlayback, w);
                                 changed |= draw_setting(ui, s, SettingId::RememberTracks, w);
-                                ui.add_space(14.0);
-                                section_heading(ui, "SEEKING");
+                                sections.heading(ui, "SEEKING", w);
                                 changed |= draw_setting(ui, s, SettingId::SkipInterval, w);
-                                ui.add_space(14.0);
-                                section_heading(ui, "FOLDER PLAYBACK");
+                                sections.heading(ui, "FOLDER PLAYBACK", w);
                                 changed |= draw_setting(ui, s, SettingId::AutoAdvance, w);
                                 changed |= draw_setting(ui, s, SettingId::WrapFolder, w);
                             }
                             SettingsCategory::VideoAudio => {
-                                page_title(ui, "VIDEO & AUDIO");
-                                section_heading(ui, "VIDEO");
+                                sections.heading(ui, "VIDEO", w);
                                 changed |= draw_setting(ui, s, SettingId::HardwareDecode, w);
                                 ui.add_space(6.0);
                                 changed |= draw_setting(ui, s, SettingId::VideoFit, w);
-                                ui.add_space(14.0);
-                                section_heading(ui, "AUDIO");
+                                sections.heading(ui, "AUDIO", w);
                                 changed |= draw_setting(ui, s, SettingId::VolumeBoost, w);
                             }
                             SettingsCategory::Subtitles => {
-                                page_title(ui, "SUBTITLES");
-                                section_heading(ui, "LANGUAGES");
+                                sections.heading(ui, "LANGUAGES", w);
                                 changed |= draw_setting(ui, s, SettingId::SubLanguages, w);
-                                ui.add_space(14.0);
-                                section_heading(ui, "APPEARANCE");
+                                sections.heading(ui, "APPEARANCE", w);
                                 changed |= draw_setting(ui, s, SettingId::SubSize, w);
                                 ui.add_space(8.0);
                                 changed |= draw_setting(ui, s, SettingId::SubPosition, w);
@@ -849,48 +833,39 @@ fn draw_content_pane(ui: &mut egui::Ui, s: &mut AppState, pane: Rect, gutter: f3
                                 changed |= draw_setting(ui, s, SettingId::SubOutline, w);
                                 ui.add_space(8.0);
                                 changed |= draw_setting(ui, s, SettingId::SubBackground, w);
-                                ui.add_space(14.0);
-                                section_heading(ui, "PREVIEW");
+                                sections.heading(ui, "PREVIEW", w);
                                 draw_subtitle_preview(ui, s, w);
                             }
                             SettingsCategory::WindowControls => {
-                                page_title(ui, "WINDOW & CONTROLS");
-                                section_heading(ui, "WINDOW");
+                                sections.heading(ui, "WINDOW", w);
                                 changed |= draw_setting(ui, s, SettingId::PinPlaying, w);
                                 changed |= draw_setting(ui, s, SettingId::PauseMinimized, w);
                                 changed |= draw_setting(ui, s, SettingId::LockAspect, w);
                                 ui.add_space(8.0);
                                 changed |= draw_setting(ui, s, SettingId::OpenSize, w);
-                                ui.add_space(14.0);
-                                section_heading(ui, "PLAYER HUD");
+                                sections.heading(ui, "PLAYER HUD", w);
                                 changed |= draw_setting(ui, s, SettingId::ProgressLine, w);
-                                ui.add_space(14.0);
-                                section_heading(ui, "MOUSE CONTROLS");
+                                sections.heading(ui, "MOUSE CONTROLS", w);
                                 changed |= draw_setting(ui, s, SettingId::ClickAction, w);
-                                ui.add_space(8.0);
+                                ui.add_space(10.0);
                                 changed |= draw_setting(ui, s, SettingId::ScrollAction, w);
                             }
                             SettingsCategory::FilesHistory => {
-                                page_title(ui, "FILES & HISTORY");
-                                section_heading(ui, "RECENT FILES");
+                                sections.heading(ui, "RECENT FILES", w);
                                 changed |= draw_setting(ui, s, SettingId::KeepRecents, w);
-                                ui.add_space(10.0);
+                                ui.add_space(6.0);
                                 changed |= draw_setting(ui, s, SettingId::ClearRecents, w);
                             }
                             SettingsCategory::Export => {
-                                page_title(ui, "EXPORT");
-                                section_heading(ui, "NATIVE EXPORT");
+                                sections.heading(ui, "NATIVE EXPORT", w);
                                 changed |= draw_setting(ui, s, SettingId::EditListCuts, w);
                                 ui.add_space(6.0);
                                 draw_edit_list_notice(ui, w, s.settings.edit_list_cuts);
                                 ui.add_space(8.0);
                                 changed |= draw_setting(ui, s, SettingId::CpuEncoding, w);
-                                ui.add_space(10.0);
+                                ui.add_space(8.0);
                                 draw_encoder_status(ui, s, w);
-                                ui.add_space(16.0);
-                                draw_hairline(ui, w);
-                                ui.add_space(14.0);
-                                section_heading(ui, "QUICK EXPORT PRESET");
+                                sections.heading(ui, "QUICK EXPORT PRESET", w);
                                 draw_setting(ui, s, SettingId::QuickExport, w);
                             }
                             SettingsCategory::Shortcuts => {
@@ -898,7 +873,7 @@ fn draw_content_pane(ui: &mut egui::Ui, s: &mut AppState, pane: Rect, gutter: f3
                                     draw_shortcuts_header(ui, s, w);
                                     ui.add_space(10.0);
                                 }
-                                changed |= draw_shortcuts_list(ui, s, w);
+                                changed |= draw_shortcuts_list(ui, s, w, &mut sections);
                             }
                         }
                     }
@@ -906,24 +881,34 @@ fn draw_content_pane(ui: &mut egui::Ui, s: &mut AppState, pane: Rect, gutter: f3
                     if changed {
                         s.save_settings();
                     }
-                    ui.add_space(12.0);
                 });
         },
     );
 }
 
-fn page_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(
-        egui::RichText::new(title)
-            .font(mono(T_SHEET_TITLE))
-            .color(INK_STRONG),
-    );
-    ui.add_space(12.0);
-}
+struct SectionCounter(usize);
 
-fn section_heading(ui: &mut egui::Ui, label: &str) {
-    caption(ui, label, INK_FAINT);
-    ui.add_space(6.0);
+impl SectionCounter {
+    fn new() -> Self {
+        Self(0)
+    }
+
+    /// Dynamically numbered editorial section divider (`01  /  LABEL  ────────`).
+    fn heading(&mut self, ui: &mut egui::Ui, label: &str, w: f32) {
+        self.0 += 1;
+        if self.0 > 1 {
+            ui.add_space(16.0);
+        }
+        draw_section_header(ui, self.0, label, None, w);
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            let key = Id::new("settings_rendered_sections");
+            let mut list = d.get_temp::<Vec<String>>(key).unwrap_or_default();
+            list.push(format!("{:02} / {label}", self.0));
+            d.insert_temp(key, list);
+        });
+        ui.add_space(12.0);
+    }
 }
 
 fn category_name(cat: SettingsCategory) -> &'static str {
@@ -945,10 +930,7 @@ fn draw_search_results(ui: &mut egui::Ui, s: &mut AppState, query: &str, w: f32)
         .iter()
         .filter(|m| {
             let cat = category_name(m.category);
-            matches_text(&format!(
-                "{} {} {} {}",
-                m.title, m.description, m.keywords, cat
-            ))
+            matches_text(&format!("{} {} {}", m.title, m.keywords, cat))
         })
         .collect();
 
@@ -977,38 +959,34 @@ fn draw_search_results(ui: &mut egui::Ui, s: &mut AppState, query: &str, w: f32)
         return false;
     }
 
+    let total_matches = matched_settings.len() + matched_shortcuts.len();
     caption(
         ui,
         &format!(
-            "SEARCH RESULTS  /  {} MATCHES",
-            matched_settings.len() + matched_shortcuts.len()
+            "SEARCH RESULTS  /  {total_matches} {}",
+            if total_matches == 1 {
+                "MATCH"
+            } else {
+                "MATCHES"
+            }
         ),
         INK_FAINT,
     );
     ui.add_space(10.0);
 
+    let mut sections = SectionCounter::new();
     let mut last_cat: Option<SettingsCategory> = None;
     for meta in matched_settings {
         if last_cat != Some(meta.category) {
-            if last_cat.is_some() {
-                ui.add_space(10.0);
-                draw_hairline(ui, w);
-                ui.add_space(10.0);
-            }
-            section_heading(ui, category_name(meta.category));
+            sections.heading(ui, category_name(meta.category), w);
             last_cat = Some(meta.category);
         }
         changed |= draw_setting(ui, s, meta.id, w);
-        ui.add_space(6.0);
+        ui.add_space(4.0);
     }
 
     if !matched_shortcuts.is_empty() {
-        if last_cat.is_some() {
-            ui.add_space(10.0);
-            draw_hairline(ui, w);
-            ui.add_space(10.0);
-        }
-        section_heading(ui, "SHORTCUTS");
+        sections.heading(ui, "SHORTCUTS", w);
         for (name, default) in matched_shortcuts {
             changed |= draw_shortcut_row(ui, s, name, default, w, true);
         }
@@ -1023,14 +1001,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
         .unwrap();
     match id {
         SettingId::LoopVideo => {
-            if artcraft_toggle_row(
-                ui,
-                "set_loop",
-                meta.title,
-                Some(meta.description),
-                w,
-                &mut s.settings.loop_video,
-            ) {
+            if artcraft_toggle_row(ui, "set_loop", meta.title, w, &mut s.settings.loop_video) {
                 s.sync_repeat();
                 return true;
             }
@@ -1040,7 +1011,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             ui,
             "set_resume",
             meta.title,
-            Some(meta.description),
             w,
             &mut s.settings.resume_playback,
         ),
@@ -1048,12 +1018,11 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             ui,
             "set_remember_tracks",
             meta.title,
-            Some(meta.description),
             w,
             &mut s.settings.preferences.remember_tracks,
         ),
         SettingId::SkipInterval => {
-            setting_block_header(ui, meta.title, Some(meta.description), w);
+            setting_block_header(ui, meta.title, w);
             artcraft_segmented_strip(
                 ui,
                 "set_skip_seg",
@@ -1067,7 +1036,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             ui,
             "set_auto_advance",
             meta.title,
-            Some(meta.description),
             w,
             &mut s.settings.auto_advance_folder,
         ),
@@ -1075,20 +1043,12 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             ui,
             "set_wrap_folder",
             meta.title,
-            Some(meta.description),
             w,
             &mut s.settings.wrap_folder_navigation,
         ),
         SettingId::HardwareDecode => {
             let mut hw = s.snapshot.hwdec_enabled;
-            if artcraft_toggle_row(
-                ui,
-                "set_hwdec",
-                meta.title,
-                Some(meta.description),
-                w,
-                &mut hw,
-            ) {
+            if artcraft_toggle_row(ui, "set_hwdec", meta.title, w, &mut hw) {
                 s.send_cmd(PlaybackCommand::SetHardwareDecode(hw));
                 s.settings.hardware_decode = hw;
                 return true;
@@ -1096,7 +1056,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             false
         }
         SettingId::VideoFit => {
-            setting_block_header(ui, meta.title, Some(meta.description), w);
+            setting_block_header(ui, meta.title, w);
             let mut fit = s.snapshot.fit_mode;
             if artcraft_segmented_strip(
                 ui,
@@ -1119,7 +1079,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
                 ui,
                 "set_boost",
                 meta.title,
-                Some(meta.description),
                 w,
                 &mut s.settings.preferences.boost,
             ) {
@@ -1133,7 +1092,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             false
         }
         SettingId::SubLanguages => {
-            setting_block_header(ui, meta.title, Some(meta.description), w);
+            setting_block_header(ui, meta.title, w);
             let changed = field(
                 ui,
                 "set_language",
@@ -1200,7 +1159,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
                 ui,
                 "set_subbg",
                 meta.title,
-                Some(meta.description),
                 w,
                 &mut s.settings.preferences.background,
             );
@@ -1213,7 +1171,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             ui,
             "set_pin_playing",
             meta.title,
-            Some(meta.description),
             w,
             &mut s.settings.preferences.pin_playing,
         ),
@@ -1221,7 +1178,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             ui,
             "set_pause_min",
             meta.title,
-            Some(meta.description),
             w,
             &mut s.settings.preferences.pause_minimized,
         ),
@@ -1230,7 +1186,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
                 ui,
                 "set_lock_aspect",
                 meta.title,
-                Some(meta.description),
                 w,
                 &mut s.settings.lock_aspect_ratio,
             ) {
@@ -1240,7 +1195,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             false
         }
         SettingId::OpenSize => {
-            setting_block_header(ui, meta.title, Some(meta.description), w);
+            setting_block_header(ui, meta.title, w);
             artcraft_segmented_strip(
                 ui,
                 "set_open_size",
@@ -1259,12 +1214,11 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             ui,
             "set_progress_line",
             meta.title,
-            Some(meta.description),
             w,
             &mut s.settings.preferences.progress_line,
         ),
         SettingId::ClickAction => {
-            setting_block_header(ui, meta.title, Some(meta.description), w);
+            setting_block_header(ui, meta.title, w);
             artcraft_segmented_strip(
                 ui,
                 "set_click_action",
@@ -1275,7 +1229,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             )
         }
         SettingId::ScrollAction => {
-            setting_block_header(ui, meta.title, Some(meta.description), w);
+            setting_block_header(ui, meta.title, w);
             artcraft_segmented_strip(
                 ui,
                 "set_scroll_action",
@@ -1290,7 +1244,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
                 ui,
                 "set_keep_recents",
                 meta.title,
-                Some(meta.description),
                 w,
                 &mut s.settings.preferences.history,
             ) {
@@ -1325,26 +1278,16 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
                 "NO RECENT FILES"
             };
             let btn_w = 136.0;
-            let text_w = (w - btn_w - 24.0).max(80.0);
+            let text_w = (w - btn_w - 16.0).max(80.0);
             let title_g =
                 ui.painter()
                     .layout(meta.title.to_owned(), mono(T_CONTROL), INK_PRIMARY, text_w);
-            let desc_g = ui.painter().layout(
-                meta.description.to_owned(),
-                mono(T_LABEL),
-                INK_MUTED,
-                text_w,
-            );
-            let text_h = title_g.size().y + 3.0 + desc_g.size().y;
-            let row_h = (text_h + 14.0).max(38.0);
+            let row_h = (title_g.size().y + 12.0).max(32.0);
             let (row_r, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
-            let top = row_r.center().y - text_h * 0.5;
-            ui.painter()
-                .galley(pos2(row_r.min.x + 8.0, top), title_g.clone(), INK_PRIMARY);
             ui.painter().galley(
-                pos2(row_r.min.x + 8.0, top + title_g.size().y + 3.0),
-                desc_g,
-                INK_MUTED,
+                pos2(row_r.min.x, row_r.center().y - title_g.size().y * 0.5),
+                title_g,
+                INK_PRIMARY,
             );
             let btn_rect = Rect::from_min_size(
                 pos2(row_r.max.x - btn_w, row_r.center().y - H_BAR_BTN * 0.5),
@@ -1362,7 +1305,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
                 ui,
                 "set_edit_list",
                 meta.title,
-                Some(meta.description),
                 w,
                 &mut s.settings.edit_list_cuts,
             ) {
@@ -1376,7 +1318,6 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
                 ui,
                 "set_cpu_enc",
                 meta.title,
-                Some(meta.description),
                 w,
                 &mut s.settings.quality_first_encoding,
             ) {
@@ -1392,28 +1333,13 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
     }
 }
 
-fn setting_block_header(ui: &mut egui::Ui, title: &str, desc: Option<&str>, w: f32) {
+fn setting_block_header(ui: &mut egui::Ui, title: &str, w: f32) {
     let title_g = ui
         .painter()
-        .layout(title.to_owned(), mono(T_CONTROL), INK_PRIMARY, w - 16.0);
-    let desc_g = desc.map(|d| {
-        ui.painter()
-            .layout(d.to_owned(), mono(T_LABEL), INK_MUTED, w - 16.0)
-    });
-    let h = title_g.size().y + desc_g.as_ref().map_or(0.0, |g| 3.0 + g.size().y);
-    let (r, _) = ui.allocate_exact_size(vec2(w, h + 6.0), Sense::hover());
-    ui.painter().galley(
-        pos2(r.min.x + 8.0, r.min.y + 2.0),
-        title_g.clone(),
-        INK_PRIMARY,
-    );
-    if let Some(dg) = desc_g {
-        ui.painter().galley(
-            pos2(r.min.x + 8.0, r.min.y + 5.0 + title_g.size().y),
-            dg,
-            INK_MUTED,
-        );
-    }
+        .layout(title.to_owned(), mono(T_CONTROL), INK_PRIMARY, w);
+    let (r, _) = ui.allocate_exact_size(vec2(w, title_g.size().y + 6.0), Sense::hover());
+    ui.painter()
+        .galley(pos2(r.min.x, r.min.y + 1.0), title_g, INK_PRIMARY);
     ui.add_space(4.0);
 }
 
@@ -1543,7 +1469,6 @@ fn draw_encoder_status(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
 }
 
 fn draw_shortcuts_header(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
-    page_title(ui, "SHORTCUTS");
     let confirm_active = s
         .player
         .shortcuts_confirm_reset_until
@@ -1590,7 +1515,12 @@ fn draw_shortcuts_header(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     }
 }
 
-fn draw_shortcuts_list(ui: &mut egui::Ui, s: &mut AppState, w: f32) -> bool {
+fn draw_shortcuts_list(
+    ui: &mut egui::Ui,
+    s: &mut AppState,
+    w: f32,
+    sections: &mut SectionCounter,
+) -> bool {
     let mut changed = false;
     let filter = s.player.shortcuts_search.trim().to_lowercase();
     let find_default = |name: &str| {
@@ -1608,7 +1538,7 @@ fn draw_shortcuts_list(ui: &mut egui::Ui, s: &mut AppState, w: f32) -> bool {
     };
 
     let mut any_match = false;
-    for (gi, &(group_title, commands)) in SHORTCUT_GROUPS.iter().enumerate() {
+    for &(group_title, commands) in SHORTCUT_GROUPS {
         let items: Vec<(&'static str, &'static str)> = commands
             .iter()
             .filter_map(|&name| find_default(name).map(|d| (name, d)))
@@ -1618,10 +1548,7 @@ fn draw_shortcuts_list(ui: &mut egui::Ui, s: &mut AppState, w: f32) -> bool {
             continue;
         }
         any_match = true;
-        if gi > 0 {
-            ui.add_space(12.0);
-        }
-        section_heading(ui, group_title);
+        sections.heading(ui, group_title, w);
         for (name, default) in items {
             changed |= draw_shortcut_row(ui, s, name, default, w, false);
         }
@@ -1634,13 +1561,13 @@ fn draw_shortcuts_list(ui: &mut egui::Ui, s: &mut AppState, w: f32) -> bool {
         .collect();
     if !jump_items.is_empty() {
         any_match = true;
-        ui.add_space(12.0);
+        sections.heading(ui, "PERCENTAGE JUMPS", w);
         let expanded = !filter.is_empty() || s.player.shortcuts_jumps_expanded;
         let chevron = if expanded { "▾" } else { "▸" };
         if menus::row(
             ui,
             "shortcuts_jumps_toggle",
-            &format!("{chevron}  PERCENTAGE JUMPS (0%–90%)"),
+            &format!("{chevron}  JUMP TO 0%–90%"),
             "0–9",
             false,
             w,
@@ -1656,22 +1583,20 @@ fn draw_shortcuts_list(ui: &mut egui::Ui, s: &mut AppState, w: f32) -> bool {
             let full_h = jump_items.len() as f32 * 32.0;
             let (slot, _) = ui.allocate_exact_size(vec2(w, full_h * expand_t), Sense::hover());
             let inner = Rect::from_min_size(slot.min, vec2(w, full_h));
-            ui.allocate_new_ui(
+            let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(inner)
                     .layout(Layout::top_down(Align::Min)),
-                |ui| {
-                    ui.set_clip_rect(ui.clip_rect().intersect(slot));
-                    ui.multiply_opacity(expand_t);
-                    if !expanded {
-                        ui.disable();
-                    }
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    for (name, default) in jump_items {
-                        changed |= draw_shortcut_row(ui, s, name, default, w, false);
-                    }
-                },
             );
+            child.set_clip_rect(child.clip_rect().intersect(slot));
+            child.multiply_opacity(expand_t);
+            if !expanded {
+                child.disable();
+            }
+            child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            for (name, default) in jump_items {
+                changed |= draw_shortcut_row(&mut child, s, name, default, w, false);
+            }
         }
     }
 

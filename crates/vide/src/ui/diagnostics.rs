@@ -65,7 +65,7 @@ pub(super) fn draw(
             p.text(
                 pos2(left, head.center().y - 10.0),
                 Align2::LEFT_CENTER,
-                "01  /  INSPECT",
+                "VIDE  /  INSPECT",
                 mono(T_LABEL),
                 INK_FAINT,
             );
@@ -146,7 +146,7 @@ pub(super) fn draw(
                     } else {
                         i.smooth_scroll_delta.y
                     };
-                    (old + rows * 34.0 + pages * (body.height() - 24.0) - wheel).clamp(0., last)
+                    (old + rows * 20.0 + pages * (body.height() - 24.0) - wheel).clamp(0., last)
                 });
                 if offset != old {
                     area = area.vertical_scroll_offset(offset);
@@ -158,21 +158,7 @@ pub(super) fn draw(
                 let col = (w * 0.34).clamp(112.0, 168.0).round();
                 for (i, section) in state.diagnostics().into_iter().enumerate() {
                     ui.add_space(if i == 0 { 12.0 } else { 16.0 });
-                    let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
-                    let p = ui.painter();
-                    let title = p.text(
-                        r.left_center(),
-                        Align2::LEFT_CENTER,
-                        section.title.to_uppercase(),
-                        mono(T_LABEL),
-                        INK_FAINT,
-                    );
-                    if title.right() + 10.0 < r.right() {
-                        p.line_segment(
-                            [pos2(title.right() + 10.0, r.center().y), r.right_center()],
-                            Stroke::new(1., LINE_SOLID),
-                        );
-                    }
+                    draw_section_header(ui, i + 1, &section.title.to_uppercase(), None, w);
                     ui.add_space(6.0);
                     for (label, value) in section.rows {
                         let text = ui.painter().layout(

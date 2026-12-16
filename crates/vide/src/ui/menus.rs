@@ -3,11 +3,6 @@ use super::*;
 use crate::state::SettingsCategory;
 use std::time::{Duration, Instant};
 
-fn heading(ui: &mut egui::Ui, text: &str) {
-    caption(ui, text, INK_FAINT);
-    ui.add_space(S_SM);
-}
-
 pub(super) fn row(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
@@ -82,7 +77,7 @@ pub(super) fn delay(ui: &mut egui::Ui, s: &mut AppState, w: f32, audio: bool) {
         Align2::LEFT_CENTER,
         format!("{what} DELAY  {current:+.1}S"),
         mono(T_LABEL),
-        INK_MUTED,
+        INK_PRIMARY,
     );
     for (i, (label, step)) in [("-0.1", -0.1), ("0", 0.), ("+0.1", 0.1)]
         .into_iter()
@@ -131,27 +126,13 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             }
 
             let matched = s.player.folder_matches.len();
-            let (hdr, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
-            ui.painter().text(
-                hdr.left_center(),
-                Align2::LEFT_CENTER,
-                "01  /  FOLDER",
-                mono(T_LABEL),
-                INK_FAINT,
-            );
             let count_txt = if s.player.search.is_empty() {
                 format!("{total} FILES")
             } else {
                 format!("{matched} / {total}")
             };
-            ui.painter().text(
-                hdr.right_center(),
-                Align2::RIGHT_CENTER,
-                count_txt,
-                mono(T_LABEL),
-                INK_MUTED,
-            );
-            ui.add_space(S_SM);
+            draw_section_header(ui, 1, "FOLDER", Some(&count_txt), w);
+            ui.add_space(10.0);
 
             let search = field(ui, "search_folder", &mut s.player.search, "SEARCH FILES", w);
             if s.player.focus_input && s.active_popover == Folder {
@@ -370,7 +351,8 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             }
         }
         Position => {
-            heading(ui, "01  /  GO TO POSITION");
+            draw_section_header(ui, 1, "GO TO POSITION", std::option::Option::None, w);
+            ui.add_space(10.0);
             let resp = field(
                 ui,
                 "goto",
@@ -409,10 +391,14 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             }
         }
         Chapters => {
-            heading(
+            draw_section_header(
                 ui,
-                &format!("01  /  CHAPTERS ({})", s.snapshot.chapters.len()),
+                1,
+                &format!("CHAPTERS ({})", s.snapshot.chapters.len()),
+                std::option::Option::None,
+                w,
             );
+            ui.add_space(10.0);
             let (nav, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
             let half = (w - S_SM) * 0.5;
             if artcraft_secondary_btn_at(
@@ -438,8 +424,6 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                 s.chapter(true);
             }
             ui.add_space(S_SM);
-            draw_hairline(ui, w);
-            ui.add_space(S_SM);
             let current = s
                 .snapshot
                 .chapters
@@ -463,7 +447,8 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             }
         }
         Frame => {
-            heading(ui, "01  /  CAPTURE FRAME");
+            draw_section_header(ui, 1, "CAPTURE FRAME", std::option::Option::None, w);
+            ui.add_space(10.0);
             if button(ui, "COPY TO CLIPBOARD", w) {
                 s.capture(FrameDestination::Clipboard);
             }
@@ -519,7 +504,8 @@ pub(super) fn page_header(
 }
 
 fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
-    heading(ui, "01  /  EXPORT");
+    draw_section_header(ui, 1, "EXPORT", None, w);
+    ui.add_space(10.0);
     if button(ui, "QUICK EXPORT SETTINGS", w) {
         s.open_quick()
     }
@@ -527,8 +513,9 @@ fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     if button(ui, "EXPORT QUEUE", w) {
         s.menu(ActivePopover::Queue)
     }
-    ui.add_space(S_MD);
-    heading(ui, "02  /  SELECTION");
+    ui.add_space(14.0);
+    draw_section_header(ui, 2, "SELECTION", None, w);
+    ui.add_space(10.0);
     if button(ui, "SAVED RANGES", w) {
         s.menu(ActivePopover::Ranges)
     }
@@ -575,7 +562,7 @@ fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     ui.add_space(S_MD);
     draw_hairline(ui, w);
     ui.add_space(S_SM);
-    if button(ui, "SETTINGS…", w) {
+    if button(ui, "SETTINGS", w) {
         s.open_settings(Some(SettingsCategory::Export));
     }
 }
@@ -663,7 +650,7 @@ fn ranges(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             ui,
             Rect::from_min_size(r.right_top() - vec2(28., 0.), vec2(28., 28.)),
             &format!("remove-{i}"),
-            "×",
+            "X",
             true,
         )
         .artcraft_tip("REMOVE SAVED RANGE")
@@ -710,7 +697,8 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     if s.trim_mode {
         page_header(ui, s, &title, w, ActivePopover::Cuts);
     } else {
-        heading(ui, &title);
+        draw_section_header(ui, 1, &title, None, w);
+        ui.add_space(10.0);
     }
     if let Some(err) = &s.queue.error {
         ui.add(
@@ -796,9 +784,12 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     }
     let mut retry = None;
     let mut remove = None;
+    let result_count = s.queue.results.len();
     for (i, r) in s.queue.results.iter().enumerate() {
-        draw_hairline(ui, w);
-        ui.add_space(8.);
+        if i > 0 || s.queue.active.is_some() || !s.queue.waiting.is_empty() {
+            draw_hairline(ui, w);
+            ui.add_space(8.);
+        }
         let (filename, _) = ui.allocate_exact_size(vec2(w, 16.), Sense::hover());
         forms::path_label(ui, filename, &name(&r.path), T_CONTROL, INK_PRIMARY);
         ui.interact(filename, Id::new(("result_file", &r.path)), Sense::hover())
@@ -864,7 +855,9 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         if action("dismiss", "DISMISS", w - 80., 80.) {
             remove = Some(i)
         }
-        ui.add_space(8.);
+        if i + 1 < result_count {
+            ui.add_space(8.);
+        }
     }
     if let Some(i) = retry {
         s.retry(i)

@@ -472,27 +472,39 @@ pub fn paint_chevron_down(p: &Painter, c: Pos2, size: f32, stroke_w: f32, color:
     p.add(Shape::line(vec![left, mid, right], stroke));
 }
 
-/// Crisp 16x16 undo/redo icon for Trim mode.
+/// Crisp antialiased vector undo/redo return arrow for Trim mode (uniform 1.5px stroke).
 pub fn paint_undo_redo(p: &Painter, c: Pos2, size: f32, redo: bool, color: Color32) {
-    const UNDO: &[(u8, u8, u8, u8)] = &[
-        (4, 3, 2, 1),
-        (3, 4, 2, 1),
-        (2, 5, 9, 2),
-        (3, 7, 2, 1),
-        (4, 8, 2, 1),
-        (11, 6, 2, 5),
-        (5, 11, 7, 2),
-    ];
-    const REDO: &[(u8, u8, u8, u8)] = &[
-        (10, 3, 2, 1),
-        (11, 4, 2, 1),
-        (5, 5, 9, 2),
-        (11, 7, 2, 1),
-        (10, 8, 2, 1),
-        (3, 6, 2, 5),
-        (4, 11, 7, 2),
-    ];
-    paint_pixel_rects(p, c, size, color, if redo { REDO } else { UNDO });
+    let dir = if redo { 1.0 } else { -1.0 };
+    let s = size / 14.0;
+    let stroke = Stroke::new(1.5 * s, color);
+    let top_y = c.y - 2.0 * s;
+    let bot_y = c.y + 4.4 * s;
+    let r = (bot_y - top_y) * 0.5;
+    let tip_x = c.x + dir * 4.8 * s;
+    let arc_cx = c.x - dir * 1.4 * s;
+    let arc_cy = (top_y + bot_y) * 0.5;
+
+    let mut path = Vec::with_capacity(14);
+    path.push(pos2(tip_x, top_y));
+    for i in 0..=10 {
+        let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 10.0);
+        path.push(pos2(
+            arc_cx - dir * angle.cos() * r,
+            arc_cy + angle.sin() * r,
+        ));
+    }
+    path.push(pos2(c.x + dir * 2.2 * s, bot_y));
+    p.add(Shape::line(path, stroke));
+
+    let head = 2.8 * s;
+    p.add(Shape::line(
+        vec![
+            pos2(tip_x - dir * head, top_y - head),
+            pos2(tip_x, top_y),
+            pos2(tip_x - dir * head, top_y + head),
+        ],
+        stroke,
+    ));
 }
 
 #[cfg(test)]

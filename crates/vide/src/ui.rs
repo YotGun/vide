@@ -798,7 +798,7 @@ fn landing_content(
                 Align2::CENTER_CENTER,
                 "CLEAR",
                 mono(T_LABEL),
-                lerp_color(INK_MUTED, INVERT_FG, clr_ht),
+                lerp_color(INK_PRIMARY, INVERT_FG, clr_ht),
             );
             let clear_clicked = !loading && clr_resp.clicked();
 
@@ -884,7 +884,7 @@ fn landing_content(
                 Align2::CENTER_CENTER,
                 label,
                 mono(T_LABEL),
-                lerp_color(INK_MUTED, INK_STRONG, ht),
+                lerp_color(INK_PRIMARY, INK_STRONG, ht),
             );
             if !loading && resp.clicked() && action.is_none() {
                 action = Some(act);
@@ -3025,6 +3025,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     let view_end = disp_hi_f * max_idx;
     let span = (view_end - view_start).max(1.);
     let project = |i: usize| (i as f32 - view_start) / span;
+    let project_norm = |norm: f32| (norm * max_idx - view_start) / span;
     let handle_centers = |in_f: f32, out_f: f32| -> (f32, f32) {
         let lo = track_rect.min.x + handle_w * 0.5;
         let hi = track_rect.max.x - handle_w * 0.5;
@@ -3040,20 +3041,26 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
 
     // --- 1. Process handle & track interactions BEFORE painting so handles, selection,
     //        and playhead update in lockstep on the exact same frame with zero jump! ---
-    let (prev_in_f, prev_out_f) = if state.trim_handles_placed() && total_frames > 1 {
-        let in_f = project(state.trim_in_idx).clamp(0.0, 1.0);
-        let out_f = project(state.trim_out_idx).clamp(in_f, 1.0);
-        (in_f, out_f)
+    // Smooth IN/OUT in timeline space (0..=1 of full clip) and project through the live viewport
+    // so zooming/panning never lags handles behind the timeline while handle edits glide smoothly.
+    let (prev_in_norm, prev_out_norm) = if state.trim_handles_placed() && total_frames > 1 {
+        let a = (state.trim_in_idx as f32 / max_idx).clamp(0.0, 1.0);
+        let b = (state.trim_out_idx as f32 / max_idx).clamp(a, 1.0);
+        (a, b)
     } else {
         (0.0, 1.0)
     };
-    let anim_in_f = ctx
+    let prev_in_f = project_norm(prev_in_norm).clamp(0.0, 1.0);
+    let prev_out_f = project_norm(prev_out_norm).clamp(prev_in_f, 1.0);
+    let anim_in_norm = ctx
         .data(|d| d.get_temp::<f32>(Id::new("trim_in_anim")))
-        .unwrap_or(prev_in_f);
-    let anim_out_f = ctx
+        .unwrap_or(prev_in_norm);
+    let anim_out_norm = ctx
         .data(|d| d.get_temp::<f32>(Id::new("trim_out_anim")))
-        .unwrap_or(prev_out_f)
-        .max(anim_in_f);
+        .unwrap_or(prev_out_norm)
+        .max(anim_in_norm);
+    let anim_in_f = project_norm(anim_in_norm).clamp(0.0, 1.0);
+    let anim_out_f = project_norm(anim_out_norm).clamp(anim_in_f, 1.0);
     let (hit_in_cx_t, hit_out_cx_t) = handle_centers(prev_in_f, prev_out_f);
     let (hit_in_cx_a, hit_out_cx_a) = handle_centers(anim_in_f, anim_out_f);
     let in_hit_rect = Rect::from_center_size(
@@ -3325,17 +3332,18 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
 
     // Until the index places the handles, keep them on the whole clip.
     // Both indices start at 0, which would otherwise stack the end handle on 0:00.
-    let (in_f, out_f) = if state.trim_handles_placed() && total_frames > 1 {
-        let in_f = project(state.trim_in_idx).clamp(0.0, 1.0);
-        let out_f = project(state.trim_out_idx).clamp(in_f, 1.0);
-        (in_f, out_f)
+    // Smooth in timeline space so zooming/panning keeps IN/OUT locked to their exact frames.
+    let (in_norm, out_norm) = if state.trim_handles_placed() && total_frames > 1 {
+        let a = (state.trim_in_idx as f32 / max_idx).clamp(0.0, 1.0);
+        let b = (state.trim_out_idx as f32 / max_idx).clamp(a, 1.0);
+        (a, b)
     } else {
         (0.0, 1.0)
     };
-    let disp_in_f = smooth_scrubber(
+    let disp_in_norm = smooth_scrubber(
         &ctx,
         Id::new("trim_in_anim"),
-        in_f,
+        in_norm,
         if in_resp.dragged() {
             SCRUBBER_TAU_DRAG
         } else {
@@ -3343,10 +3351,10 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         },
         false,
     );
-    let disp_out_f = smooth_scrubber(
+    let disp_out_norm = smooth_scrubber(
         &ctx,
         Id::new("trim_out_anim"),
-        out_f,
+        out_norm,
         if out_resp.dragged() {
             SCRUBBER_TAU_DRAG
         } else {
@@ -3354,7 +3362,11 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         },
         false,
     )
-    .max(disp_in_f);
+    .max(disp_in_norm);
+    let raw_disp_in_f = project_norm(disp_in_norm);
+    let raw_disp_out_f = project_norm(disp_out_norm);
+    let disp_in_f = raw_disp_in_f.clamp(0.0, 1.0);
+    let disp_out_f = raw_disp_out_f.clamp(disp_in_f, 1.0);
 
     let in_x = track_rect.min.x + track_rect.width() * disp_in_f;
     let out_x = track_rect.min.x + track_rect.width() * disp_out_f;
@@ -3400,28 +3412,59 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             zoomed && (response.hovered() || response.dragged()),
             HOVER_ANIM_SECS,
         ));
+        let thumb_rect = Rect::from_min_max(
+            pos2(
+                overview.left() + disp_lo_f * overview.width(),
+                overview.top(),
+            ),
+            pos2(
+                overview.left() + disp_hi_f * overview.width(),
+                overview.bottom(),
+            ),
+        );
         painter.rect_filled(overview, 0., with_alpha(LINE_SOLID, overview_a));
         painter.rect_filled(
-            Rect::from_min_max(
-                pos2(
-                    overview.left() + disp_lo_f * overview.width(),
-                    overview.top(),
-                ),
-                pos2(
-                    overview.left() + disp_hi_f * overview.width(),
-                    overview.bottom(),
-                ),
-            ),
+            thumb_rect,
             0.,
             with_alpha(lerp_color(INK_MUTED, INK_PRIMARY, ov_ht), overview_a),
         );
-        if zoomed
-            && (response.clicked() || response.dragged())
-            && let Some(p) = response.interact_pointer_pos()
-        {
-            let left = ((p.x - overview.left()) / overview.width() * max_idx - target_span / 2.)
-                .clamp(0., (max_idx - target_span).max(0.));
-            state.cuts.viewport = Some((left, left + target_span));
+        let grab_id = Id::new("trim_overview_grab");
+        if zoomed {
+            if response.drag_started() {
+                let press_x = ctx
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| response.interact_pointer_pos())
+                    .map(|p| p.x);
+                let target_thumb_left = overview.left() + target_lo_f * overview.width();
+                let target_thumb_right = overview.left() + target_hi_f * overview.width();
+                let grab_offset_px = match press_x {
+                    Some(px) if px >= target_thumb_left - 3.0 && px <= target_thumb_right + 3.0 => {
+                        px - target_thumb_left
+                    }
+                    _ => (target_thumb_right - target_thumb_left) * 0.5,
+                };
+                ctx.data_mut(|d| d.insert_temp(grab_id, grab_offset_px));
+            }
+            if response.dragged()
+                && let Some(p) = response.interact_pointer_pos()
+            {
+                let grab_offset_px = ctx
+                    .data(|d| d.get_temp::<f32>(grab_id))
+                    .unwrap_or((target_hi_f - target_lo_f) * overview.width() * 0.5);
+                let left = ((p.x - grab_offset_px - overview.left()) / overview.width() * max_idx)
+                    .clamp(0., (max_idx - target_span).max(0.));
+                state.cuts.viewport = Some((left, left + target_span));
+            } else if response.clicked()
+                && let Some(p) = response.interact_pointer_pos()
+            {
+                let left = ((p.x - overview.left()) / overview.width() * max_idx
+                    - target_span / 2.)
+                    .clamp(0., (max_idx - target_span).max(0.));
+                state.cuts.viewport = Some((left, left + target_span));
+            }
+            if response.drag_stopped() {
+                ctx.data_mut(|d| d.remove::<f32>(grab_id));
+            }
         }
     }
     // Subtle muted top-edge brackets for Saved Ranges so users see all saved cuts spatially.
@@ -3446,28 +3489,30 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     }
 
     // Purple selection, the same violet as the app icon.
-    let sel_rect = Rect::from_min_max(
-        pos2(in_x, track_rect.min.y),
-        pos2(out_x.max(in_x + 2.0), track_rect.max.y),
-    );
-    painter.rect_filled(sel_rect, 0.0, with_alpha(ACCENT, 0.30));
-    painter.line_segment(
-        [
-            pos2(in_x, track_rect.min.y + 1.0),
-            pos2(out_x, track_rect.min.y + 1.0),
-        ],
-        Stroke::new(2.0_f32, ACCENT),
-    );
-    painter.line_segment(
-        [
-            pos2(in_x, track_rect.max.y - 1.0),
-            pos2(out_x, track_rect.max.y - 1.0),
-        ],
-        Stroke::new(2.0_f32, ACCENT),
-    );
+    if raw_disp_out_f > 0.0 && raw_disp_in_f < 1.0 {
+        let sel_rect = Rect::from_min_max(
+            pos2(in_x, track_rect.min.y),
+            pos2(out_x.max(in_x + 2.0), track_rect.max.y),
+        );
+        painter.rect_filled(sel_rect, 0.0, with_alpha(ACCENT, 0.30));
+        painter.line_segment(
+            [
+                pos2(in_x, track_rect.min.y + 1.0),
+                pos2(out_x, track_rect.min.y + 1.0),
+            ],
+            Stroke::new(2.0_f32, ACCENT),
+        );
+        painter.line_segment(
+            [
+                pos2(in_x, track_rect.max.y - 1.0),
+                pos2(out_x, track_rect.max.y - 1.0),
+            ],
+            Stroke::new(2.0_f32, ACCENT),
+        );
+    }
 
-    // Playhead vertical indicator (reads unified display_position_secs — ZERO 1-frame snap-back!)
-    let play_f = state
+    // Playhead vertical indicator smoothed in timeline space so zooming/panning never lags it.
+    let play_norm = state
         .current_index
         .as_ref()
         .and_then(|idx| {
@@ -3477,14 +3522,12 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
                 state.playback_origin_us,
             )
         })
-        .map(project)
-        .unwrap_or_else(|| (state.playhead_position_secs() / dur) as f32);
-    let play_visible = (0.0..=1.).contains(&play_f);
-    let play_f = play_f.clamp(0., 1.);
-    let disp_play_f = smooth_scrubber(
+        .map(|i| (i as f32 / max_idx).clamp(0.0, 1.0))
+        .unwrap_or_else(|| (state.playhead_position_secs() / dur).clamp(0.0, 1.0) as f32);
+    let disp_play_norm = smooth_scrubber(
         &ctx,
         Id::new("timeline_playhead_anim"),
-        play_f,
+        play_norm,
         if state.dragging_trim_handle {
             SCRUBBER_TAU_DRAG
         } else {
@@ -3492,6 +3535,8 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         },
         false,
     );
+    let disp_play_f = project_norm(disp_play_norm);
+    let play_visible = (0.0..=1.0).contains(&disp_play_f);
     let track_active = (track_resp.hovered() && !in_resp.hovered() && !out_resp.hovered())
         || (state.dragging_trim_handle && !in_resp.dragged() && !out_resp.dragged());
     let track_ht = ease_hover(ctx.animate_bool_with_time(
@@ -3499,7 +3544,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         track_active,
         HOVER_ANIM_SECS,
     ));
-    let play_x = track_rect.min.x + track_rect.width() * disp_play_f;
+    let play_x = track_rect.min.x + track_rect.width() * disp_play_f.clamp(0.0, 1.0);
     if play_visible {
         painter.line_segment(
             [
@@ -3522,7 +3567,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         in_resp.hovered() || in_resp.dragged(),
         HOVER_ANIM_SECS,
     ));
-    if project(state.trim_in_idx) >= 0. && project(state.trim_in_idx) <= 1. {
+    if (0.0..=1.0).contains(&raw_disp_in_f) {
         let in_col = lerp_color(INVERT_BG, INK_STRONG, in_ht);
         painter.rect_filled(in_handle, 0.0, in_col);
         painter.line_segment(
@@ -3564,7 +3609,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         out_resp.hovered() || out_resp.dragged(),
         HOVER_ANIM_SECS,
     ));
-    if project(state.trim_out_idx) >= 0. && project(state.trim_out_idx) <= 1. {
+    if (0.0..=1.0).contains(&raw_disp_out_f) {
         let out_col = lerp_color(INVERT_BG, INK_STRONG, out_ht);
         painter.rect_filled(out_handle, 0.0, out_col);
         painter.line_segment(
@@ -3718,7 +3763,7 @@ fn draw_active_popover(
                 .inner_margin(egui::Margin {
                     left: 14,
                     right: 4,
-                    top: 14,
+                    top: 12,
                     bottom: 14,
                 });
             let resp = frame.show(ui, |ui| {
@@ -3737,8 +3782,8 @@ fn draw_active_popover(
                     if state.trim_mode {
                         menus::page_header(ui, state, "QUICK EXPORT", pop_w, ActivePopover::Cuts);
                     } else {
-                        forms::caption(ui, "01 / QUICK EXPORT", INK_FAINT);
-                        ui.add_space(S_MD);
+                        draw_section_header(ui, 1, "QUICK EXPORT", None, pop_w);
+                        ui.add_space(10.0);
                     }
                     let remaining = max_height - if state.trim_mode { 36. } else { 26. };
                     forms::quick(ui, state, pop_w, remaining.clamp(60., 440.), reset);
@@ -3752,12 +3797,7 @@ fn draw_active_popover(
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                         match pop_kind {
                             ActivePopover::Speed => {
-                                ui.label(
-                                    egui::RichText::new("01 / PLAYBACK SPEED")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_FAINT),
-                                );
+                                draw_section_header(ui, 1, "PLAYBACK SPEED", None, pop_w);
                                 ui.add_space(10.0);
 
                                 // Crisp 4×2 equal-width ArtCraft hairline grid (zero ragged edges!)
@@ -3852,7 +3892,7 @@ fn draw_active_popover(
                                             if selected {
                                                 INVERT_FG
                                             } else {
-                                                lerp_color(INK_MUTED, INVERT_FG, ht)
+                                                lerp_color(INK_PRIMARY, INVERT_FG, ht)
                                             },
                                         );
                                         if resp.clicked() {
@@ -3908,13 +3948,8 @@ fn draw_active_popover(
                                 }
                             }
                             ActivePopover::Tracks => {
-                                ui.label(
-                                    egui::RichText::new("01 / AUDIO")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_FAINT),
-                                );
-                                ui.add_space(6.0);
+                                draw_section_header(ui, 1, "AUDIO", None, pop_w);
+                                ui.add_space(10.0);
 
                                 let mut picked_audio = None;
                                 let mut audio_count = 0usize;
@@ -3954,16 +3989,9 @@ fn draw_active_popover(
                                     ui.add_space(S_SM);
                                     menus::delay(ui, state, pop_w, true);
                                 }
-                                ui.add_space(S_MD);
-                                draw_hairline(ui, pop_w);
+                                ui.add_space(14.0);
+                                draw_section_header(ui, 2, "SUBTITLES", None, pop_w);
                                 ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new("02 / SUBTITLES")
-                                        .size(T_LABEL)
-                                        .family(FontFamily::Monospace)
-                                        .color(INK_FAINT),
-                                );
-                                ui.add_space(6.0);
 
                                 let any_sub = state
                                     .snapshot
@@ -4015,7 +4043,7 @@ fn draw_active_popover(
                                 ui.add_space(S_SM);
                                 if artcraft_secondary_btn(
                                     ui,
-                                    "LOAD SUBTITLE FILE…",
+                                    "LOAD SUBTITLE FILE",
                                     true,
                                     vec2(pop_w, H_BAR_BTN),
                                 )
@@ -4035,7 +4063,7 @@ fn draw_active_popover(
                                 ui.add_space(S_SM);
                                 if artcraft_secondary_btn(
                                     ui,
-                                    "SUBTITLE STYLE & LANGUAGES…",
+                                    "SUBTITLE STYLE & LANGUAGES",
                                     true,
                                     vec2(pop_w, 28.),
                                 )
@@ -4093,7 +4121,12 @@ fn draw_delete_confirm(
                 .fill(BG_RAISED)
                 .stroke(Stroke::new(1.0_f32, LINE_STRONG))
                 .corner_radius(CornerRadius::same(0))
-                .inner_margin(egui::Margin::same(14));
+                .inner_margin(egui::Margin {
+                    left: 14,
+                    right: 14,
+                    top: 12,
+                    bottom: 14,
+                });
             let resp = frame.show(ui, |ui| {
                 ui.set_width(total_w);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -4179,12 +4212,7 @@ fn danger_btn_at(ui: &mut egui::Ui, rect: Rect, id_salt: &str, label: &str) -> e
 fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
     ui.set_width(sheet_w);
     // Editorial Header
-    ui.label(
-        egui::RichText::new("01 / EXPORT")
-            .size(T_LABEL)
-            .family(FontFamily::Monospace)
-            .color(INK_FAINT),
-    );
+    draw_section_header(ui, 1, "EXPORT", None, sheet_w);
     ui.add_space(S_XS);
     ui.label(
         egui::RichText::new("EXPORT CLIP")
@@ -4467,16 +4495,8 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
     }
 
     ui.add_space(14.0);
-    draw_hairline(ui, sheet_w);
-    ui.add_space(S_MD);
-
-    ui.label(
-        egui::RichText::new("02 / DESTINATION")
-            .size(T_LABEL)
-            .family(FontFamily::Monospace)
-            .color(INK_FAINT),
-    );
-    ui.add_space(S_SM);
+    draw_section_header(ui, 2, "DESTINATION", None, sheet_w);
+    ui.add_space(10.0);
     let (dest_row_rect, _) = ui.allocate_exact_size(vec2(sheet_w, H_CTA), Sense::hover());
     let browse_w = 88.0;
     let input_rect = Rect::from_min_size(
@@ -4616,7 +4636,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                 .inner_margin(egui::Margin {
                     left: S_XL as i8,
                     right: (S_XL - sheet_gutter) as i8,
-                    top: S_XL as i8,
+                    top: (S_XL - 2.0) as i8,
                     bottom: S_XL as i8,
                 });
 
@@ -4966,6 +4986,65 @@ fn draw_hairline(ui: &mut egui::Ui, width: f32) {
     );
 }
 
+/// Numbered Swiss-editorial section divider (`01  /  LABEL  ────────`), with an optional
+/// right-aligned counter/suffix (`01  /  FOLDER  ────────  12 FILES`).
+pub(super) fn draw_section_header(
+    ui: &mut egui::Ui,
+    num: usize,
+    label: &str,
+    right_detail: Option<&str>,
+    w: f32,
+) {
+    let num_str = format!("{num:02}");
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 12.0), Sense::hover());
+    let p = ui.painter();
+    let num_r = p.text(
+        pos2(rect.min.x, rect.center().y),
+        Align2::LEFT_CENTER,
+        &num_str,
+        mono(T_LABEL),
+        INK_MUTED,
+    );
+    let slash_r = p.text(
+        pos2(num_r.right() + 5.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "/",
+        mono(T_LABEL),
+        INK_FAINT,
+    );
+    let right_limit = if let Some(detail) = right_detail.filter(|d| !d.is_empty()) {
+        let dr = p.text(
+            pos2(rect.max.x, rect.center().y),
+            Align2::RIGHT_CENTER,
+            detail,
+            mono(T_LABEL),
+            INK_MUTED,
+        );
+        dr.left() - 10.0
+    } else {
+        rect.max.x
+    };
+    let label_clip = Rect::from_min_max(
+        pos2(slash_r.right() + 5.0, rect.top()),
+        pos2(right_limit.max(slash_r.right() + 5.0), rect.bottom()),
+    );
+    let lbl_r = p.with_clip_rect(label_clip).text(
+        pos2(slash_r.right() + 5.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        mono(T_LABEL),
+        INK_FAINT,
+    );
+    let line_x0 = lbl_r.right().min(right_limit) + 10.0;
+    if line_x0 < right_limit - 4.0 {
+        let y = rect.center().y.round() + 0.5;
+        p.line_segment(
+            [pos2(line_x0, y), pos2(right_limit, y)],
+            Stroke::new(1.0, LINE_SOLID),
+        );
+    }
+}
+
 /// Fixed-grid two-column ArtCraft form row: guarantees pixel-exact left & right alignment.
 fn artcraft_form_row<F: FnOnce(&mut egui::Ui) -> bool>(
     ui: &mut egui::Ui,
@@ -4981,7 +5060,7 @@ fn artcraft_form_row<F: FnOnce(&mut egui::Ui) -> bool>(
         Align2::LEFT_CENTER,
         label,
         mono(T_LABEL),
-        INK_MUTED,
+        INK_PRIMARY,
     );
 
     let ctrl_rect = Rect::from_min_max(
@@ -5102,7 +5181,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
         let text_col = if !enabled {
             INK_FAINT
         } else {
-            lerp_color(INK_MUTED, INVERT_FG, ht)
+            lerp_color(INK_PRIMARY, INVERT_FG, ht)
         };
 
         painter.text(
@@ -5344,7 +5423,7 @@ fn paint_sliding_switch(
 
     let thumb_size = 12.0;
     let x_off = track.min.x + 4.0 + ht * 1.5;
-    let x_on = track.max.x - 4.0 - thumb_size - ht * 1.0;
+    let x_on = track.max.x - 4.0 - thumb_size - ht * 1.5;
     let thumb_x = x_off + (x_on - x_off) * on_t;
     let thumb = Rect::from_min_size(
         pos2(thumb_x, track.center().y - thumb_size * 0.5),
@@ -5355,32 +5434,25 @@ fn paint_sliding_switch(
     p.rect_filled(thumb, 0.0, thumb_col);
 }
 
-/// Rich Settings toggle row: ALL CAPS JetBrains Mono title + optional helper description +
-/// Option 2 sharp 0px architectural sliding switch.
+/// Settings toggle row: ALL CAPS JetBrains Mono title + Option 2 sharp 0px architectural
+/// sliding switch, flush-aligned to the Swiss-editorial grid (`0..total_w`).
 pub(super) fn artcraft_toggle_row(
     ui: &mut egui::Ui,
     id_salt: &str,
     title: &str,
-    description: Option<&str>,
     total_w: f32,
     value: &mut bool,
 ) -> bool {
     let switch_w = 38.0;
     let switch_h = H_TOGGLE;
-    let pad_x = 8.0;
-    let pad_y = 7.0;
-    let text_w = (total_w - switch_w - pad_x * 2.0 - 16.0).max(80.0);
+    let text_w = (total_w - switch_w - 16.0).max(80.0);
 
     let title_galley = ui
         .painter()
         .layout(title.to_owned(), mono(T_CONTROL), INK_PRIMARY, text_w);
-    let desc_galley = description.map(|d| {
-        ui.painter()
-            .layout(d.to_owned(), mono(T_LABEL), INK_MUTED, text_w)
-    });
 
-    let text_h = title_galley.size().y + desc_galley.as_ref().map_or(0.0, |g| 3.0 + g.size().y);
-    let row_h = (text_h + pad_y * 2.0).max(34.0);
+    let text_h = title_galley.size().y;
+    let row_h = (text_h + 14.0).max(30.0);
 
     let (row_rect, resp) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -5392,45 +5464,31 @@ pub(super) fn artcraft_toggle_row(
     if resp.clicked() {
         *value = !*value;
         changed = true;
+        if ui.ctx().input(|i| i.pointer.primary_released()) {
+            resp.surrender_focus();
+        }
     }
 
+    let focused = ui.memory(|m| m.has_focus(resp.id));
     let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
         Id::new(("sw_hover", id_salt)),
-        resp.hovered() || resp.has_focus(),
+        resp.hovered() || focused,
         HOVER_ANIM_SECS,
     ));
 
     let p = ui.painter();
-    if ht > 0.01 {
-        p.rect_filled(row_rect, 0.0, with_alpha(BG_HOVER, ht * 0.65));
-    }
-
     let text_top = row_rect.center().y - text_h * 0.5;
     let title_col = lerp_color(INK_PRIMARY, INK_STRONG, ht);
-    p.galley(
-        pos2(row_rect.min.x + pad_x, text_top),
-        title_galley.clone(),
-        title_col,
-    );
-    if let Some(dg) = desc_galley {
-        p.galley(
-            pos2(
-                row_rect.min.x + pad_x,
-                text_top + title_galley.size().y + 3.0,
-            ),
-            dg,
-            INK_MUTED,
-        );
-    }
+    p.galley(pos2(row_rect.min.x, text_top), title_galley, title_col);
 
     let track = Rect::from_min_size(
         pos2(
-            row_rect.max.x - pad_x - switch_w,
+            row_rect.max.x - switch_w,
             row_rect.center().y - switch_h * 0.5,
         ),
         vec2(switch_w, switch_h),
     );
-    paint_sliding_switch(ui.ctx(), p, id_salt, track, *value, ht, resp.has_focus());
+    paint_sliding_switch(ui.ctx(), p, id_salt, track, *value, ht, focused);
     changed
 }
 
@@ -5460,10 +5518,14 @@ fn artcraft_mono_toggle_row(
     if resp.clicked() {
         *value = !*value;
         changed = true;
+        if ui.ctx().input(|i| i.pointer.primary_released()) {
+            resp.surrender_focus();
+        }
     }
+    let focused = ui.memory(|m| m.has_focus(resp.id));
     let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
         Id::new(("mono_toggle_h", label)),
-        resp.hovered() || resp.has_focus(),
+        resp.hovered() || focused,
         HOVER_ANIM_SECS,
     ));
     let p = ui.painter();
@@ -5472,17 +5534,9 @@ fn artcraft_mono_toggle_row(
         Align2::LEFT_CENTER,
         label,
         mono(T_LABEL),
-        lerp_color(INK_MUTED, INK_STRONG, ht),
+        lerp_color(INK_PRIMARY, INK_STRONG, ht),
     );
-    paint_sliding_switch(
-        ui.ctx(),
-        p,
-        label,
-        toggle_rect,
-        *value,
-        ht,
-        resp.has_focus(),
-    );
+    paint_sliding_switch(ui.ctx(), p, label, toggle_rect, *value, ht, focused);
     changed
 }
 
@@ -7363,7 +7417,7 @@ mod landing_tests {
             "settled settings fade must return to idle"
         );
 
-        // 2. Quick Export popover fits all 6 token chips on a single row at 960x540.
+        // 2. Quick Export tokens stay hidden when FILE NAME is unfocused, and open onto a single row when focused.
         let ctx = egui::Context::default();
         apply_artcraft_theme(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
@@ -7377,11 +7431,39 @@ mod landing_tests {
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
+                time: Some(0.0),
                 ..Default::default()
             },
             |ctx| {
                 draw_active_popover(ctx, &mut qstate, screen, None);
             },
+        );
+        assert!(
+            ctx.read_response(Id::new(("quick", "tok", "{name}")))
+                .is_none(),
+            "tokens must stay hidden until FILE NAME is focused"
+        );
+        ctx.memory_mut(|m| m.request_focus(Id::new(("field", "quick_pattern"))));
+        // Verify the tokens drawer grows smoothly instead of snapping to full height on frame 1.
+        let mut heights = Vec::new();
+        for step in 1..=8 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 * 0.04),
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_active_popover(ctx, &mut qstate, screen, None);
+                },
+            );
+            if let Some(pop) = ctx.memory(|m| m.area_rect(Id::new("osc_popover"))) {
+                heights.push(pop.height());
+            }
+        }
+        assert!(
+            heights.windows(2).any(|w| w[1] > w[0] + 0.5),
+            "expected Quick Export popover to smoothly animate open when FILE NAME is focused, got heights={heights:?}"
         );
         let name_y = ctx
             .read_response(Id::new(("quick", "tok", "{name}")))
@@ -7436,5 +7518,293 @@ mod landing_tests {
         assert!(pstate.pip_alpha > 0.0 && pstate.pip_alpha < 1.0);
         pstate.update_fades(0.2, true, false, false);
         assert_eq!(pstate.pip_alpha, 0.0);
+    }
+
+    #[test]
+    fn settings_use_dynamic_numbered_sections_without_sub_descriptions() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let mut s = AppState::for_ui_test();
+        s.open_settings(Some(SettingsCategory::Playback));
+        s.settings_alpha = 1.0;
+        s.settings_tab_alpha = 1.0;
+
+        let run_once = |s: &mut AppState| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_ui(ctx, s);
+                },
+            )
+        };
+        let rendered_sections = || {
+            ctx.data(|d| {
+                d.get_temp::<Vec<String>>(Id::new("settings_rendered_sections"))
+                    .unwrap_or_default()
+            })
+        };
+        fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        collect_text(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Category view renders sequential `01 /`, `02 /`, `03 /` section headers and no sub-descriptions.
+        let out = run_once(&mut s);
+        assert_eq!(
+            rendered_sections(),
+            vec![
+                "01 / BEHAVIOR".to_owned(),
+                "02 / SEEKING".to_owned(),
+                "03 / FOLDER PLAYBACK".to_owned(),
+            ]
+        );
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            collect_text(&cs.shape, &mut texts);
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("RESTART VIDEO AUTOMATICALLY")
+                    || t.contains("SAVE AND RESTORE WHERE YOU LEFT OFF")),
+            "removed sub-descriptions must not appear under settings"
+        );
+        // Sidebar categories have no 01..07 numbers beside them, and content pane has no big page title.
+        let modal = ctx
+            .memory(|m| m.area_rect(Id::new("settings_modal")))
+            .expect("settings modal");
+        let sidebar_max_x = modal.min.x + 198.0;
+        let mut big_titles = Vec::new();
+        let mut sidebar_nums = Vec::new();
+        fn inspect_settings_text(
+            shape: &egui::Shape,
+            sidebar_max_x: f32,
+            big_titles: &mut Vec<String>,
+            sidebar_nums: &mut Vec<String>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let s = t.galley.text();
+                    if t.pos.x < sidebar_max_x
+                        && matches!(s, "01" | "02" | "03" | "04" | "05" | "06" | "07")
+                    {
+                        sidebar_nums.push(s.to_owned());
+                    }
+                    if t.pos.x >= sidebar_max_x && t.galley.size().y >= 15.0 && s == "PLAYBACK" {
+                        big_titles.push(s.to_owned());
+                    }
+                }
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        inspect_settings_text(c, sidebar_max_x, big_titles, sidebar_nums);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            inspect_settings_text(&cs.shape, sidebar_max_x, &mut big_titles, &mut sidebar_nums);
+        }
+        assert!(
+            sidebar_nums.is_empty(),
+            "sidebar categories must not have numbers beside them: {sidebar_nums:?}"
+        );
+        assert!(
+            big_titles.is_empty(),
+            "settings pane must not repeat the category title header: {big_titles:?}"
+        );
+
+        // 2. Global search dynamically renumbers matching categories from 01 in order.
+        s.player.settings_search = "scroll".into();
+        let _ = run_once(&mut s);
+        assert_eq!(
+            rendered_sections(),
+            vec!["01 / WINDOW & CONTROLS".to_owned()]
+        );
+
+        s.player.settings_search = "loop".into();
+        let _ = run_once(&mut s);
+        assert_eq!(
+            rendered_sections(),
+            vec!["01 / PLAYBACK".to_owned(), "02 / SHORTCUTS".to_owned(),]
+        );
+
+        // 3. Shortcuts filter dynamically renumbers matching shortcut groups from 01 in order.
+        s.player.settings_search.clear();
+        s.set_settings_category(SettingsCategory::Shortcuts);
+        s.settings_tab_alpha = 1.0;
+        s.player.shortcuts_search = "window".into();
+        let _ = run_once(&mut s);
+        assert_eq!(
+            rendered_sections(),
+            vec![
+                "01 / AUDIO & VIDEO".to_owned(),
+                "02 / WINDOW SIZES".to_owned(),
+            ]
+        );
+
+        // 4. Non-settings menus render options (like AUDIO DELAY) in white (`INK_PRIMARY`) and
+        //    place the line separator beside category labels (`02 / SUBTITLES ────`).
+        s.settings_open = false;
+        s.settings_alpha = 0.0;
+        s.snapshot.path = Some("clip.mp4".into());
+        s.snapshot.duration_secs = 60.0;
+        s.snapshot.tracks = vec![media_core::TrackInfo {
+            ff_index: Some(1),
+            demux_id: Some(1),
+            external: false,
+            id: 1,
+            kind: TrackKind::Audio,
+            title: Some("English".into()),
+            lang: Some("eng".into()),
+            codec: Some("aac".into()),
+            selected: true,
+            is_default: true,
+            is_forced: false,
+        }];
+        s.snapshot.video_width = 1920;
+        s.snapshot.video_height = 1080;
+        s.hud_alpha = 1.0;
+        s.active_popover = ActivePopover::Tracks;
+        s.rendered_popover = ActivePopover::Tracks;
+        s.popover_alpha = 1.0;
+        let _ = run_once(&mut s);
+        let tracks_out = run_once(&mut s);
+        let mut delay_color = None;
+        let mut subtitles_pos: Option<Rect> = None;
+        let mut lines: Vec<[Pos2; 2]> = Vec::new();
+        fn inspect_tracks(
+            shape: &egui::Shape,
+            delay_color: &mut Option<Color32>,
+            subtitles_pos: &mut Option<Rect>,
+            lines: &mut Vec<[Pos2; 2]>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text();
+                    if txt.starts_with("AUDIO DELAY") {
+                        *delay_color = Some(t.galley.job.sections.first().map_or(
+                            t.override_text_color.unwrap_or(Color32::TRANSPARENT),
+                            |sec| sec.format.color,
+                        ));
+                    }
+                    if txt == "SUBTITLES" {
+                        *subtitles_pos = Some(Rect::from_min_size(t.pos, t.galley.size()));
+                    }
+                }
+                egui::Shape::LineSegment { points, .. } => lines.push(*points),
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        inspect_tracks(c, delay_color, subtitles_pos, lines);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &tracks_out.shapes {
+            inspect_tracks(&cs.shape, &mut delay_color, &mut subtitles_pos, &mut lines);
+        }
+        assert_eq!(
+            delay_color,
+            Some(INK_PRIMARY),
+            "AUDIO DELAY option text must be white (INK_PRIMARY)"
+        );
+        let sub_rect = subtitles_pos.expect("SUBTITLES section label");
+        let has_beside_rule = lines.iter().any(|[a, b]| {
+            (a.y - b.y).abs() < 0.5
+                && (a.y - sub_rect.center().y).abs() < 2.0
+                && a.x >= sub_rect.right() + 4.0
+        });
+        assert!(
+            has_beside_rule,
+            "expected 1px line separator beside 02 / SUBTITLES (sub_rect={sub_rect:?})"
+        );
+    }
+
+    #[test]
+    fn trim_handles_lock_during_zoom_and_overview_drags_immediately_from_grab_point() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let mut s = trim_test_state();
+        s.trim_in_idx = 20;
+        s.trim_out_idx = 80;
+        let mut t = 0.0_f64;
+        let mut run = |s: &mut AppState, events: Vec<egui::Event>| {
+            t += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_ui(ctx, s);
+                },
+            )
+        };
+        // Settle IN/OUT at full timeline first.
+        for _ in 0..20 {
+            let _ = run(&mut s, Vec::new());
+        }
+        let max_idx = (s.current_index.as_ref().unwrap().len() - 1) as f32;
+        let expected_in_norm = 20.0 / max_idx;
+        let in_before = ctx
+            .data(|d| d.get_temp::<f32>(Id::new("trim_in_anim")))
+            .unwrap();
+        assert!((in_before - expected_in_norm).abs() < 0.001);
+
+        // Zoom in: timeline-space `trim_in_anim` must stay completely locked (zero zoom lag).
+        s.cuts.viewport = Some((0.0, 40.0));
+        let _ = run(&mut s, Vec::new());
+        let in_during_zoom = ctx
+            .data(|d| d.get_temp::<f32>(Id::new("trim_in_anim")))
+            .unwrap();
+        assert!(
+            (in_during_zoom - expected_in_norm).abs() < 0.001,
+            "IN handle lagged behind zoom: {in_during_zoom} vs {expected_in_norm}"
+        );
+
+        // Settle zoom so overview scrollbar is at [0..40%], then grab near the LEFT edge (5%)
+        // and drag right by only 5% (to 10%, well left of the 20% center point!).
+        for _ in 0..20 {
+            let _ = run(&mut s, Vec::new());
+        }
+        let ov_rect = ctx
+            .read_response(Id::new("trim_overview"))
+            .expect("trim overview rect")
+            .rect;
+        let start = pos2(ov_rect.left() + ov_rect.width() * 0.05, ov_rect.center().y);
+        let moved = pos2(ov_rect.left() + ov_rect.width() * 0.10, ov_rect.center().y);
+        let _ = run(
+            &mut s,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run(&mut s, vec![egui::Event::PointerMoved(moved)]);
+        let (lo_after, _) = s.cuts.viewport.expect("viewport after drag");
+        assert!(
+            lo_after > 1.0,
+            "dragging scrollbar thumb from left edge must move immediately without waiting for center point, got lo={lo_after}"
+        );
     }
 }
