@@ -34,7 +34,7 @@ pub(super) fn draw(
             }
             let frame = egui::Frame::NONE
                 .fill(BG_RAISED)
-                .stroke(Stroke::new(1.0, LINE_STRONG))
+                .stroke(Stroke::new(1.0_f32, LINE_STRONG))
                 .corner_radius(CornerRadius::same(0))
                 .inner_margin(egui::Margin {
                     left: 8,
@@ -407,7 +407,7 @@ fn ctx_row(
             rect,
             0.0,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 if resp.has_focus() || active {
                     ACCENT
                 } else {

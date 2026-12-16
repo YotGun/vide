@@ -863,7 +863,7 @@ fn landing_content(
             (
                 right_r,
                 "landing_shortcuts",
-                "SHORTCUTS   [?]",
+                "KEYBINDS   [?]",
                 LandingAction::Shortcuts,
             ),
         ] {
@@ -884,7 +884,7 @@ fn landing_content(
                 Align2::CENTER_CENTER,
                 label,
                 mono(T_LABEL),
-                lerp_color(INK_PRIMARY, INK_STRONG, ht),
+                lerp_color(INK_MUTED, INK_STRONG, ht),
             );
             if !loading && resp.clicked() && action.is_none() {
                 action = Some(act);
@@ -1845,7 +1845,7 @@ fn trim_spec(
     ));
     if focused {
         let box_r = rect.expand2(vec2(4.0, 0.0));
-        painter.rect_stroke(box_r, 0.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+        painter.rect_stroke(box_r, 0.0, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
     } else {
         let ink = edit
             .galley
@@ -2283,7 +2283,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         let notch_x = (vbar.min.x + half).round() + 0.5;
         painter.line_segment(
             [pos2(notch_x, cy - 4.5), pos2(notch_x, cy + 4.5)],
-            Stroke::new(1.0, with_alpha(INK_MUTED, alpha)),
+            Stroke::new(1.0_f32, with_alpha(INK_MUTED, alpha)),
         );
     } else {
         painter.rect_filled(
@@ -3384,7 +3384,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
                     pos2(x, track_rect.center().y - h),
                     pos2(x, track_rect.center().y + h),
                 ],
-                Stroke::new(1., INK_MUTED),
+                Stroke::new(1.0_f32, INK_MUTED),
             );
         }
     }
@@ -4612,7 +4612,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                 0.0,
                 Color32::from_rgba_unmultiplied(6, 6, 7, (175.0 * a).round() as u8),
             );
-            if interactive && resp.clicked() && !state.export_running {
+            if interactive && (resp.clicked() || resp.drag_stopped()) && !state.export_running {
                 state.save_sheet_open = false;
             }
         });
@@ -5040,7 +5040,7 @@ pub(super) fn draw_section_header(
         let y = rect.center().y.round() + 0.5;
         p.line_segment(
             [pos2(line_x0, y), pos2(right_limit, y)],
-            Stroke::new(1.0, LINE_SOLID),
+            Stroke::new(1.0_f32, LINE_SOLID),
         );
     }
 }
@@ -5203,7 +5203,12 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
             );
         }
         if resp.has_focus() || resp.is_pointer_button_down_on() {
-            painter.rect_stroke(seg_rect, 0., Stroke::new(1., ACCENT), StrokeKind::Inside);
+            painter.rect_stroke(
+                seg_rect,
+                0.,
+                Stroke::new(1.0_f32, ACCENT),
+                StrokeKind::Inside,
+            );
         }
         if enabled && resp.clicked() && !selected {
             *current = val.clone();
@@ -5417,7 +5422,7 @@ fn paint_sliding_switch(
     p.rect_stroke(
         track,
         0.0,
-        Stroke::new(1.0, track_border),
+        Stroke::new(1.0_f32, track_border),
         StrokeKind::Inside,
     );
 
@@ -5565,7 +5570,7 @@ fn artcraft_select_row(
         painter.rect_stroke(
             rect,
             0.0,
-            Stroke::new(1., lerp_color(LINE_SOLID, INVERT_BG, ht)),
+            Stroke::new(1.0_f32, lerp_color(LINE_SOLID, INVERT_BG, ht)),
             StrokeKind::Inside,
         );
     }
@@ -7637,7 +7642,7 @@ mod landing_tests {
         let _ = run_once(&mut s);
         assert_eq!(
             rendered_sections(),
-            vec!["01 / PLAYBACK".to_owned(), "02 / SHORTCUTS".to_owned(),]
+            vec!["01 / PLAYBACK".to_owned(), "02 / KEYBINDS".to_owned(),]
         );
 
         // 3. Shortcuts filter dynamically renumbers matching shortcut groups from 01 in order.

@@ -21,7 +21,7 @@ pub(super) fn draw_drag_hover(ctx: &egui::Context, state: &AppState, screen: Rec
         painter.rect_stroke(
             frame,
             0.0,
-            Stroke::new(1.0, with_alpha(ACCENT, a * 0.9)),
+            Stroke::new(1.0_f32, with_alpha(ACCENT, a * 0.9)),
             StrokeKind::Inside,
         );
     }
@@ -37,7 +37,7 @@ pub(super) fn draw_drag_hover(ctx: &egui::Context, state: &AppState, screen: Rec
     painter.rect_stroke(
         card,
         0.0,
-        Stroke::new(1.0, with_alpha(ACCENT, a)),
+        Stroke::new(1.0_f32, with_alpha(ACCENT, a)),
         StrokeKind::Inside,
     );
     painter.text(

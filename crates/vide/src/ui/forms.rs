@@ -65,7 +65,7 @@ pub(super) fn field(
         r,
         0.,
         Stroke::new(
-            1.,
+            1.0_f32,
             lerp_color(
                 if resp.hovered() {
                     LINE_STRONG
@@ -417,7 +417,7 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
             ui.painter().rect_stroke(
                 r,
                 0.0,
-                Stroke::new(1.0, lerp_color(LINE_SOLID, LINE_STRONG, ht)),
+                Stroke::new(1.0_f32, lerp_color(LINE_SOLID, LINE_STRONG, ht)),
                 StrokeKind::Inside,
             );
             ui.painter().text(

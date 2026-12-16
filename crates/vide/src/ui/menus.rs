@@ -36,7 +36,7 @@ pub(super) fn row(
     } else {
         lerp_color(LINE_SOLID, LINE_STRONG, ht)
     };
-    p.rect_stroke(rect, 0., Stroke::new(1., border), StrokeKind::Inside);
+    p.rect_stroke(rect, 0., Stroke::new(1.0_f32, border), StrokeKind::Inside);
     let detail_rect = p.text(
         rect.right_center() - vec2(8., 0.),
         Align2::RIGHT_CENTER,
@@ -292,7 +292,7 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                             ui.painter().rect_stroke(
                                 resp.rect,
                                 0.0,
-                                Stroke::new(1.0, ACCENT),
+                                Stroke::new(1.0_f32, ACCENT),
                                 StrokeKind::Inside,
                             );
                         }

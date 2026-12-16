@@ -10,7 +10,7 @@ const CATEGORIES: &[(SettingsCategory, &str)] = &[
     (SettingsCategory::WindowControls, "WINDOW & CONTROLS"),
     (SettingsCategory::FilesHistory, "FILES & HISTORY"),
     (SettingsCategory::Export, "EXPORT"),
-    (SettingsCategory::Shortcuts, "SHORTCUTS"),
+    (SettingsCategory::Shortcuts, "KEYBINDS"),
 ];
 
 #[derive(Clone, Copy)]
@@ -327,7 +327,7 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
                 0.0,
                 Color32::from_rgba_unmultiplied(6, 6, 7, (175.0 * a).round() as u8),
             );
-            if interactive && resp.clicked() {
+            if interactive && (resp.clicked() || resp.drag_stopped()) {
                 state.settings_open = false;
                 state.player.remapping = None;
                 state.player.conflict = None;
@@ -398,7 +398,7 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
                     pos2(panel.min.x + 1.0, head.bottom()),
                     pos2(panel.max.x - 1.0, head.bottom()),
                 ],
-                Stroke::new(1.0, LINE_SOLID),
+                Stroke::new(1.0_f32, LINE_SOLID),
             );
 
             let body = Rect::from_min_max(
@@ -415,7 +415,7 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
             p.rect_stroke(
                 panel,
                 0.0,
-                Stroke::new(1.0, LINE_STRONG),
+                Stroke::new(1.0_f32, LINE_STRONG),
                 StrokeKind::Inside,
             );
         });
@@ -434,7 +434,7 @@ fn draw_two_pane_body(ui: &mut egui::Ui, s: &mut AppState, body: Rect) {
     let div_x = rail.right().round() + 0.5;
     ui.painter().line_segment(
         [pos2(div_x, body.top()), pos2(div_x, body.bottom())],
-        Stroke::new(1.0, LINE_SOLID),
+        Stroke::new(1.0_f32, LINE_SOLID),
     );
 
     // Left Sidebar: Search + 7 Categories + Pinned Footer (Media Info & Updates)
@@ -557,7 +557,7 @@ fn draw_compact_body(ui: &mut egui::Ui, s: &mut AppState, body: Rect) {
                             ui.painter().rect_stroke(
                                 r,
                                 0.0,
-                                Stroke::new(1.0, if active { INVERT_BG } else { LINE_SOLID }),
+                                Stroke::new(1.0_f32, if active { INVERT_BG } else { LINE_SOLID }),
                                 StrokeKind::Inside,
                             );
                             ui.painter().text(
@@ -617,7 +617,7 @@ fn draw_search_input(ui: &mut egui::Ui, s: &mut AppState, id: &str, w: f32) {
         r,
         0.0,
         Stroke::new(
-            1.0,
+            1.0_f32,
             lerp_color(
                 if resp.hovered() {
                     LINE_STRONG
@@ -676,12 +676,12 @@ fn sidebar_row(
         p.rect_filled(rect, 0.0, with_alpha(BG_HOVER, ht * 0.85));
     }
     if resp.has_focus() {
-        p.rect_stroke(rect, 0.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
+        p.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
     } else if !active && ht > 0.01 {
         p.rect_stroke(
             rect,
             0.0,
-            Stroke::new(1.0, with_alpha(LINE_SOLID, ht)),
+            Stroke::new(1.0_f32, with_alpha(LINE_SOLID, ht)),
             StrokeKind::Inside,
         );
     }
@@ -715,7 +715,7 @@ fn footer_row(ui: &mut egui::Ui, id: &str, label: &str, detail: &str, w: f32) ->
         rect,
         0.0,
         Stroke::new(
-            1.0,
+            1.0_f32,
             if resp.has_focus() {
                 ACCENT
             } else {
@@ -986,7 +986,7 @@ fn draw_search_results(ui: &mut egui::Ui, s: &mut AppState, query: &str, w: f32)
     }
 
     if !matched_shortcuts.is_empty() {
-        sections.heading(ui, "SHORTCUTS", w);
+        sections.heading(ui, "KEYBINDS", w);
         for (name, default) in matched_shortcuts {
             changed |= draw_shortcut_row(ui, s, name, default, w, true);
         }
@@ -1348,7 +1348,12 @@ fn draw_subtitle_preview(ui: &mut egui::Ui, s: &AppState, w: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(w, 56.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, BG_SUNKEN);
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, LINE_SOLID), StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0_f32, LINE_SOLID),
+        StrokeKind::Inside,
+    );
 
     let font_px = match p.font_size {
         0..=44 => T_LABEL,
@@ -1405,7 +1410,7 @@ fn draw_edit_list_notice(ui: &mut egui::Ui, w: f32, active: bool) {
     let (r, _) = ui.allocate_exact_size(vec2(w, galley.size().y + 14.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(r, 0.0, BG_SUNKEN);
-    p.rect_stroke(r, 0.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    p.rect_stroke(r, 0.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
     p.galley(r.min + vec2(12.0, 7.0), galley, fg);
 }
 
@@ -1442,7 +1447,12 @@ fn draw_encoder_status(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(w, total_h), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 0.0, BG_SUNKEN);
-    p.rect_stroke(rect, 0.0, Stroke::new(1.0, LINE_SOLID), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0_f32, LINE_SOLID),
+        StrokeKind::Inside,
+    );
     if single_line {
         p.galley(
             pos2(rect.min.x + 12.0, rect.center().y - key_g.size().y * 0.5),
@@ -1489,7 +1499,7 @@ fn draw_shortcuts_header(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             ui,
             "shortcuts_filter",
             &mut s.player.shortcuts_search,
-            "FILTER SHORTCUTS OR KEYS…",
+            "FILTER KEYBINDS OR KEYS…",
             search_rect.width(),
         );
     });
@@ -1602,7 +1612,7 @@ fn draw_shortcuts_list(
 
     if !any_match {
         ui.add_space(28.0);
-        caption(ui, "NO MATCHING SHORTCUTS", INK_MUTED);
+        caption(ui, "NO MATCHING KEYBINDS", INK_MUTED);
     }
     changed
 }
@@ -1646,7 +1656,7 @@ fn draw_shortcut_row(
             vec2(reset_w, 28.0),
         );
         let resp = artcraft_secondary_btn_at(ui, rr, &format!("reset_{name}"), "↺", true);
-        resp.clone().artcraft_tip("RESET SHORTCUT TO DEFAULT");
+        resp.clone().artcraft_tip("RESET KEYBIND TO DEFAULT");
         if resp.clicked() {
             s.settings.preferences.bindings.remove(name);
             changed = true;

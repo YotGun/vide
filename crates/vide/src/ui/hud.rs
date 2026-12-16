@@ -29,7 +29,7 @@ fn menu_btn(
         ui.painter().rect_stroke(
             rect,
             0.0,
-            Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+            Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha)),
             StrokeKind::Inside,
         );
     }
@@ -93,7 +93,7 @@ fn status_chip(
     p.rect_stroke(
         rect,
         0.0,
-        Stroke::new(1.0, with_alpha(border, chip.alpha)),
+        Stroke::new(1.0_f32, with_alpha(border, chip.alpha)),
         StrokeKind::Inside,
     );
     p.text(
@@ -481,7 +481,7 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
     };
     ui.painter().rect_filled(dots, 0.0, bg);
     ui.painter()
-        .rect_stroke(dots, 0.0, Stroke::new(1.0, border), StrokeKind::Inside);
+        .rect_stroke(dots, 0.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
     icons::paint_more(ui.painter(), dots.center(), fg);
     artcraft_hover_tip(
         s,
@@ -630,7 +630,7 @@ pub(super) fn thumbnail(
     p.rect_stroke(
         r,
         0.,
-        Stroke::new(1., with_alpha(LINE_STRONG, alpha)),
+        Stroke::new(1.0_f32, with_alpha(LINE_STRONG, alpha)),
         StrokeKind::Inside,
     );
     if let Some(tex) = texture
@@ -722,7 +722,7 @@ pub(super) fn compact(ctx: &egui::Context, s: &mut AppState, screen: Rect) -> bo
             }
             ui.painter().rect_filled(r, 0., BG_RAISED);
             ui.painter()
-                .rect_stroke(r, 0., Stroke::new(1., LINE_STRONG), StrokeKind::Inside);
+                .rect_stroke(r, 0., Stroke::new(1.0_f32, LINE_STRONG), StrokeKind::Inside);
             let play = Rect::from_min_size(r.min + vec2(4., 4.), vec2(32., 28.));
             let playing = s.snapshot.state == PlaybackState::Playing;
             let p_resp = flat_icon_btn(ui, play, "mini_play", 1., false, |p, c, col| {

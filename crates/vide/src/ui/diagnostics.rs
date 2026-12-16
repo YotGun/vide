@@ -22,13 +22,13 @@ pub(super) fn draw(
         .interactable(interactive)
         .order(Order::Foreground)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(
                 rect,
                 0.0,
                 Color32::from_rgba_unmultiplied(6, 6, 7, (175.0 * alpha).round() as u8),
             );
-            if interactive && resp.clicked() {
+            if interactive && (resp.clicked() || resp.drag_stopped()) {
                 state.active_popover = ActivePopover::None;
             }
         });
@@ -106,7 +106,7 @@ pub(super) fn draw(
             }
             p.line_segment(
                 [head.left_bottom(), head.right_bottom()],
-                Stroke::new(1., LINE_SOLID),
+                Stroke::new(1.0_f32, LINE_SOLID),
             );
 
             let body =
@@ -199,7 +199,12 @@ pub(super) fn draw(
                     INK_FAINT,
                 );
             }
-            p.rect_stroke(panel, 0., Stroke::new(1., LINE_STRONG), StrokeKind::Inside);
+            p.rect_stroke(
+                panel,
+                0.,
+                Stroke::new(1.0_f32, LINE_STRONG),
+                StrokeKind::Inside,
+            );
         });
     ctx.move_to_top(modal.response.layer_id);
     pointer.is_some_and(|p| rect.contains(p))
