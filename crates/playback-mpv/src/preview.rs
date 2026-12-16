@@ -230,8 +230,8 @@ impl PreviewDecoder {
         let mut pixels = Surface([0; STRIDE * H]);
         self.render_frame(&mut pixels)?;
         let mut rgb = Vec::with_capacity(W * H * 3);
-        for row in pixels.0.chunks_exact(STRIDE) {
-            for pixel in row[..W * 4].chunks_exact(4) {
+        for row in pixels.0.as_chunks::<STRIDE>().0 {
+            for pixel in row[..W * 4].as_chunks::<4>().0 {
                 rgb.extend_from_slice(&pixel[..3]);
             }
         }

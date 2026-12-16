@@ -460,9 +460,9 @@ fn waveform(ffmpeg: &Path, path: &Path, dur: f64, cancel: &AtomicBool) -> Result
             if n == 0 {
                 break;
             }
-            for pair in raw[..n].chunks_exact(2) {
+            for &pair in raw[..n].as_chunks::<2>().0 {
                 let bin = (index / stride).min(N - 1);
-                let amp = i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs();
+                let amp = i16::from_le_bytes(pair).unsigned_abs();
                 peaks[bin] = peaks[bin].max((amp / 128).min(255) as u8);
                 index += 1;
             }
