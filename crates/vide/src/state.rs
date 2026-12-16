@@ -311,6 +311,16 @@ pub struct AppState {
     pub load_fade_alpha: f32,
     /// Fullscreen darken veil alpha (0.0 = clear, ~0.88 = peak transition darkness).
     pub fs_veil_alpha: f32,
+    /// Picture-in-Picture HUD crossfade (0.0 = full bar, 1.0 = compact PiP bar).
+    pip_t: f32,
+    pub pip_alpha: f32,
+    /// Folder playlist sort fade-out / fade-in transition (1.0 = visible, 0.0 = hidden).
+    pub folder_sort_fade_t: f32,
+    pub folder_sort_fading_out: bool,
+    pub folder_sort_reset_scroll: bool,
+    /// True whenever `update_fades` changed any animated value after the current frame was
+    /// painted, guaranteeing one more redraw so a fade never freezes on its penultimate frame.
+    fade_redraw_pending: bool,
     pub show_remaining_time: bool,
     pub active_popover: ActivePopover,
     pub is_fullscreen: bool,
@@ -548,6 +558,12 @@ impl AppState {
             load_fade_t: 0.0,
             load_fade_alpha: 0.0,
             fs_veil_alpha: 0.0,
+            pip_t: 0.0,
+            pip_alpha: 0.0,
+            folder_sort_fade_t: 1.0,
+            folder_sort_fading_out: false,
+            folder_sort_reset_scroll: false,
+            fade_redraw_pending: false,
             show_remaining_time: false,
             active_popover: ActivePopover::None,
             is_fullscreen: false,
@@ -2200,6 +2216,27 @@ impl AppState {
         pointer_in_left_edge: bool,
         pointer_in_right_edge: bool,
     ) {
+        let prev_fades = (
+            [
+                self.hud_alpha,
+                self.left_arrow_alpha,
+                self.right_arrow_alpha,
+                self.popover_alpha,
+                self.settings_alpha,
+                self.settings_tab_alpha,
+                self.drag_hover_alpha,
+                self.delete_confirm_alpha,
+                self.sheet_alpha,
+                self.export_tab_alpha,
+                self.trim_anim,
+                self.title_edit_alpha,
+                self.load_fade_alpha,
+                self.pip_alpha,
+                self.folder_sort_fade_t,
+            ],
+            self.rendered_popover,
+            self.folder_sort_fading_out,
+        );
         // With the cursor outside the window the HUD hides, paused or not, unless something in
         // it is in use (an open menu, the title editor, the export sheet, a drag).
         let in_use_outside = self.snapshot.path.is_none()
@@ -2440,24 +2477,86 @@ impl AppState {
             }
         }
         self.load_fade_alpha = ease_out_quad(self.load_fade_t);
+
+        // Picture-in-Picture HUD crossfade (160 ms enter / 130 ms exit)
+        let pip_target = if self.player.compact { 1.0 } else { 0.0 };
+        let pip_dur = if self.player.compact { 0.16 } else { 0.13 };
+        self.pip_t = move_linear(self.pip_t, pip_target, dt_secs / pip_dur);
+        self.pip_alpha = if self.player.compact {
+            ease_out_cubic(self.pip_t)
+        } else {
+            ease_out_quad(self.pip_t)
+        };
+
+        // Folder playlist sort fade-out -> swap -> fade-in (80 ms out / 105 ms in).
+        // "SORTING…" only appears if the fade-out fully finishes while sorting is still active.
+        if self.folder_sort_fading_out {
+            self.folder_sort_fade_t = move_linear(self.folder_sort_fade_t, 0.0, dt_secs / 0.08);
+            if self.folder_sort_fade_t <= 0.001 {
+                self.folder_sort_fade_t = 0.0;
+                if !self.folder.sorting {
+                    self.folder_sort_fading_out = false;
+                    self.player.folder_sort_snapshot.clear();
+                    self.folder_sort_reset_scroll = true;
+                }
+            }
+        } else if !self.folder.sorting && self.folder_sort_fade_t < 1.0 {
+            self.folder_sort_fade_t = move_linear(self.folder_sort_fade_t, 1.0, dt_secs / 0.105);
+        }
+
+        let next_fades = (
+            [
+                self.hud_alpha,
+                self.left_arrow_alpha,
+                self.right_arrow_alpha,
+                self.popover_alpha,
+                self.settings_alpha,
+                self.settings_tab_alpha,
+                self.drag_hover_alpha,
+                self.delete_confirm_alpha,
+                self.sheet_alpha,
+                self.export_tab_alpha,
+                self.trim_anim,
+                self.title_edit_alpha,
+                self.load_fade_alpha,
+                self.pip_alpha,
+                self.folder_sort_fade_t,
+            ],
+            self.rendered_popover,
+            self.folder_sort_fading_out,
+        );
+        self.fade_redraw_pending = next_fades != prev_fades;
     }
 
     /// Tells the winit event loop the minimum cadence required — eliminating idle & hidden-HUD CPU/GPU waste!
     pub fn repaint_hint(&self) -> RepaintHint {
-        let animating = (self.active_popover != self.rendered_popover
-            || (self.active_popover != ActivePopover::None && self.popover_t == 0.))
+        let animating = self.fade_redraw_pending
+            || (self.active_popover != self.rendered_popover
+                || (self.active_popover != ActivePopover::None && self.popover_t < 1.0))
             || (self.hud_t > 0.0 && self.hud_t < 1.0)
             || (self.left_arrow_t > 0.0 && self.left_arrow_t < 1.0)
             || (self.right_arrow_t > 0.0 && self.right_arrow_t < 1.0)
             || (self.popover_t > 0.0 && self.popover_t < 1.0)
-            || (self.settings_t > 0.0 && self.settings_t < 1.0)
-            || (self.settings_tab_t > 0.0 && self.settings_tab_t < 1.0)
-            || (self.drag_hover_t > 0.0 && self.drag_hover_t < 1.0)
-            || (self.delete_confirm_t > 0.0 && self.delete_confirm_t < 1.0)
-            || (self.sheet_t > 0.0 && self.sheet_t < 1.0)
-            || (self.export_tab_t > 0.0 && self.export_tab_t < 1.0)
-            || (self.trim_t > 0.0 && self.trim_t < 1.0)
-            || (self.title_edit_t > 0.0 && self.title_edit_t < 1.0)
+            || (self.settings_open && self.settings_t < 1.0)
+            || (!self.settings_open && self.settings_t > 0.0)
+            || (self.settings_tab_t < 1.0)
+            || (self.drag_hover_kind.is_some() && self.drag_hover_t < 1.0)
+            || (self.drag_hover_kind.is_none() && self.drag_hover_t > 0.0)
+            || (self.delete_confirm_open && self.delete_confirm_t < 1.0)
+            || (!self.delete_confirm_open && self.delete_confirm_t > 0.0)
+            || (self.save_sheet_open && self.sheet_t < 1.0)
+            || (!self.save_sheet_open && self.sheet_t > 0.0)
+            || (self.export_tab_t < 1.0)
+            || (self.trim_mode && self.trim_t < 1.0)
+            || (!self.trim_mode && self.trim_t > 0.0)
+            || (self.editing_title && self.title_edit_t < 1.0)
+            || (!self.editing_title && self.title_edit_t > 0.0)
+            || (self.player.compact && self.pip_t < 1.0)
+            || (!self.player.compact && self.pip_t > 0.0)
+            || (self.folder_sort_fading_out && self.folder_sort_fade_t > 0.0)
+            || (!self.folder_sort_fading_out
+                && !self.folder.sorting
+                && self.folder_sort_fade_t < 1.0)
             || self.load_fade_hold_until.is_some()
             || self.load_fade_t > 0.0
             || self.fs_veil_alpha > 0.001

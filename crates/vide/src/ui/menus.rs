@@ -174,17 +174,36 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                 true,
                 true,
             ) {
-                s.folder.sort(match order {
-                    0 => Name,
-                    1 => Date,
-                    2 => Size,
-                    _ => Shuffle(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
+                let (lo, hi) = s.player.folder_visible_range;
+                let lo = lo.min(s.player.folder_matches.len());
+                let hi = hi.max(lo).min(s.player.folder_matches.len()).min(lo + 12);
+                let visible_snapshot: Vec<(String, bool)> = s.player.folder_matches[lo..hi]
+                    .iter()
+                    .filter_map(|&idx| {
+                        let entry = s.folder.entries().get(idx)?;
+                        let name = entry
+                            .file_name()
                             .unwrap_or_default()
-                            .as_nanos() as u64,
-                    ),
-                });
+                            .to_string_lossy()
+                            .to_uppercase();
+                        let is_current = s.folder.current_index() == Some(idx);
+                        Some((name, is_current))
+                    })
+                    .collect();
+                s.sort_folder(
+                    match order {
+                        0 => Name,
+                        1 => Date,
+                        2 => Size,
+                        _ => Shuffle(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_nanos() as u64,
+                        ),
+                    },
+                    visible_snapshot,
+                );
             }
             ui.add_space(S_SM);
 
@@ -214,29 +233,71 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             let full_height = s.folder.entries().len().clamp(1, 8) as f32 * (26. + S_XS) - S_XS;
             let height = full_height.min((ui.available_height() - footer_reserve - 1.).max(56.));
             let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
-            if s.folder.sorting || list.is_empty() {
+            let show_sorting = s.folder.sorting && s.folder_sort_fade_t <= 0.001;
+            let sort_alpha = if s.folder_sort_fading_out {
+                ease_out_quad(s.folder_sort_fade_t)
+            } else {
+                ease_out_cubic(s.folder_sort_fade_t)
+            };
+            if show_sorting {
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    if s.folder.sorting {
-                        "SORTING…"
-                    } else {
-                        "NO MATCHES"
-                    },
+                    "SORTING…",
+                    mono(T_CONTROL),
+                    INK_MUTED,
+                );
+            } else if s.folder_sort_fading_out && !s.player.folder_sort_snapshot.is_empty() {
+                if sort_alpha > 0.01 {
+                    let slide = (1.0 - sort_alpha) * 4.0;
+                    let snap_rect = rect.translate(vec2(0.0, slide));
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(snap_rect));
+                    child.set_clip_rect(child.clip_rect().intersect(rect));
+                    child.multiply_opacity(sort_alpha);
+                    child.disable();
+                    child.spacing_mut().item_spacing.y = S_XS;
+                    for (idx, (name, is_current)) in
+                        s.player.folder_sort_snapshot.iter().enumerate()
+                    {
+                        let _ = artcraft_select_row(
+                            &mut child,
+                            ("playlist_snap", idx),
+                            name,
+                            *is_current,
+                            w,
+                        );
+                    }
+                }
+            } else if list.is_empty() {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "NO MATCHES",
                     mono(T_CONTROL),
                     INK_MUTED,
                 );
             } else {
                 // Extend the scroll area into the popover's right gutter so the scrollbar
                 // sits cleanly outside row borders without resizing rows or the menu.
+                let slide = (1.0 - sort_alpha) * 4.0;
                 let scroll_rect = Rect::from_min_size(rect.min, vec2(w + SCROLL_GUTTER, height));
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
+                let animated_rect = scroll_rect.translate(vec2(0.0, slide));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(animated_rect));
                 child.set_clip_rect(child.clip_rect().intersect(scroll_rect));
+                child.multiply_opacity(sort_alpha);
+                if s.folder_sort_fading_out {
+                    child.disable();
+                }
                 child.spacing_mut().item_spacing.y = S_XS;
-                let scroll = menu_scroll(&child, "playlist", refresh || search.gained_focus())
+                let reset_scroll = refresh
+                    || search.gained_focus()
+                    || std::mem::take(&mut s.folder_sort_reset_scroll);
+                let scroll = menu_scroll(&child, "playlist", reset_scroll)
                     .auto_shrink([false, false])
                     .max_height(height);
+                let mut vis_range = (0usize, 0usize);
                 let _shown = scroll.show_rows(&mut child, 26., list.len(), |ui, rows| {
+                    vis_range = (rows.start, rows.end);
                     for n in rows {
                         let i = list[n];
                         let name = s.folder.entries()[i]
@@ -259,6 +320,7 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                         }
                     }
                 });
+                s.player.folder_visible_range = vis_range;
                 #[cfg(test)]
                 child
                     .ctx()

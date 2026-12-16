@@ -209,6 +209,10 @@ struct NormalWindow {
 
 struct VideApp {
     normal_window: Option<NormalWindow>,
+    /// Target window state held while animating back out of PiP (restores maximize/fullscreen
+    /// on finish and preserves exact original placement if PiP is re-entered mid-exit).
+    pip_exit_saved: Option<NormalWindow>,
+    pip_dwm_disabled: bool,
     topmost: bool,
     transport: transport::Session,
     space_key: Option<KeyCode>,
@@ -284,6 +288,8 @@ impl VideApp {
             state: AppState::new(wakeup),
             transport: Default::default(),
             normal_window: None,
+            pip_exit_saved: None,
+            pip_dwm_disabled: false,
             topmost: false,
             space_key: None,
             gl_rt: None,
@@ -550,44 +556,89 @@ impl VideApp {
             self.topmost = top;
         }
         if compact && self.normal_window.is_none() {
-            let fullscreen = platform::is_fullscreen(&rt.window);
-            let maximized = if fullscreen {
-                self.was_maximized_before_fs
+            let saved = if let Some(prev) = self.pip_exit_saved.take() {
+                prev
             } else {
-                rt.window.is_maximized()
+                let fullscreen = platform::is_fullscreen(&rt.window);
+                let maximized = if fullscreen {
+                    self.was_maximized_before_fs
+                } else {
+                    rt.window.is_maximized()
+                };
+                if fullscreen || maximized {
+                    platform::set_dwm_transitions_disabled(&rt.window, true);
+                    self.pip_dwm_disabled = true;
+                }
+                if fullscreen {
+                    platform::set_fullscreen(&rt.window, false);
+                }
+                if maximized {
+                    #[cfg(windows)]
+                    platform::sync_win_maximized(&rt.window, false);
+                    #[cfg(not(windows))]
+                    rt.window.set_maximized(false);
+                }
+                NormalWindow {
+                    size: rt.window.inner_size(),
+                    position: rt.window.outer_position().ok(),
+                    fullscreen,
+                    maximized,
+                }
             };
-            if fullscreen {
-                platform::set_fullscreen(&rt.window, false)
-            }
-            if maximized {
-                rt.window.set_maximized(false)
-            }
-            self.normal_window = Some(NormalWindow {
-                size: rt.window.inner_size(),
-                position: rt.window.outer_position().ok(),
-                fullscreen,
-                maximized,
-            });
+            self.normal_window = Some(saved);
             self.resize_anim = None;
             rt.window
                 .set_min_inner_size(Some(LogicalSize::new(240., 135.)));
+            self.last_min_inner_size = (240, 135);
+            let scale = rt.window.scale_factor().max(1.0);
             let ratio = self.state.snapshot.video_width.max(1) as f64
                 / self.state.snapshot.video_height.max(1) as f64;
-            let w = (360.0_f64.min(420. * ratio)).max(240.);
-            let _ = rt
-                .window
-                .request_inner_size(LogicalSize::new(w, (w / ratio).max(135.)));
+            let w_log = (360.0_f64.min(420. * ratio)).max(240.);
+            let h_log = (w_log / ratio).max(135.);
+            let target_px = winit::dpi::PhysicalSize::new(
+                (w_log * scale).round().max(1.0) as u32,
+                (h_log * scale).round().max(1.0) as u32,
+            );
+            if let Some(anim) = platform::ResizeAnim::begin_to(
+                &rt.window,
+                target_px,
+                None,
+                Duration::from_millis(220),
+            ) {
+                self.resize_anim = Some(anim);
+            } else {
+                let _ = rt.window.request_inner_size(LogicalSize::new(w_log, h_log));
+            }
             self.maximized_dirty = true;
         } else if !compact && let Some(saved) = self.normal_window.take() {
-            let _ = rt.window.request_inner_size(saved.size);
-            if let Some(pos) = saved.position {
-                rt.window.set_outer_position(pos)
-            }
-            if saved.maximized {
-                rt.window.set_maximized(true)
-            }
-            if saved.fullscreen {
-                self.state.req_toggle_fullscreen = true
+            let (target_size, target_pos) = if saved.maximized && !saved.fullscreen {
+                let (wx, wy, ww, wh) = platform::work_area_rect(&rt.window);
+                (
+                    winit::dpi::PhysicalSize::new(ww, wh),
+                    Some(winit::dpi::PhysicalPosition::new(wx, wy)),
+                )
+            } else {
+                (saved.size, saved.position)
+            };
+            if let Some(anim) = platform::ResizeAnim::begin_to(
+                &rt.window,
+                target_size,
+                target_pos,
+                Duration::from_millis(220),
+            ) {
+                self.resize_anim = Some(anim);
+                self.pip_exit_saved = Some(saved);
+            } else {
+                let _ = rt.window.request_inner_size(saved.size);
+                if let Some(pos) = saved.position {
+                    rt.window.set_outer_position(pos);
+                }
+                if saved.maximized {
+                    rt.window.set_maximized(true);
+                }
+                if saved.fullscreen {
+                    self.state.req_toggle_fullscreen = true;
+                }
             }
             self.maximized_dirty = true;
         }
@@ -782,6 +833,23 @@ impl VideApp {
                 if anim.step(&rt.window) {
                     self.resize_anim = None;
                     self.maximized_dirty = true;
+                    if self.pip_dwm_disabled {
+                        platform::set_dwm_transitions_disabled(&rt.window, false);
+                        self.pip_dwm_disabled = false;
+                    }
+                    if let Some(saved) = self.pip_exit_saved.take() {
+                        if saved.maximized && !saved.fullscreen {
+                            platform::set_dwm_transitions_disabled(&rt.window, true);
+                            #[cfg(windows)]
+                            platform::sync_win_maximized(&rt.window, true);
+                            #[cfg(not(windows))]
+                            rt.window.set_maximized(true);
+                            platform::set_dwm_transitions_disabled(&rt.window, false);
+                        }
+                        if saved.fullscreen {
+                            self.state.req_toggle_fullscreen = true;
+                        }
+                    }
                 }
             }
         }
@@ -860,7 +928,13 @@ impl VideApp {
             let (rw, rh) = self
                 .resize_anim
                 .as_ref()
-                .map(|a| a.target_px())
+                .map(|a| {
+                    if rt.video_fbo.valid {
+                        a.fbo_px(rt.video_fbo.width, rt.video_fbo.height)
+                    } else {
+                        a.target_px()
+                    }
+                })
                 .unwrap_or((w, h));
             let resized = rt.video_fbo.ensure_size(&rt.gl, rw, rh);
             let mpv_updated = backend.check_update();
@@ -937,7 +1011,8 @@ impl VideApp {
             }
         });
 
-        let desired_min = if compact {
+        let desired_min = if compact || self.pip_exit_saved.is_some() || self.resize_anim.is_some()
+        {
             (240u32, 135u32)
         } else if !self.state.is_video_view_active() {
             (
@@ -1069,6 +1144,7 @@ impl VideApp {
     /// Record the current non-fullscreen window placement and debounce saving it to disk.
     fn capture_and_schedule_placement(&mut self) {
         if self.normal_window.is_some()
+            || self.pip_exit_saved.is_some()
             || !self.window_revealed
             || self.state.is_fullscreen
             || self.fs_phase != FsPhase::Idle
@@ -1090,6 +1166,7 @@ impl VideApp {
         self.placement_save_at = None;
         if refresh
             && self.normal_window.is_none()
+            && self.pip_exit_saved.is_none()
             && self.window_revealed
             && !self.state.is_fullscreen
             && self.fs_phase == FsPhase::Idle

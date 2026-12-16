@@ -31,6 +31,8 @@ pub struct Player {
     pub folder_matches: Vec<usize>,
     pub folder_filter: Option<(u64, String)>,
     pub folder_cursor: usize,
+    pub folder_sort_snapshot: Vec<(String, bool)>,
+    pub folder_visible_range: (usize, usize),
 
     pub settings_search: String,
     pub shortcuts_search: String,
@@ -60,6 +62,11 @@ impl AppState {
                 self.player.search.clear();
                 self.player.folder_filter = None;
                 self.player.folder_cursor = 0;
+                self.player.folder_sort_snapshot.clear();
+                self.player.folder_visible_range = (0, 0);
+                self.folder_sort_fade_t = 1.0;
+                self.folder_sort_fading_out = false;
+                self.folder_sort_reset_scroll = false;
             }
             if kind == ActivePopover::Position {
                 self.player.position.clear()
@@ -128,6 +135,18 @@ impl AppState {
         if self.active_popover != ActivePopover::Quick {
             self.menu(ActivePopover::Quick);
         }
+    }
+
+    pub fn sort_folder(
+        &mut self,
+        order: navigation::FolderOrder,
+        visible_snapshot: Vec<(String, bool)>,
+    ) {
+        if !self.folder_sort_fading_out {
+            self.player.folder_sort_snapshot = visible_snapshot;
+        }
+        self.folder_sort_fading_out = true;
+        self.folder.sort(order);
     }
 
     pub fn toggle_compact(&mut self) {

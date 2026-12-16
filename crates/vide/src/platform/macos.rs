@@ -371,16 +371,36 @@ pub fn set_centered_size(window: &Window, width_px: u32, height_px: u32) -> bool
 /// Cocoa screen-point rectangle `(x, y, width, height)`.
 pub type FrameRect = (f64, f64, f64, f64);
 
-/// Current and clamped centered target window frames in Cocoa screen points `(x, y, w, h)`.
-pub fn resize_endpoints(
+/// Current and target window frames in Cocoa screen points `(x, y, w, h)`.
+/// When `target_pos` is `None`, centers on the current frame clamped to the monitor.
+pub fn resize_endpoints_to(
     window: &Window,
     width_px: u32,
     height_px: u32,
+    target_pos: Option<winit::dpi::PhysicalPosition<i32>>,
 ) -> Option<(FrameRect, FrameRect)> {
     let w = ns_window(window)?;
     let scale = window.scale_factor().max(0.5);
     let from = w.frame();
-    let to = centered_target_frame(&w, scale, width_px, height_px);
+    let to = if let Some(tp) = target_pos {
+        let tw = (width_px as f64 / scale).max(1.0);
+        let th = (height_px as f64 / scale).max(1.0);
+        let cur_top_px = window.outer_position().ok().map(|p| p.y as f64);
+        let cur_left_px = window.outer_position().ok().map(|p| p.x as f64);
+        if let (Some(cx), Some(cy)) = (cur_left_px, cur_top_px) {
+            let dx = (tp.x as f64 - cx) / scale;
+            let dy = (tp.y as f64 - cy) / scale;
+            let to_top = (from.origin.y + from.size.height) - dy;
+            NSRect::new(
+                NSPoint::new(from.origin.x + dx, to_top - th),
+                NSSize::new(tw, th),
+            )
+        } else {
+            centered_target_frame(&w, scale, width_px, height_px)
+        }
+    } else {
+        centered_target_frame(&w, scale, width_px, height_px)
+    };
     Some((
         (
             from.origin.x,

@@ -358,13 +358,15 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
     } else {
         state.hud_alpha
     };
-    if top_alpha > 0.01 && !state.player.compact {
+    let top_alpha = top_alpha * (1.0 - state.pip_alpha);
+    if top_alpha > 0.01 {
         draw_top_overlay(ctx, state, screen, top_alpha, &mut out);
     }
 
     // Side folder arrows (invisible by default; pop in only on open / switch / side approach)
     if video_active
         && !state.player.compact
+        && state.pip_alpha < 0.05
         && !state.save_sheet_open
         && !state.settings_open
         && state.settings_alpha <= 0.01
@@ -374,13 +376,17 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
         out.pointer_over_controls = true;
     }
 
-    // Dynamic-width ArtCraft bottom control bar (smoothly morphs between Playback & Trim!)
+    // Dynamic-width ArtCraft bottom control bar (smoothly crossfades with PiP compact bar!)
     if video_active && state.hud_alpha > 0.01 && !(diagnostics_open && screen.height() < 420.) {
-        if if state.player.compact {
-            hud::compact(ctx, state, screen)
-        } else {
-            draw_bottom_bar(ctx, state, screen, pointer_pos)
-        } {
+        let mut bar_hovered = false;
+        let full_bar_alpha = state.hud_alpha * (1.0 - state.pip_alpha * 1.6).clamp(0.0, 1.0);
+        if full_bar_alpha > 0.01 && screen.width() >= 380.0 {
+            bar_hovered |= draw_bottom_bar(ctx, state, screen, pointer_pos);
+        }
+        if state.pip_alpha > 0.01 {
+            bar_hovered |= hud::compact(ctx, state, screen);
+        }
+        if bar_hovered {
             out.pointer_over_controls = true;
         }
     } else {
@@ -932,7 +938,8 @@ fn draw_top_overlay(
     egui::Area::new(Id::new("top_overlay"))
         .fixed_pos(screen.min)
         .interactable(
-            !state.save_sheet_open
+            !state.player.compact
+                && !state.save_sheet_open
                 && state.sheet_alpha <= 0.01
                 && !state.settings_open
                 && state.settings_alpha <= 0.01,
@@ -1401,7 +1408,7 @@ fn draw_bottom_bar(
     screen: Rect,
     pointer_pos: Option<Pos2>,
 ) -> bool {
-    let alpha = state.hud_alpha;
+    let alpha = state.hud_alpha * (1.0 - state.pip_alpha * 1.6).clamp(0.0, 1.0);
     let trim_anim = state.trim_anim;
     let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
     let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
@@ -1437,7 +1444,8 @@ fn draw_bottom_bar(
     egui::Area::new(Id::new("artcraft_bottom_bar"))
         .fixed_pos(bar_rect.min)
         .interactable(
-            !state.save_sheet_open
+            !state.player.compact
+                && !state.save_sheet_open
                 && state.sheet_alpha <= 0.01
                 && !state.settings_open
                 && state.settings_alpha <= 0.01,
@@ -3633,7 +3641,13 @@ fn draw_active_popover(
         ActivePopover::Tracks => 300.0,
         ActivePopover::Frame => 228.,
         ActivePopover::None => return false,
-        ActivePopover::Quick => 408.,
+        ActivePopover::Quick => {
+            if screen.width() < 520. {
+                408.
+            } else {
+                448.
+            }
+        }
         ActivePopover::Folder | ActivePopover::Queue | ActivePopover::Ranges => 360.,
         _ => 324.,
     };
@@ -7325,5 +7339,102 @@ mod landing_tests {
                 trim.speed_x
             );
         }
+    }
+
+    #[test]
+    fn settings_spam_never_freezes_partial_and_tokens_fit_single_row_and_pip_animates() {
+        // 1. Settings open/close spam always schedules the final settled frame before going idle.
+        let mut s = AppState::for_ui_test();
+        s.settings_open = true;
+        s.update_fades(0.05, true, false, false);
+        assert!(s.settings_alpha > 0.0 && s.settings_alpha < 1.0);
+        s.settings_open = false;
+        // Advance in one large step that finishes `settings_t -> 0.0`.
+        s.update_fades(0.15, true, false, false);
+        assert_eq!(s.settings_alpha, 0.0);
+        assert!(
+            matches!(s.repaint_hint(), crate::state::RepaintHint::HighRefresh),
+            "must schedule one more redraw to present the final alpha=0 frame"
+        );
+        // On the following settled frame, no fade changed so it can idle.
+        s.update_fades(0.016, true, false, false);
+        assert!(
+            !matches!(s.repaint_hint(), crate::state::RepaintHint::HighRefresh),
+            "settled settings fade must return to idle"
+        );
+
+        // 2. Quick Export popover fits all 6 token chips on a single row at 960x540.
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let mut qstate = AppState::for_ui_test();
+        qstate.snapshot.path =
+            Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
+        qstate.trim_mode = true;
+        qstate.open_quick();
+        qstate.rendered_popover = ActivePopover::Quick;
+        qstate.popover_alpha = 1.0;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                draw_active_popover(ctx, &mut qstate, screen, None);
+            },
+        );
+        let name_y = ctx
+            .read_response(Id::new(("quick", "tok", "{name}")))
+            .expect("name token")
+            .rect
+            .center()
+            .y;
+        let time_y = ctx
+            .read_response(Id::new(("quick", "tok", "{time}")))
+            .expect("time token")
+            .rect
+            .center()
+            .y;
+        assert!(
+            (name_y - time_y).abs() < 1.0,
+            "expected all 6 Quick Export tokens on one line, got name_y={name_y} vs time_y={time_y}"
+        );
+
+        // 3. Folder sort fade-out delays "SORTING…" until fade reaches 0.0, then fades back in.
+        let mut fstate = AppState::for_ui_test();
+        fstate.sort_folder(navigation::FolderOrder::Date, vec![("A.MP4".into(), true)]);
+        assert!(fstate.folder_sort_fading_out);
+        fstate.update_fades(0.04, true, false, false);
+        assert!(
+            fstate.folder_sort_fade_t > 0.001,
+            "mid fade-out must not yet trigger SORTING…"
+        );
+        // Even if background sort finishes before fade-out completes, wait for fade-out then fade in.
+        fstate.folder.sorting = false;
+        fstate.update_fades(0.06, true, false, false);
+        assert!(!fstate.folder_sort_fading_out);
+        assert_eq!(fstate.folder_sort_fade_t, 0.0);
+        fstate.update_fades(0.05, true, false, false);
+        assert!(fstate.folder_sort_fade_t > 0.0);
+
+        // 4. PiP crossfade animates smoothly on enter and exit.
+        let mut pstate = AppState::for_ui_test();
+        pstate.snapshot.video_width = 1920;
+        pstate.snapshot.video_height = 1080;
+        pstate.toggle_compact();
+        assert!(pstate.player.compact);
+        assert!(matches!(
+            pstate.repaint_hint(),
+            crate::state::RepaintHint::HighRefresh
+        ));
+        pstate.update_fades(0.08, true, false, false);
+        assert!(pstate.pip_alpha > 0.0 && pstate.pip_alpha < 1.0);
+        pstate.update_fades(0.2, true, false, false);
+        assert_eq!(pstate.pip_alpha, 1.0);
+        pstate.toggle_compact();
+        pstate.update_fades(0.06, true, false, false);
+        assert!(pstate.pip_alpha > 0.0 && pstate.pip_alpha < 1.0);
+        pstate.update_fades(0.2, true, false, false);
+        assert_eq!(pstate.pip_alpha, 0.0);
     }
 }

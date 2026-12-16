@@ -799,7 +799,7 @@ fn draw_content_pane(ui: &mut egui::Ui, s: &mut AppState, pane: Rect, gutter: f3
                 ui.add_space(10.0);
             }
 
-            let avail_h = (pane.bottom() - ui.cursor().top()).max(20.0);
+            let avail_h = (animated.bottom() - ui.cursor().top()).max(20.0);
             menu_scroll(ui, ("settings_pane", s.settings_category as u8), reset)
                 .auto_shrink([false, false])
                 .max_height(avail_h)

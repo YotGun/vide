@@ -509,12 +509,28 @@ pub fn video_zoom_size(
     compute_zoom_size(video_w, video_h, work_w, work_h, scale, zoom)
 }
 
+/// Usable monitor work area `(x, y, width, height)` in physical pixels for `window`.
+pub fn work_area_rect(window: &Window) -> (i32, i32, u32, u32) {
+    let (x, y, w, h) = monitor_work_area(window);
+    (
+        x.round() as i32,
+        y.round() as i32,
+        w.round().max(1.0) as u32,
+        h.round().max(1.0) as u32,
+    )
+}
+
 /// Animated resize of the window to a new inner size, keeping its center fixed (clamped to
-/// the monitor work area). Used uniformly on macOS, Windows, and Linux for aspect-lock and
-/// window zoom presets so each step runs atomically inside the VSync-locked render frame.
+/// the monitor work area) or gliding to an explicit outer position. Used uniformly on macOS,
+/// Windows, and Linux for aspect-lock, window zoom presets, and PiP transitions so each step
+/// runs atomically inside the VSync-locked render frame.
 pub struct ResizeAnim {
     start: Option<std::time::Instant>,
+    duration: std::time::Duration,
     target_px: (i32, i32),
+    /// When shrinking (e.g. entering PiP), keep the existing higher-res FBO so the animation
+    /// starts immediately on frame 0 without waiting for a scaler rebuild or blurring.
+    keep_current_fbo: bool,
     /// Starting and final outer top-left position (Cocoa points on macOS, physical pixels
     /// elsewhere; absent on Wayland).
     pos: Option<((f64, f64), (f64, f64))>,
@@ -530,13 +546,26 @@ impl ResizeAnim {
     pub const DURATION: std::time::Duration = std::time::Duration::from_millis(240);
 
     pub fn begin(window: &Window, target: PhysicalSize<u32>) -> Option<Self> {
+        Self::begin_to(window, target, None, Self::DURATION)
+    }
+
+    pub fn begin_to(
+        window: &Window,
+        target: PhysicalSize<u32>,
+        target_pos: Option<winit::dpi::PhysicalPosition<i32>>,
+        duration: std::time::Duration,
+    ) -> Option<Self> {
+        let cur_inner = window.inner_size();
+        let shrinking = target.width <= cur_inner.width && target.height <= cur_inner.height;
         #[cfg(target_os = "macos")]
         {
             let ((fx, fy, fw, fh), (tx, ty, tw, th)) =
-                macos::resize_endpoints(window, target.width, target.height)?;
+                macos::resize_endpoints_to(window, target.width, target.height, target_pos)?;
             Some(Self {
-                start: None,
+                start: shrinking.then(std::time::Instant::now),
+                duration,
                 target_px: (target.width as i32, target.height as i32),
+                keep_current_fbo: shrinking,
                 pos: Some(((fx, fy), (tx, ty))),
                 from: (fw, fh),
                 to: (tw, th),
@@ -545,7 +574,7 @@ impl ResizeAnim {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let inner = window.inner_size();
+            let inner = cur_inner;
             let outer = window.outer_size();
             let border = (
                 outer.width.saturating_sub(inner.width) as f64,
@@ -554,21 +583,27 @@ impl ResizeAnim {
             // Wayland never reports a position; the window then resizes from its anchor.
             let pos = window.outer_position().ok().map(|p| {
                 let from_pos = (p.x as f64, p.y as f64);
-                let work = monitor_work_area(window);
-                let to_pos = clamped_centered_origin(
-                    from_pos,
-                    (outer.width as f64, outer.height as f64),
-                    (
-                        target.width as f64 + border.0,
-                        target.height as f64 + border.1,
-                    ),
-                    work,
-                );
+                let to_pos = if let Some(tp) = target_pos {
+                    (tp.x as f64, tp.y as f64)
+                } else {
+                    let work = monitor_work_area(window);
+                    clamped_centered_origin(
+                        from_pos,
+                        (outer.width as f64, outer.height as f64),
+                        (
+                            target.width as f64 + border.0,
+                            target.height as f64 + border.1,
+                        ),
+                        work,
+                    )
+                };
                 (from_pos, to_pos)
             });
             Some(Self {
-                start: None,
+                start: shrinking.then(std::time::Instant::now),
+                duration,
                 target_px: (target.width as i32, target.height as i32),
+                keep_current_fbo: shrinking,
                 pos,
                 from: (inner.width as f64, inner.height as f64),
                 to: (target.width as f64, target.height as f64),
@@ -580,6 +615,15 @@ impl ResizeAnim {
     /// Final inner size in physical pixels.
     pub fn target_px(&self) -> (i32, i32) {
         self.target_px
+    }
+
+    /// Recommended offscreen video FBO resolution while this animation runs.
+    pub fn fbo_px(&self, cur_w: i32, cur_h: i32) -> (i32, i32) {
+        if self.keep_current_fbo && cur_w > 0 && cur_h > 0 {
+            (cur_w.max(self.target_px.0), cur_h.max(self.target_px.1))
+        } else {
+            self.target_px
+        }
     }
 
     pub fn started(&self) -> bool {
@@ -596,7 +640,7 @@ impl ResizeAnim {
         let Some(start) = self.start else {
             return false;
         };
-        let t = (start.elapsed().as_secs_f64() / Self::DURATION.as_secs_f64()).min(1.0);
+        let t = (start.elapsed().as_secs_f64() / self.duration.as_secs_f64().max(0.001)).min(1.0);
         // Same smoothstep curve as the app's HUD, popover and sheet transitions.
         let e = t * t * (3.0 - 2.0 * t);
         let w = self.from.0 + (self.to.0 - self.from.0) * e;

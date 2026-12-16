@@ -701,16 +701,28 @@ pub(super) fn thumbnail(
 }
 
 pub(super) fn compact(ctx: &egui::Context, s: &mut AppState, screen: Rect) -> bool {
-    let a = s.hud_alpha;
+    let pip_vis = if s.player.compact {
+        ((s.pip_alpha - 0.2) / 0.8).clamp(0.0, 1.0)
+    } else {
+        s.pip_alpha
+    };
+    let a = (s.hud_alpha * pip_vis).clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return false;
+    }
     let r = Rect::from_center_size(
         pos2(screen.center().x, screen.bottom() - 28. + (1. - a) * 6.),
         vec2(156., 36.),
     );
     egui::Area::new(Id::new("compact"))
         .fixed_pos(r.min)
+        .interactable(s.player.compact)
         .order(Order::Middle)
         .show(ctx, |ui| {
             ui.multiply_opacity(a);
+            if !s.player.compact {
+                ui.disable();
+            }
             ui.painter().rect_filled(r, 0., BG_RAISED);
             ui.painter()
                 .rect_stroke(r, 0., Stroke::new(1., LINE_STRONG), StrokeKind::Inside);
