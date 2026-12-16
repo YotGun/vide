@@ -63,8 +63,81 @@ pub struct SavedWindowPlacement {
     pub maximized: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct QuickExport {
+    pub configured: bool,
+    pub beside_source: bool,
+    pub folder: PathBuf,
+    pub pattern: String,
+    pub custom: bool,
+    pub quality: media_core::CustomSettings,
+}
+
+impl Default for QuickExport {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            beside_source: true,
+            folder: PathBuf::new(),
+            pattern: "{name}_clip_{index:03}".into(),
+            custom: false,
+            quality: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub history: bool,
+    pub remember_tracks: bool,
+    pub pause_minimized: bool,
+    pub progress_line: bool,
+    pub pin_playing: bool,
+    pub boost: bool,
+    pub click_pause: bool,
+    pub scroll_seek: bool,
+    pub subtitles: String,
+    pub font_size: u32,
+    pub position: u32,
+    pub outline: u32,
+    pub background: bool,
+    pub bindings: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            history: true,
+            remember_tracks: false,
+            pause_minimized: false,
+            progress_line: false,
+            pin_playing: false,
+            boost: false,
+            click_pause: false,
+            scroll_seek: false,
+            subtitles: String::new(),
+            font_size: 55,
+            position: 100,
+            outline: 3,
+            background: false,
+            bindings: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Cuts {
+    pub ranges: Vec<(String, usize, usize)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub quick: QuickExport,
+    #[serde(default)]
+    pub preferences: Preferences,
     pub wrap_folder_navigation: bool,
     pub auto_advance_folder: bool,
     pub resume_on_arrow_nav: bool,
@@ -104,6 +177,8 @@ fn default_true() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            quick: Default::default(),
+            preferences: Default::default(),
             wrap_folder_navigation: false,
             auto_advance_folder: false,
             resume_on_arrow_nav: true,
@@ -189,6 +264,14 @@ impl MediaLibrary {
                 reliable INTEGER NOT NULL,
                 index_json TEXT NOT NULL,
                 built_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS clip_state (
+                path TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                modified INTEGER NOT NULL,
+                cuts TEXT,
+                peaks BLOB
             );
 
             CREATE TABLE IF NOT EXISTS export_jobs (
@@ -447,6 +530,53 @@ impl MediaLibrary {
         Ok(())
     }
 
+    pub fn save_clip_state(
+        &self,
+        path: &Path,
+        fp: FileFingerprint,
+        cuts: Option<&Cuts>,
+        peaks: Option<&[u8]>,
+    ) -> Result<(), LibraryError> {
+        let json = cuts.map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "INSERT INTO clip_state(path,size,modified,cuts,peaks) VALUES(?1,?2,?3,?4,?5)
+            ON CONFLICT(path) DO UPDATE SET
+            cuts=COALESCE(excluded.cuts, CASE WHEN size=?2 AND modified=?3 THEN cuts END),
+            peaks=COALESCE(excluded.peaks, CASE WHEN size=?2 AND modified=?3 THEN peaks END),
+            size=?2,modified=?3",
+            params![
+                canonical_string(path),
+                fp.size,
+                fp.modified_unix_secs,
+                json,
+                peaks
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_cuts(&self, path: &Path, fp: FileFingerprint) -> Option<Cuts> {
+        let json: String = self
+            .conn
+            .query_row(
+                "SELECT cuts FROM clip_state WHERE path=?1 AND size=?2 AND modified=?3",
+                params![canonical_string(path), fp.size, fp.modified_unix_secs],
+                |row| row.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
+    pub fn load_waveform(&self, path: &Path, fp: FileFingerprint) -> Option<Vec<u8>> {
+        self.conn
+            .query_row(
+                "SELECT peaks FROM clip_state WHERE path=?1 AND size=?2 AND modified=?3",
+                params![canonical_string(path), fp.size, fp.modified_unix_secs],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
     pub fn load_settings(&self) -> AppSettings {
         let row: Option<String> = self
             .conn
@@ -616,6 +746,35 @@ mod tests {
             .unwrap();
         let legacy = lib.load_frame_index(path, fp).unwrap().unwrap();
         assert_eq!(legacy.entries, idx.entries);
+    }
+
+    #[test]
+    fn clip_cache_updates_independently_and_rejects_replaced_sources() {
+        let lib = MediaLibrary::open_in_memory().unwrap();
+        let path = Path::new("東京.mp4");
+        let fp = FileFingerprint {
+            size: 140,
+            modified_unix_secs: 2,
+        };
+        let new = FileFingerprint {
+            modified_unix_secs: 3,
+            ..fp
+        };
+        // Older databases may include active marks. Load named ranges only.
+        let cuts: Cuts =
+            serde_json::from_str(r#"{"marks":[9,9],"ranges":[["opening",10,99]]}"#).unwrap();
+        assert_eq!(cuts.ranges, vec![("opening".into(), 10, 99)]);
+        assert!(!serde_json::to_string(&cuts).unwrap().contains("marks"));
+        lib.save_clip_state(path, fp, Some(&cuts), None).unwrap();
+        lib.save_clip_state(path, fp, None, Some(&[1, 245, 3]))
+            .unwrap();
+        let loaded = lib.load_cuts(path, fp).unwrap();
+        assert_eq!(loaded.ranges, cuts.ranges);
+        assert_eq!(lib.load_waveform(path, fp).unwrap(), [1, 245, 3]);
+        assert!(lib.load_waveform(path, new).is_none());
+        lib.save_clip_state(path, new, Some(&cuts), None).unwrap();
+        assert!(lib.load_cuts(path, fp).is_none());
+        assert!(lib.load_waveform(path, new).is_none());
     }
 
     #[test]

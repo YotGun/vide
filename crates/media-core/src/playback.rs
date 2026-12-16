@@ -56,7 +56,7 @@ pub enum PlaybackCommand {
         mode: SeekMode,
     },
     StepFrame(StepDirection),
-    SetVolume(f64), // 0.0..=150.0
+    SetVolume(f64), // 0.0..=200.0
     SetMute(bool),
     SetRate(f64),
     SelectAudioTrack(Option<i64>),
@@ -64,6 +64,16 @@ pub enum PlaybackCommand {
     AddExternalSubtitle(PathBuf),
     SetSubtitleDelay(f64),
     SetAudioDelay(f64),
+    SetRepeat(Option<(f64, f64)>),
+    SetRotation(i32),
+    SetSubtitles {
+        languages: String,
+        size: u32,
+        position: u32,
+        outline: u32,
+        background: bool,
+    },
+    SetBoost(bool),
     SetVideoFitMode(VideoFitMode),
     SetLoopFile(bool),
     SetHardwareDecode(bool),

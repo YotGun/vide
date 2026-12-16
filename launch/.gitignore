@@ -1,0 +1,12 @@
+/node_modules/
+/work/
+/demo/
+/raw/
+/out/
+/.hyperframes/
+/film/.hyperframes/
+/film/assets/*.mp4
+/film/assets/*.wav
+/assets/
+/index.html
+/sources/*.mp4

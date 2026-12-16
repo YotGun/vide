@@ -527,6 +527,12 @@ fn plan_export_inner(
         }
     };
 
+    if let RequestedExportMode::Custom(settings) = options.requested_mode {
+        let mut plan = build_full("CUSTOM");
+        crate::custom::configure(&mut plan, settings, index);
+        return plan;
+    }
+
     if force_full {
         return build_full("EXACT CUT");
     }
@@ -865,6 +871,7 @@ mod tests {
     fn probe() -> MediaProbeInfo {
         let tb = Rational::new(1, 30).unwrap();
         MediaProbeInfo {
+            streams: vec![],
             format_name: "mp4".into(),
             duration_us: Some(1_000_000),
             start_time_us: Some(0),

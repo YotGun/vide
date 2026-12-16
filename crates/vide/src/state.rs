@@ -1,3 +1,8 @@
+mod cuts;
+mod diagnostics;
+mod exports;
+mod player;
+mod previews;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use ffmpeg_worker::{
     ExportProgress, ExportResult, ToolPaths, default_clip_output_path, detect_hardware_encoders,
@@ -13,6 +18,7 @@ use media_index::{build_frame_index, probe_media};
 use media_library::{AppSettings, MediaLibrary, RecentItem, SavedPlaybackPosition};
 use navigation::FolderContext;
 use playback_mpv::MpvBackend;
+pub use previews::FrameDestination;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,13 +29,51 @@ pub enum ActivePopover {
     None,
     Tracks,
     Speed,
-    Settings,
+    Folder,
+    Chapters,
+    Frame,
+    Quick,
+    Position,
+    Info,
+    Queue,
+    Cuts,
+    Ranges,
+    ContextMenu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsTab {
+pub enum SettingsCategory {
     Playback,
-    Interface,
+    VideoAudio,
+    Subtitles,
+    WindowControls,
+    FilesHistory,
+    Export,
+    Shortcuts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragHoverKind {
+    Media,
+    Subtitle,
+}
+
+pub fn is_subtitle_path(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "srt" | "vtt" | "ass" | "ssa" | "sub" | "idx" | "smi" | "sup"
+        )
+    })
+}
+
+fn popover_nav_direction(from: ActivePopover, to: ActivePopover) -> i8 {
+    use ActivePopover::*;
+    match (from, to) {
+        (Cuts, Quick | Ranges | Queue) => 1,
+        (Quick | Ranges | Queue, Cuts) => -1,
+        _ => 0,
+    }
 }
 
 /// What the OS calls the place deleted files go.
@@ -65,12 +109,6 @@ pub enum UpdateUi {
     Failed,
 }
 
-#[derive(Debug, Clone)]
-pub struct OsdFlash {
-    pub text: String,
-    pub created_at: Instant,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepaintHint {
     /// Smooth 120 Hz animation / active scrub / fade transition.
@@ -90,14 +128,21 @@ enum BgMessage {
         path: PathBuf,
         result: Result<(), String>,
     },
+    ProbeReady {
+        path: PathBuf,
+        fingerprint: FileFingerprint,
+        probe: Box<MediaProbeInfo>,
+    },
+    FfmpegVersion(String),
     IndexReady {
         path: PathBuf,
         fingerprint: FileFingerprint,
-        probe: Option<Box<MediaProbeInfo>>,
         index: Option<FrameIndex>,
         error: Option<String>,
     },
     ExportDone(Result<ExportResult, String>),
+    FolderPicked(Option<PathBuf>),
+    Preview(previews::Decoded),
     OpenFilesPicked(Option<Vec<PathBuf>>),
     SubtitlePicked(Option<PathBuf>),
     ExportPathPicked(Option<PathBuf>),
@@ -143,13 +188,23 @@ pub struct AppState {
     pub capabilities: CodecCapabilityTable,
     pub encoders: EncoderProfileTable,
     pub available_hw_encoders: Vec<String>,
+    encoder_probe_needed: bool,
+    pub probing_encoders: bool,
     pub update_ui: UpdateUi,
 
     // Current file probe & frame index
     pub current_fingerprint: Option<FileFingerprint>,
     pub current_probe: Option<MediaProbeInfo>,
-    pub current_index: Option<FrameIndex>,
+    pub current_index: Option<Arc<FrameIndex>>,
+    pub cuts: cuts::CutEditor,
+    pub player: player::Player,
+    pub previews: previews::Previews,
+    pub queue: exports::Queue,
+    pub quick_draft: media_library::QuickExport,
+    pub custom: media_core::CustomSettings,
+    pub sheet_error: Option<String>,
     pub indexing_in_progress: bool,
+    open_after_index: bool,
     index_cancel: Arc<AtomicBool>,
     pub current_frame_idx: usize,
     /// Position (f64 bits) `current_frame_idx` was last looked up for during playback.
@@ -165,7 +220,7 @@ pub struct AppState {
     /// Set by the settings toggle; the window layer applies (and animates) the change.
     pub aspect_lock_changed: bool,
 
-    // Trim mode state (always resets from start to finish on new file or re-entering Trim)
+    // Trim state belongs to the indexed file and survives leaving Trim.
     pub trim_mode: bool,
     pub trim_time_edits: [Option<String>; 2],
     pub trim_in_idx: usize,
@@ -176,7 +231,7 @@ pub struct AppState {
     plan_dirty_while_dragging: bool,
     last_plan_recompute: Instant,
 
-    // Save sheet & 2-mode export job (Native / GIF)
+    // One-off sheet. Only a foreground job owns the modal progress view.
     pub save_sheet_open: bool,
     pub export_requested_mode: RequestedExportMode,
     pub export_gif: GifSettings,
@@ -189,12 +244,6 @@ pub struct AppState {
     export_tab_t: f32,
     pub export_tab_alpha: f32,
     last_export_mode: RequestedExportMode,
-
-    // Settings popover 2-tab switch (Playback / Interface)
-    pub settings_tab: SettingsTab,
-    settings_tab_t: f32,
-    pub settings_tab_alpha: f32,
-    last_settings_tab: SettingsTab,
 
     // Inline video title editing (renames file on disk cleanly)
     pub editing_title: bool,
@@ -225,8 +274,22 @@ pub struct AppState {
     pub right_arrow_alpha: f32,
     popover_t: f32,
     pub popover_alpha: f32,
+    pub popover_nav_dir: i8,
+    pub popover_entering: bool,
     /// Last non-`None` popover kept mounted while closing animation plays out.
     pub rendered_popover: ActivePopover,
+    /// Dedicated centered two-pane Settings modal.
+    pub settings_open: bool,
+    pub settings_category: SettingsCategory,
+    settings_t: f32,
+    pub settings_alpha: f32,
+    pub(crate) settings_tab_t: f32,
+    pub settings_tab_alpha: f32,
+    /// Drag-and-drop hover veil state.
+    pub drag_hover_kind: Option<DragHoverKind>,
+    pub rendered_drag_hover: Option<DragHoverKind>,
+    drag_hover_t: f32,
+    pub drag_hover_alpha: f32,
     sheet_t: f32,
     pub sheet_alpha: f32,
     /// Smooth Playback <-> Trim bar morph progress (0.0 = Playback, 1.0 = Trim).
@@ -253,7 +316,6 @@ pub struct AppState {
     pub is_fullscreen: bool,
     pub is_maximized: bool,
     pub toast: Option<ToastNotice>,
-    pub osd_flash: Option<OsdFlash>,
 
     // Adaptive dual-speed live scrubbing state
     pub scrubbing_seek: bool,
@@ -327,9 +389,11 @@ impl AppState {
             .unwrap_or_default();
         let recent_files = library
             .as_ref()
+            .filter(|_| settings.preferences.history)
             .and_then(|l| l.recent_files(10).ok())
             .unwrap_or_default();
         let cached_hw = library.as_ref().and_then(|l| l.load_cached_encoders());
+        let encoder_probe_needed = cached_hw.is_none() && tools.ffmpeg.is_some();
 
         let (backend, backend_error) = match &tools.libmpv {
             Some(path) => match MpvBackend::new(path) {
@@ -337,6 +401,9 @@ impl AppState {
                     let wake = wakeup.clone();
                     b.set_event_wakeup(Box::new(move || wake()));
                     let _ = b.send(PlaybackCommand::SetVolume(settings.volume));
+                    if settings.preferences.boost {
+                        let _ = b.send(PlaybackCommand::SetBoost(true));
+                    }
                     let _ = b.send(PlaybackCommand::SetMute(settings.muted));
                     let _ = b.send(PlaybackCommand::SetHardwareDecode(settings.hardware_decode));
                     let _ = b.send(PlaybackCommand::SetLoopFile(settings.loop_video));
@@ -351,20 +418,9 @@ impl AppState {
         };
         let backend_event_rx = backend.as_ref().map(|b| b.subscribe());
 
-        let (bg_tx, bg_rx) = bounded(32);
-
-        if cached_hw.is_none()
-            && let Some(ffmpeg) = tools.ffmpeg.clone()
-        {
-            let tx = bg_tx.clone();
-            let enc_table = encoders.clone();
-            let wake = wakeup.clone();
-            std::thread::spawn(move || {
-                let found = detect_hardware_encoders(&ffmpeg, &enc_table);
-                let _ = tx.send(BgMessage::HwEncodersReady(found));
-                wake();
-            });
-        }
+        // Workers send one result per operation. Shutdown joins the exporter,
+        // so completion must never wait for the UI to drain this channel.
+        let (bg_tx, bg_rx) = crossbeam_channel::unbounded();
 
         let mut snapshot = backend.as_ref().map(|b| b.snapshot()).unwrap_or_default();
         snapshot.volume = settings.volume;
@@ -384,6 +440,13 @@ impl AppState {
             library,
             persist,
             rename_hold: None,
+            cuts: Default::default(),
+            player: Default::default(),
+            previews: Default::default(),
+            queue: Default::default(),
+            quick_draft: settings.quick.clone(),
+            custom: Default::default(),
+            sheet_error: None,
             settings,
             recent_files,
             folder: {
@@ -399,12 +462,15 @@ impl AppState {
             next_tooltip_upper: None,
             capabilities,
             encoders,
+            encoder_probe_needed,
+            probing_encoders: false,
             available_hw_encoders: cached_hw.unwrap_or_default(),
             update_ui: UpdateUi::Idle,
             current_fingerprint: None,
             current_probe: None,
             current_index: None,
             indexing_in_progress: false,
+            open_after_index: false,
             index_cancel: Arc::new(AtomicBool::new(false)),
             current_frame_idx: 0,
             last_indexed_pos_bits: u64::MAX,
@@ -432,10 +498,6 @@ impl AppState {
             export_tab_t: 1.0,
             export_tab_alpha: 1.0,
             last_export_mode: RequestedExportMode::Native,
-            settings_tab: SettingsTab::Playback,
-            settings_tab_t: 1.0,
-            settings_tab_alpha: 1.0,
-            last_settings_tab: SettingsTab::Playback,
             editing_title: false,
             delete_confirm_open: false,
             delete_confirm_t: 0.0,
@@ -458,7 +520,19 @@ impl AppState {
             right_arrow_alpha: 0.0,
             popover_t: 0.0,
             popover_alpha: 0.0,
+            popover_nav_dir: 0,
+            popover_entering: true,
             rendered_popover: ActivePopover::None,
+            settings_open: false,
+            settings_category: SettingsCategory::Playback,
+            settings_t: 0.0,
+            settings_alpha: 0.0,
+            settings_tab_t: 1.0,
+            settings_tab_alpha: 1.0,
+            drag_hover_kind: None,
+            rendered_drag_hover: None,
+            drag_hover_t: 0.0,
+            drag_hover_alpha: 0.0,
             sheet_t: 0.0,
             sheet_alpha: 0.0,
             trim_t: 0.0,
@@ -479,7 +553,7 @@ impl AppState {
             is_fullscreen: false,
             is_maximized: false,
             toast: None,
-            osd_flash: None,
+
             scrubbing_seek: false,
             dragging_trim_handle: false,
             scrub_preview_secs: 0.0,
@@ -544,6 +618,27 @@ impl AppState {
         }
     }
 
+    pub fn on_file_hover(&mut self, path: &Path) {
+        self.drag_hover_kind = Some(if self.is_video_view_active() && is_subtitle_path(path) {
+            DragHoverKind::Subtitle
+        } else {
+            DragHoverKind::Media
+        });
+    }
+
+    pub fn open_dropped(&mut self, paths: Vec<PathBuf>) {
+        self.drag_hover_kind = None;
+        let (subs, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_subtitle_path(p));
+        if !media.is_empty() {
+            self.open_paths(media);
+            self.player.dropped_subs = subs;
+        } else if self.snapshot.path.is_some() {
+            for path in subs {
+                self.send_cmd(PlaybackCommand::AddExternalSubtitle(path))
+            }
+        }
+    }
+
     pub fn open_single_file(&mut self, path: PathBuf, _via_arrow: bool, update_folder: bool) {
         let path = ffmpeg_worker::clean_display_path(&path);
         self.rename_hold = None;
@@ -554,11 +649,16 @@ impl AppState {
         }
 
         self.note_recent(&path);
-
+        self.reset_player(&path);
+        self.export_running = false;
+        self.cuts = Default::default();
+        self.previews.reset();
         let from_landing = self.snapshot.path.is_none() || self.loading_from_landing;
 
         self.index_cancel.store(true, Ordering::Relaxed);
         self.current_probe = None;
+        self.open_after_index = false;
+        self.indexing_in_progress = false;
         self.current_index = None;
         self.current_fingerprint = FileFingerprint::from_path(&path).ok();
         self.snapshot.position_secs = 0.0;
@@ -579,6 +679,7 @@ impl AppState {
         self.trim_bounds_set = false;
         self.cached_plan = None;
         self.save_sheet_open = false;
+        self.settings_open = false;
         self.active_popover = ActivePopover::None;
         self.editing_title = false;
         self.delete_confirm_open = false;
@@ -692,7 +793,7 @@ impl AppState {
             self.pending_aspect_fit = Some(dims);
             // Brief subtle dip (0 ms hold when dimensions match, 16 ms when window resizes)
             self.load_fade_t = self.load_fade_t.max(0.68);
-            self.load_fade_alpha = smoothstep(self.load_fade_t);
+            self.load_fade_alpha = ease_out_quad(self.load_fade_t);
             self.load_fade_hold_until = if same_dims {
                 None
             } else {
@@ -790,6 +891,7 @@ impl AppState {
             let saved_pos = self.snapshot.position_secs;
             let was_paused = self.snapshot.state != PlaybackState::Playing;
             let _ = b.send(PlaybackCommand::Stop);
+            self.previews.reset();
             self.rename_hold = Some((old_path.clone(), self.snapshot.title.clone()));
             let tx = self.bg_tx.clone();
             let wake = self.wakeup.clone();
@@ -840,6 +942,7 @@ impl AppState {
         {
             b.note_renamed(old_path, &new_path, &new_filename);
         }
+        self.previews.reset();
         self.snapshot.path = Some(new_path.clone());
         self.snapshot.title = new_filename.clone();
         self.title_upper = new_filename.to_uppercase();
@@ -853,13 +956,23 @@ impl AppState {
         self.folder.open_file(new_path.clone());
         let _ = self.folder.refresh_now();
         self.sync_folder_cache();
-        {
-            self.note_recent(&new_path);
+        self.note_recent(&new_path);
+        if !self.cuts.ranges.is_empty() {
+            self.persist_cuts();
         }
         if !reopened_after_unlock {
             self.refresh_default_output_path();
         }
-        self.flash_osd(format!("RENAMED  {}", new_filename.to_uppercase()));
+    }
+
+    // The probe may complete before mpv has replaced its previous snapshot.
+    fn matches_index_job(&self, path: &Path, fingerprint: FileFingerprint) -> bool {
+        self.switch_target_path
+            .as_deref()
+            .or(self.loading_path.as_deref())
+            .or(self.snapshot.path.as_deref())
+            == Some(path)
+            && self.current_fingerprint == Some(fingerprint)
     }
 
     fn start_background_indexing(&mut self, path: PathBuf) {
@@ -883,10 +996,25 @@ impl AppState {
             let cached_idx = MediaLibrary::open_default()
                 .ok()
                 .and_then(|l| l.load_frame_index(&path, fp).ok().flatten());
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             let probe = probe_media(&ffprobe, &path).ok();
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let audio_only = probe.as_ref().is_some_and(|p| p.video.is_none());
+            if let Some(probe) = probe {
+                let _ = tx.send(BgMessage::ProbeReady {
+                    path: path.clone(),
+                    fingerprint: fp,
+                    probe: Box::new(probe),
+                });
+                wake();
+            }
             let (index, error) = if let Some(idx) = cached_idx {
                 (Some(idx), None)
-            } else if probe.as_ref().is_some_and(|p| p.video.is_none()) {
+            } else if audio_only {
                 (None, None)
             } else {
                 match build_frame_index(&ffprobe, &path, &cancel) {
@@ -901,7 +1029,6 @@ impl AppState {
             let _ = tx.send(BgMessage::IndexReady {
                 path,
                 fingerprint: fp,
-                probe: probe.map(Box::new),
                 index,
                 error,
             });
@@ -915,7 +1042,8 @@ impl AppState {
             .previous(self.settings.wrap_folder_navigation)
             .cloned()
         {
-            self.open_single_file(prev, true, true);
+            self.folder.select(&prev);
+            self.open_single_file(prev, true, false);
         }
     }
 
@@ -925,7 +1053,8 @@ impl AppState {
             .next(self.settings.wrap_folder_navigation)
             .cloned()
         {
-            self.open_single_file(next, true, true);
+            self.folder.select(&next);
+            self.open_single_file(next, true, false);
         }
     }
 
@@ -974,7 +1103,14 @@ impl AppState {
     }
 
     pub fn set_volume_percent(&mut self, percent: f64) {
-        let percent = percent.clamp(0.0, 150.0);
+        let percent = percent.clamp(
+            0.0,
+            if self.settings.preferences.boost {
+                200.
+            } else {
+                150.
+            },
+        );
         let mpv = if percent < 100.0 {
             100.0 * (percent / 100.0).cbrt()
         } else {
@@ -988,7 +1124,6 @@ impl AppState {
             self.send_cmd(PlaybackCommand::SetMute(false));
         }
         self.set_volume_percent(self.volume_percent() + delta);
-        self.poke_hud();
     }
 
     pub fn send_cmd(&mut self, cmd: PlaybackCommand) {
@@ -1003,7 +1138,9 @@ impl AppState {
                 self.snapshot.volume = *v;
                 self.settings.volume = *v;
             }
+            PlaybackCommand::SetRate(rate) => self.snapshot.rate = *rate,
             PlaybackCommand::SeekRelative { delta_secs, .. } => {
+                self.player.seek_origin = Some(self.display_position_secs());
                 let dur = self.snapshot.duration_secs.max(0.0);
                 let target = (self.display_position_secs() + *delta_secs).clamp(0.0, dur);
                 self.seek_display_lock = Some((target, Instant::now()));
@@ -1058,16 +1195,18 @@ impl AppState {
                 }
             }
             self.send_cmd(PlaybackCommand::Play);
-            self.poke_hud();
             return;
         }
         self.send_cmd(PlaybackCommand::TogglePause);
-        self.poke_hud();
     }
 
     /// Clicking the video toggles HUD visibility (does NOT pause).
     /// Moving the mouse afterwards immediately reveals the HUD again!
     pub fn toggle_ui_visibility(&mut self) {
+        if self.settings_open {
+            self.settings_open = false;
+            return;
+        }
         if self.active_popover != ActivePopover::None || self.delete_confirm_open {
             self.active_popover = ActivePopover::None;
             self.delete_confirm_open = false;
@@ -1237,6 +1376,7 @@ impl AppState {
     /// Direct exact click-to-seek on Playback or Trim timeline (triggered immediately on mouse-down!):
     /// Dispatches ONE single `SeekMode::Accurate` seek — zero keyframe snap-back, zero preview double-jump!
     pub fn click_seek_timeline(&mut self, target_secs: f64) {
+        self.player.seek_origin = Some(self.display_position_secs());
         let clamped = target_secs.clamp(0.0, self.snapshot.duration_secs.max(0.0));
         let now = Instant::now();
         self.scrub_preview_secs = clamped;
@@ -1274,10 +1414,7 @@ impl AppState {
             if mode == SeekMode::Keyframe {
                 self.scrub_to_adaptive(secs);
             } else {
-                self.send_cmd(PlaybackCommand::Seek {
-                    target_secs: secs,
-                    mode,
-                });
+                self.seek_to(secs, mode);
             }
         }
     }
@@ -1333,6 +1470,7 @@ impl AppState {
         self.trim_in_idx = 0;
         self.trim_out_idx = last;
         self.trim_bounds_set = true;
+        self.cuts.last.get_or_insert((0, last));
     }
 
     pub fn toggle_trim_mode(&mut self) {
@@ -1343,17 +1481,18 @@ impl AppState {
             return;
         }
         self.trim_mode = !self.trim_mode;
+        self.active_popover = ActivePopover::None;
         self.trim_time_edits = [None, None];
         self.ui_manually_hidden = false;
         self.hide_click_pos = None;
         if self.trim_mode {
-            self.active_popover = ActivePopover::None;
-            self.reset_trim_bounds();
+            self.ensure_valid_trim_bounds();
             self.recompute_export_plan();
         } else {
             self.save_sheet_open = false;
-            self.reset_trim_bounds();
+            self.open_after_index = false;
         }
+        self.sync_repeat();
         self.poke_hud();
     }
 
@@ -1369,7 +1508,8 @@ impl AppState {
         let frame = match trim_time_frame(idx, self.playback_origin_us, text, is_out, other) {
             Ok(frame) => frame,
             Err(message) => {
-                self.show_toast(message.into(), true, None);
+                self.cuts.error = Some(message.into());
+
                 return;
             }
         };
@@ -1391,7 +1531,7 @@ impl AppState {
         if idx.is_empty() {
             return;
         }
-        let f = frame_at(idx, self.snapshot.position_secs, self.playback_origin_us)
+        let f = frame_at(idx, self.display_position_secs(), self.playback_origin_us)
             .unwrap_or(self.current_frame_idx);
         self.trim_in_idx = f.min(idx.len() - 1);
         if self.trim_out_idx < self.trim_in_idx {
@@ -1408,7 +1548,7 @@ impl AppState {
         if idx.is_empty() {
             return;
         }
-        let f = frame_at(idx, self.snapshot.position_secs, self.playback_origin_us)
+        let f = frame_at(idx, self.display_position_secs(), self.playback_origin_us)
             .unwrap_or(self.current_frame_idx);
         self.trim_out_idx = f.min(idx.len() - 1);
         if self.trim_in_idx > self.trim_out_idx {
@@ -1468,23 +1608,28 @@ impl AppState {
         if self.is_audio_only() {
             return;
         }
-        if self.snapshot.path.is_none() || self.current_index.is_none() {
-            self.show_toast("Preparing exact frame index…".into(), false, None);
+        if self.snapshot.path.is_none() {
             return;
         }
-        let entering_trim = !self.trim_mode;
+        if self.current_index.is_none() {
+            if !self.trim_mode {
+                self.toggle_trim_mode();
+            }
+            self.open_after_index = self.indexing_in_progress;
+            return;
+        }
         self.trim_mode = true;
         self.ui_manually_hidden = false;
         self.hide_click_pos = None;
-        if entering_trim {
-            self.reset_trim_bounds();
-        } else {
-            self.ensure_valid_trim_bounds();
-        }
+        self.sheet_error = None;
+        self.ensure_valid_trim_bounds();
+        self.sync_repeat();
         self.export_path_custom = false;
         self.recompute_export_plan();
         self.refresh_default_output_path();
+        self.player.reset_sheet_scroll = true;
         self.save_sheet_open = true;
+        self.settings_open = false;
         self.active_popover = ActivePopover::None;
     }
 
@@ -1564,75 +1709,26 @@ impl AppState {
         });
     }
 
-    pub fn start_export(&mut self) {
-        if self.export_running {
-            return;
-        }
-        self.enforce_export_output_extension();
-        let (Some(ffmpeg), Some(ffprobe)) = (self.tools.ffmpeg.clone(), self.tools.ffprobe.clone())
-        else {
-            self.show_toast("FFmpeg / ffprobe not found.".into(), true, None);
-            return;
-        };
-        let Some(selection) = self.build_trim_selection() else {
-            self.show_toast("Trim selection is not ready yet.".into(), true, None);
-            return;
-        };
-        let Some(index) = self.current_index.clone() else {
-            return;
-        };
-
-        let opts = self.current_export_options();
-        let probe = self.current_probe.clone();
-        let caps = self.capabilities.clone();
-        let encs = self.encoders.clone();
-        let hw = self.export_hw_encoders().to_vec();
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.export_cancel = cancel.clone();
-        let (ptx, prx) = bounded(16);
-        self.export_progress_rx = Some(prx);
-        self.export_progress = Some(ExportProgress {
-            fraction: 0.0,
-            speed: String::new(),
-            stage: "Starting…".into(),
-        });
-        self.export_running = true;
-
-        let bg_tx = self.bg_tx.clone();
-        let wake = self.wakeup.clone();
-        std::thread::spawn(move || {
-            let res = execute_export(
-                &ffmpeg,
-                &ffprobe,
-                &selection,
-                &index,
-                probe.as_ref(),
-                &opts,
-                &caps,
-                &encs,
-                &hw,
-                Some(&ptx),
-                &cancel,
-            )
-            .map_err(|e| e.to_string());
-            let _ = bg_tx.send(BgMessage::ExportDone(res));
-            wake();
-        });
+    pub fn export_cancelling(&self) -> bool {
+        self.queue.active.is_some() && self.export_cancel.load(Ordering::Acquire)
     }
 
     pub fn cancel_export(&mut self) {
-        self.export_cancel.store(true, Ordering::Relaxed);
+        self.export_cancel.store(true, Ordering::Release);
     }
 
     pub fn build_trim_selection(&self) -> Option<TrimSelection> {
+        self.selection_for(self.marks())
+    }
+
+    fn selection_for(&self, (start, end): (usize, usize)) -> Option<TrimSelection> {
         let path = self.snapshot.path.clone()?;
         let index = self.current_index.as_ref()?;
         if index.is_empty() {
             return None;
         }
-        let in_i = self.trim_in_idx.min(index.len() - 1);
-        let out_i = self.trim_out_idx.clamp(in_i, index.len() - 1);
+        let in_i = start.min(index.len() - 1);
+        let out_i = end.clamp(in_i, index.len() - 1);
         let in_ts = index.timestamp(in_i)?;
         let out_ts = index.timestamp(out_i)?;
         let out_excl = index.exclusive_end(out_i)?;
@@ -1665,6 +1761,17 @@ impl AppState {
     }
 
     pub fn recompute_export_plan(&mut self) {
+        self.commit_marks();
+        if self.trim_mode
+            && !self.settings.quality_first_encoding
+            && self.export_requested_mode == RequestedExportMode::Native
+        {
+            self.ensure_encoders();
+        }
+        if self.dragging_trim_handle && !self.save_sheet_open {
+            self.cached_plan = None;
+            return;
+        }
         let Some(sel) = self.build_trim_selection() else {
             self.cached_plan = None;
             return;
@@ -1805,6 +1912,12 @@ impl AppState {
             }
         }
 
+        self.player_tick();
+        if self.trim_mode {
+            self.ensure_waveform();
+        } else {
+            self.previews.stop_wave();
+        }
         // Enforce Trim-bounded playback preview: stop cleanly at OUT when playing inside Trim mode!
         if self.trim_mode
             && self.snapshot.state == PlaybackState::Playing
@@ -1813,7 +1926,7 @@ impl AppState {
             && self.seek_display_lock.is_none()
             && let Some((in_s, out_s)) = self.trim_bounds_secs()
         {
-            if self.snapshot.position_secs >= out_s - 0.015 {
+            if self.snapshot.position_secs >= out_s {
                 self.send_cmd(PlaybackCommand::Pause);
                 self.seek_to(out_s, SeekMode::Accurate);
             } else if self.snapshot.position_secs < in_s - 0.08 {
@@ -1877,7 +1990,11 @@ impl AppState {
             }
         }
 
-        if eos && self.settings.auto_advance_folder && !self.trim_mode {
+        if eos
+            && self.settings.auto_advance_folder
+            && !self.trim_mode
+            && self.player.repeat[1].is_none()
+        {
             self.navigate_next();
         }
 
@@ -1894,6 +2011,7 @@ impl AppState {
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
                 BgMessage::HwEncodersReady(encs) => {
+                    self.probing_encoders = false;
                     self.available_hw_encoders = encs.clone();
                     self.persist.save_encoders(encs.clone());
                     self.recompute_export_plan();
@@ -1930,74 +2048,51 @@ impl AppState {
                         }
                     };
                 }
-                BgMessage::IndexReady {
+                BgMessage::FfmpegVersion(version) => self.player.ffmpeg_version = Some(version),
+                BgMessage::ProbeReady {
                     path,
                     fingerprint,
                     probe,
+                } => {
+                    if self.matches_index_job(&path, fingerprint) {
+                        self.playback_origin_us = probe.start_time_us.unwrap_or(0);
+                        self.current_probe = Some(*probe);
+                    }
+                }
+                BgMessage::IndexReady {
+                    path,
+                    fingerprint,
                     index,
                     error,
                 } => {
-                    if self.snapshot.path.as_ref() == Some(&path) {
+                    if self.matches_index_job(&path, fingerprint) {
                         self.indexing_in_progress = false;
-                        self.current_probe = probe.map(|b| *b);
-                        self.playback_origin_us = self
-                            .current_probe
-                            .as_ref()
-                            .and_then(|p| p.start_time_us)
-                            .unwrap_or(0);
-                        let _ = fingerprint;
                         if let Some(idx) = index {
-                            self.current_index = Some(idx);
+                            self.current_index = Some(Arc::new(idx));
                             if !self.trim_bounds_set {
-                                self.reset_trim_bounds();
+                                self.restore_cuts();
                             } else {
                                 self.ensure_valid_trim_bounds();
                             }
-                            self.recompute_export_plan();
+                            if std::mem::take(&mut self.open_after_index) && self.trim_mode {
+                                self.open_save_sheet();
+                            } else {
+                                self.recompute_export_plan();
+                            }
                         } else if let Some(err) = error {
+                            self.open_after_index = false;
+                            self.cuts.error = Some(format!("Frame index failed. {err}"));
                             tracing::warn!("Frame indexing failed: {err}");
                         }
                     }
                 }
-                BgMessage::ExportDone(res) => {
-                    self.export_running = false;
-                    self.export_progress = None;
-                    self.export_progress_rx = None;
-                    match res {
-                        Ok(done) => {
-                            self.save_sheet_open = false;
-                            if let Some(src) = &self.snapshot.path {
-                                self.persist.record_export_job(
-                                    src.clone(),
-                                    done.output_path.clone(),
-                                    format!("{:?}", done.actual_mode),
-                                    "ok",
-                                    done.fallback_note.clone(),
-                                );
-                            }
-                            let name = done
-                                .output_path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "clip".into());
-                            self.show_toast(
-                                format!("SAVED  {name}"),
-                                false,
-                                Some(done.output_path),
-                            );
-                        }
-                        Err(err) => {
-                            if let Some(src) = &self.snapshot.path {
-                                self.persist.record_export_job(
-                                    src.clone(),
-                                    self.export_output_path.clone(),
-                                    "failed".into(),
-                                    "error",
-                                    Some(err.clone()),
-                                );
-                            }
-                            self.show_toast(format!("EXPORT FAILED: {err}"), true, None);
-                        }
+                BgMessage::ExportDone(res) => self.finish_job(res),
+                BgMessage::Preview(result) => self.receive_preview(result),
+                BgMessage::FolderPicked(folder) => {
+                    self.dialog_open = false;
+                    if let Some(dir) = folder {
+                        self.quick_draft.folder = dir;
+                        self.quick_draft.beside_source = false;
                     }
                 }
                 BgMessage::OpenFilesPicked(files) => {
@@ -2042,8 +2137,6 @@ impl AppState {
                             }
                             if still_current {
                                 self.finish_rename(new_path, new_filename, true);
-                            } else {
-                                self.flash_osd(format!("RENAMED  {}", new_filename.to_uppercase()));
                             }
                         }
                         Err(clash) => {
@@ -2065,6 +2158,7 @@ impl AppState {
                 BgMessage::ExportPathPicked(chosen) => {
                     self.dialog_open = false;
                     if let Some(p) = chosen {
+                        self.sheet_error = None;
                         self.export_path_custom = true;
                         let ext = self.active_export_extension();
                         self.export_output_path = enforce_extension_for_container(&p, &ext);
@@ -2073,6 +2167,7 @@ impl AppState {
             }
         }
 
+        self.prepare_previews();
         if let Some(rx) = &self.export_progress_rx {
             let mut latest = None;
             while let Ok(p) = rx.try_recv() {
@@ -2095,12 +2190,6 @@ impl AppState {
         {
             self.toast = None;
         }
-
-        if let Some(osd) = &self.osd_flash
-            && osd.created_at.elapsed() >= Duration::from_millis(760)
-        {
-            self.osd_flash = None;
-        }
     }
 
     /// Snappy smoothstep-eased transitions (130 ms in, 160 ms out — silky deceleration, zero sluggish tail!).
@@ -2118,43 +2207,53 @@ impl AppState {
             || self.editing_title
             || self.delete_confirm_open
             || self.save_sheet_open
+            || self.settings_open
             || self.active_popover != ActivePopover::None
             || self.export_running
             || self.scrubbing_seek
             || self.dragging_trim_handle;
-        let keep_hud_visible =
-            if (self.ui_manually_hidden && !self.save_sheet_open && !self.export_running)
-                || (self.pointer_outside && !in_use_outside && !self.is_audio_only())
-            {
-                false
-            } else {
-                self.snapshot.path.is_none()
-                    || self.snapshot.state != PlaybackState::Playing
-                    || self.is_audio_only()
-                    || self.trim_mode
-                    || self.editing_title
-                    || self.delete_confirm_open
-                    || self.save_sheet_open
-                    || self.active_popover != ActivePopover::None
-                    || self.export_running
-                    || self.scrubbing_seek
-                    || self.dragging_trim_handle
-                    || pointer_over_controls
-                    || self.last_pointer_activity.elapsed() < Duration::from_millis(2100)
-            };
+        let keep_hud_visible = if (self.ui_manually_hidden
+            && !self.save_sheet_open
+            && !self.settings_open
+            && !self.export_running)
+            || (self.pointer_outside && !in_use_outside && !self.is_audio_only())
+        {
+            false
+        } else {
+            self.snapshot.path.is_none()
+                || self.snapshot.state != PlaybackState::Playing
+                || self.is_audio_only()
+                || self.trim_mode
+                || self.editing_title
+                || self.delete_confirm_open
+                || self.save_sheet_open
+                || self.settings_open
+                || self.active_popover != ActivePopover::None
+                || self.export_running
+                || self.scrubbing_seek
+                || self.dragging_trim_handle
+                || pointer_over_controls
+                || self.last_pointer_activity.elapsed() < Duration::from_millis(2100)
+        };
 
         let hud_target = if keep_hud_visible { 1.0 } else { 0.0 };
-        let hud_rate = if hud_target > self.hud_t {
-            1.0 / 0.13 // 130 ms crisp ease-in
+        let hud_entering = hud_target > self.hud_t;
+        let hud_rate = if hud_entering {
+            1.0 / 0.125 // 125 ms crisp ease-out enter
         } else {
-            1.0 / 0.16 // 160 ms crisp ease-out
+            1.0 / 0.155 // 155 ms clean ease-out exit
         };
         self.hud_t = move_linear(self.hud_t, hud_target, dt_secs * hud_rate);
-        self.hud_alpha = smoothstep(self.hud_t);
+        self.hud_alpha = if hud_entering {
+            ease_out_cubic(self.hud_t)
+        } else {
+            ease_out_quad(self.hud_t)
+        };
 
         let intro_reveal = Instant::now() < self.arrow_reveal_until && !self.ui_manually_hidden;
         let left_target = if self.snapshot.path.is_some()
             && !self.save_sheet_open
+            && !self.settings_open
             && (intro_reveal || pointer_in_left_edge)
         {
             1.0
@@ -2163,6 +2262,7 @@ impl AppState {
         };
         let right_target = if self.snapshot.path.is_some()
             && !self.save_sheet_open
+            && !self.settings_open
             && (intro_reveal || pointer_in_right_edge)
         {
             1.0
@@ -2170,88 +2270,160 @@ impl AppState {
             0.0
         };
 
-        let arrow_in = 1.0 / 0.13;
-        let arrow_out = 1.0 / 0.16;
+        let arrow_in = 1.0 / 0.125;
+        let arrow_out = 1.0 / 0.155;
+        let left_in = left_target > self.left_arrow_t;
         self.left_arrow_t = move_linear(
             self.left_arrow_t,
             left_target,
-            dt_secs
-                * if left_target > self.left_arrow_t {
-                    arrow_in
-                } else {
-                    arrow_out
-                },
+            dt_secs * if left_in { arrow_in } else { arrow_out },
         );
+        let right_in = right_target > self.right_arrow_t;
         self.right_arrow_t = move_linear(
             self.right_arrow_t,
             right_target,
-            dt_secs
-                * if right_target > self.right_arrow_t {
-                    arrow_in
-                } else {
-                    arrow_out
-                },
+            dt_secs * if right_in { arrow_in } else { arrow_out },
         );
-        self.left_arrow_alpha = smoothstep(self.left_arrow_t);
-        self.right_arrow_alpha = smoothstep(self.right_arrow_t);
-
-        // Popover smooth 115 ms open AND close animation
-        if self.active_popover != ActivePopover::None {
-            if self.active_popover != self.rendered_popover {
-                self.rendered_popover = self.active_popover;
-                self.popover_t = 0.0;
-            }
-            self.popover_t = move_linear(self.popover_t, 1.0, dt_secs / 0.115);
+        self.left_arrow_alpha = if left_in {
+            ease_out_cubic(self.left_arrow_t)
         } else {
-            self.popover_t = move_linear(self.popover_t, 0.0, dt_secs / 0.115);
+            ease_out_quad(self.left_arrow_t)
+        };
+        self.right_arrow_alpha = if right_in {
+            ease_out_cubic(self.right_arrow_t)
+        } else {
+            ease_out_quad(self.right_arrow_t)
+        };
+
+        // Popover directional 125 ms open / 95 ms close (80 ms horizontal swap inside Trim tools).
+        // Anchor rect / context pos stays frozen on `rendered_*` while exiting so closing never jumps!
+        let pop_entering = self.active_popover != ActivePopover::None
+            && (self.rendered_popover == ActivePopover::None
+                || self.rendered_popover == self.active_popover);
+        if pop_entering {
+            if self.rendered_popover != self.active_popover {
+                self.rendered_popover = self.active_popover;
+                self.player.rendered_trigger_rect = self.player.trigger_rect;
+                self.player.rendered_context_pos = self.player.context_pos;
+            }
+            self.popover_entering = true;
+            self.popover_t = move_linear(self.popover_t, 1.0, dt_secs / 0.125);
+            self.popover_alpha = ease_out_cubic(self.popover_t);
+            if self.popover_t >= 1.0 {
+                self.popover_nav_dir = 0;
+            }
+        } else {
+            if self.active_popover == ActivePopover::None {
+                self.popover_nav_dir = 0;
+            } else {
+                self.popover_nav_dir =
+                    popover_nav_direction(self.rendered_popover, self.active_popover);
+            }
+            self.popover_entering = false;
+            let out_dur = if self.popover_nav_dir != 0 {
+                0.08
+            } else {
+                0.095
+            };
+            self.popover_t = move_linear(self.popover_t, 0.0, dt_secs / out_dur);
             if self.popover_t <= 0.001 {
                 self.popover_t = 0.0;
-                self.rendered_popover = ActivePopover::None;
+                self.rendered_popover = self.active_popover;
+                if self.active_popover == ActivePopover::None {
+                    self.player.rendered_trigger_rect = None;
+                    self.player.rendered_context_pos = None;
+                    self.player.trigger_rect = None;
+                    self.player.context_pos = None;
+                    self.popover_nav_dir = 0;
+                } else {
+                    self.player.rendered_trigger_rect = self.player.trigger_rect;
+                    self.player.rendered_context_pos = self.player.context_pos;
+                    self.popover_entering = true;
+                }
             }
+            self.popover_alpha = ease_out_quad(self.popover_t);
         }
-        self.popover_alpha = smoothstep(self.popover_t);
 
-        // Delete confirmation: same 115 ms fade; any menu, the title editor or the export sheet
-        // opening replaces it.
-        if self.active_popover != ActivePopover::None || self.editing_title || self.save_sheet_open
+        // Settings modal 145 ms open / 105 ms close + 135 ms category content fade
+        let set_target = if self.settings_open { 1.0 } else { 0.0 };
+        let set_dur = if self.settings_open { 0.145 } else { 0.105 };
+        self.settings_t = move_linear(self.settings_t, set_target, dt_secs / set_dur);
+        self.settings_alpha = if self.settings_open {
+            ease_out_cubic(self.settings_t)
+        } else {
+            ease_out_quad(self.settings_t)
+        };
+        self.settings_tab_t = move_linear(self.settings_tab_t, 1.0, dt_secs / 0.135);
+        self.settings_tab_alpha = ease_out_cubic(self.settings_tab_t);
+
+        // Drag-and-drop hover veil 110 ms in / 95 ms out
+        if let Some(kind) = self.drag_hover_kind {
+            self.rendered_drag_hover = Some(kind);
+            self.drag_hover_t = move_linear(self.drag_hover_t, 1.0, dt_secs / 0.11);
+            self.drag_hover_alpha = ease_out_cubic(self.drag_hover_t);
+        } else {
+            self.drag_hover_t = move_linear(self.drag_hover_t, 0.0, dt_secs / 0.095);
+            if self.drag_hover_t <= 0.001 {
+                self.drag_hover_t = 0.0;
+                self.rendered_drag_hover = None;
+            }
+            self.drag_hover_alpha = ease_out_quad(self.drag_hover_t);
+        }
+
+        // Delete confirmation: 125 ms in / 90 ms out; any menu, modal, or title edit replaces it.
+        if self.active_popover != ActivePopover::None
+            || self.editing_title
+            || self.save_sheet_open
+            || self.settings_open
         {
             self.delete_confirm_open = false;
         }
         let del_target = if self.delete_confirm_open { 1.0 } else { 0.0 };
-        self.delete_confirm_t = move_linear(self.delete_confirm_t, del_target, dt_secs / 0.115);
-        self.delete_confirm_alpha = smoothstep(self.delete_confirm_t);
+        let del_dur = if self.delete_confirm_open {
+            0.125
+        } else {
+            0.09
+        };
+        self.delete_confirm_t = move_linear(self.delete_confirm_t, del_target, dt_secs / del_dur);
+        self.delete_confirm_alpha = if self.delete_confirm_open {
+            ease_out_cubic(self.delete_confirm_t)
+        } else {
+            ease_out_quad(self.delete_confirm_t)
+        };
 
-        // Export sheet smooth 130 ms open / 120 ms close animation
+        // Export sheet 145 ms open / 105 ms close
         let sheet_target = if self.save_sheet_open { 1.0 } else { 0.0 };
-        let sheet_dur = if self.save_sheet_open { 0.13 } else { 0.12 };
+        let sheet_dur = if self.save_sheet_open { 0.145 } else { 0.105 };
         self.sheet_t = move_linear(self.sheet_t, sheet_target, dt_secs / sheet_dur);
-        self.sheet_alpha = smoothstep(self.sheet_t);
+        self.sheet_alpha = if self.save_sheet_open {
+            ease_out_cubic(self.sheet_t)
+        } else {
+            ease_out_quad(self.sheet_t)
+        };
 
-        // Export mode tab switch (NATIVE | GIF) smooth 140 ms content fade/settle
-        if self.export_requested_mode != self.last_export_mode {
+        // Export mode tab switch (NATIVE | CUSTOM | GIF) 105 ms ease-out settle
+        if std::mem::discriminant(&self.export_requested_mode)
+            != std::mem::discriminant(&self.last_export_mode)
+        {
             self.last_export_mode = self.export_requested_mode;
             self.export_tab_t = 0.0;
         }
-        self.export_tab_t = move_linear(self.export_tab_t, 1.0, dt_secs / 0.14);
-        self.export_tab_alpha = smoothstep(self.export_tab_t);
+        self.export_tab_t = move_linear(self.export_tab_t, 1.0, dt_secs / 0.105);
+        self.export_tab_alpha = ease_out_cubic(self.export_tab_t);
 
-        // Settings tab switch (PLAYBACK | INTERFACE) smooth 140 ms content fade/settle
-        if self.settings_tab != self.last_settings_tab {
-            self.last_settings_tab = self.settings_tab;
-            self.settings_tab_t = 0.0;
-        }
-        self.settings_tab_t = move_linear(self.settings_tab_t, 1.0, dt_secs / 0.14);
-        self.settings_tab_alpha = smoothstep(self.settings_tab_t);
-
-        // Playback <-> Trim timeline smooth 170 ms morph
+        // Playback <-> Trim timeline smooth 175 ms ease-in-out morph
         let trim_target = if self.trim_mode { 1.0 } else { 0.0 };
-        self.trim_t = move_linear(self.trim_t, trim_target, dt_secs / 0.17);
-        self.trim_anim = smoothstep(self.trim_t);
+        self.trim_t = move_linear(self.trim_t, trim_target, dt_secs / 0.175);
+        self.trim_anim = ease_in_out_cubic(self.trim_t);
 
-        // Inline title editor smooth 140 ms open/close animation
+        // Inline title editor 135 ms ease-out open/close
         let title_target = if self.editing_title { 1.0 } else { 0.0 };
-        self.title_edit_t = move_linear(self.title_edit_t, title_target, dt_secs / 0.14);
-        self.title_edit_alpha = smoothstep(self.title_edit_t);
+        self.title_edit_t = move_linear(self.title_edit_t, title_target, dt_secs / 0.135);
+        self.title_edit_alpha = if self.editing_title {
+            ease_out_cubic(self.title_edit_t)
+        } else {
+            ease_out_quad(self.title_edit_t)
+        };
 
         // Clean simple fade-in from #121316 after video aspect fit settles (ZERO vertical jump!)
         if self.switching_video {
@@ -2267,19 +2439,23 @@ impl AppState {
                 self.load_fade_t = move_linear(self.load_fade_t, 0.0, dt_secs / 0.105);
             }
         }
-        self.load_fade_alpha = smoothstep(self.load_fade_t);
+        self.load_fade_alpha = ease_out_quad(self.load_fade_t);
     }
 
     /// Tells the winit event loop the minimum cadence required — eliminating idle & hidden-HUD CPU/GPU waste!
     pub fn repaint_hint(&self) -> RepaintHint {
-        let animating = (self.hud_t > 0.0 && self.hud_t < 1.0)
+        let animating = (self.active_popover != self.rendered_popover
+            || (self.active_popover != ActivePopover::None && self.popover_t == 0.))
+            || (self.hud_t > 0.0 && self.hud_t < 1.0)
             || (self.left_arrow_t > 0.0 && self.left_arrow_t < 1.0)
             || (self.right_arrow_t > 0.0 && self.right_arrow_t < 1.0)
             || (self.popover_t > 0.0 && self.popover_t < 1.0)
+            || (self.settings_t > 0.0 && self.settings_t < 1.0)
+            || (self.settings_tab_t > 0.0 && self.settings_tab_t < 1.0)
+            || (self.drag_hover_t > 0.0 && self.drag_hover_t < 1.0)
             || (self.delete_confirm_t > 0.0 && self.delete_confirm_t < 1.0)
             || (self.sheet_t > 0.0 && self.sheet_t < 1.0)
             || (self.export_tab_t > 0.0 && self.export_tab_t < 1.0)
-            || (self.settings_tab_t > 0.0 && self.settings_tab_t < 1.0)
             || (self.trim_t > 0.0 && self.trim_t < 1.0)
             || (self.title_edit_t > 0.0 && self.title_edit_t < 1.0)
             || self.load_fade_hold_until.is_some()
@@ -2290,8 +2466,7 @@ impl AppState {
             || self.scrubbing_seek
             || self.dragging_trim_handle
             || self.scrub_refine_at.is_some()
-            || self.seek_display_lock.is_some()
-            || self.osd_flash.is_some();
+            || self.seek_display_lock.is_some();
 
         if animating {
             return RepaintHint::HighRefresh;
@@ -2305,10 +2480,17 @@ impl AppState {
             }
         }
 
-        if self.export_running {
-            return RepaintHint::Timed(Duration::from_millis(50));
+        if self.queue.active.is_some() && (self.hud_alpha > 0. || self.save_sheet_open) {
+            return RepaintHint::Timed(Duration::from_millis(80));
         }
 
+        if let Some(start) = self.player.held_since
+            && self.player.held_rate.is_none()
+            && self.snapshot.state == PlaybackState::Playing
+            && start.elapsed() < Duration::from_millis(300)
+        {
+            return RepaintHint::Timed(Duration::from_millis(300).saturating_sub(start.elapsed()));
+        }
         if self.snapshot.state == PlaybackState::Playing {
             if self.trim_mode {
                 // Tight 16ms polling while previewing a trim so playback stops dead-on at OUT!
@@ -2325,9 +2507,13 @@ impl AppState {
 
         // Check nearest pending one-shot timer (arrow intro hide, toast expiration)
         let now = Instant::now();
-        let mut soonest: Option<Duration> = None;
+        let mut soonest = self
+            .player
+            .sleep
+            .map(|at| at.saturating_duration_since(now));
         if self.arrow_reveal_until > now && !self.ui_manually_hidden {
-            soonest = Some(self.arrow_reveal_until.saturating_duration_since(now));
+            let d = self.arrow_reveal_until.saturating_duration_since(now);
+            soonest = Some(soonest.map_or(d, |s| s.min(d)));
         }
         if let Some(t) = &self.toast {
             let rem = t.ttl().saturating_sub(t.created_at.elapsed());
@@ -2354,13 +2540,6 @@ impl AppState {
         }
     }
 
-    pub fn flash_osd(&mut self, text: impl Into<String>) {
-        self.osd_flash = Some(OsdFlash {
-            text: text.into(),
-            created_at: Instant::now(),
-        });
-    }
-
     pub fn poke_hud(&mut self) {
         self.last_pointer_activity = Instant::now();
     }
@@ -2374,15 +2553,10 @@ impl AppState {
         });
     }
 
-    /// `L`: toggle looping the current file (also a Settings toggle), with an OSD flash.
+    /// File repeat resumes when A–B repeat or Trim ends.
     pub fn toggle_loop(&mut self) {
         self.settings.loop_video = !self.settings.loop_video;
-        self.send_cmd(PlaybackCommand::SetLoopFile(self.settings.loop_video));
-        self.flash_osd(if self.settings.loop_video {
-            "LOOP ON"
-        } else {
-            "LOOP OFF"
-        });
+        self.sync_repeat();
         self.save_settings();
     }
 
@@ -2458,10 +2632,12 @@ impl AppState {
 
     /// Stop playback and show the main menu.
     fn return_to_main_menu(&mut self) {
+        self.previews.reset();
         self.index_cancel.store(true, Ordering::Relaxed);
         self.trim_mode = false;
         self.trim_time_edits = [None, None];
         self.save_sheet_open = false;
+        self.settings_open = false;
         self.active_popover = ActivePopover::None;
         self.editing_title = false;
         self.delete_confirm_open = false;
@@ -2495,10 +2671,9 @@ impl AppState {
     }
 
     pub fn clear_recent_files(&mut self) {
-        {
-            self.persist.clear_recent();
-        }
+        self.persist.clear_recent();
         self.recent_files.clear();
+        self.player.clear_recents_done_at = Some(Instant::now());
     }
 
     pub fn save_settings(&mut self) {
@@ -2511,6 +2686,9 @@ impl AppState {
     /// Record `path` as opened: saved in the background, and moved to the front of the
     /// in-memory recent list right away.
     fn note_recent(&mut self, path: &Path) {
+        if !self.settings.preferences.history {
+            return;
+        }
         self.persist.record_recent(path.to_path_buf());
         let canonical = std::fs::canonicalize(path)
             .map(|p| ffmpeg_worker::clean_display_path(&p))
@@ -2534,6 +2712,27 @@ impl AppState {
             },
         );
         self.recent_files.truncate(10);
+    }
+
+    /// Probe once, off the UI thread. A fresh install that only plays media
+    /// shouldn't have to start a sequence of unrelated test encodes.
+    pub fn ensure_encoders(&mut self) {
+        if !self.encoder_probe_needed {
+            return;
+        }
+        let Some(ffmpeg) = self.tools.ffmpeg.clone() else {
+            return;
+        };
+        self.encoder_probe_needed = false;
+        self.probing_encoders = true;
+        let tx = self.bg_tx.clone();
+        let table = self.encoders.clone();
+        let wake = self.wakeup.clone();
+        std::thread::spawn(move || {
+            let found = detect_hardware_encoders(&ffmpeg, &table);
+            let _ = tx.send(BgMessage::HwEncodersReady(found));
+            wake();
+        });
     }
 
     /// Hardware encoders exports may use: none when the user chose quality first.
@@ -2572,7 +2771,7 @@ impl AppState {
                     .iter()
                     .find(|t| t.kind == media_core::TrackKind::Subtitle && t.selected)
                     .map(|t| t.id),
-                rate: self.snapshot.rate,
+                rate: self.player.held_rate.unwrap_or(self.snapshot.rate),
             },
         );
     }
@@ -2582,64 +2781,17 @@ impl AppState {
         self.save_settings();
     }
 
-    pub fn build_diagnostics_text(&self) -> String {
-        let mpv_ver = self
-            .backend
-            .as_ref()
-            .map(|b| b.api_version().to_string())
-            .unwrap_or_else(|| "unavailable".into());
-        let ff_ver = self
-            .tools
-            .ffmpeg
-            .as_deref()
-            .and_then(ffmpeg_worker::discovery::ffmpeg_version)
-            .unwrap_or_else(|| "missing".into());
-        let hw = if self.available_hw_encoders.is_empty() {
-            "none detected".into()
-        } else {
-            self.available_hw_encoders
-                .iter()
-                .map(|enc| enc.split('@').next().unwrap_or(enc))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let idx_info = match &self.current_index {
-            Some(i) => format!(
-                "{} frames (reliable={}, reordering={})",
-                i.len(),
-                i.reliable,
-                i.has_reordering
-            ),
-            None => "none".into(),
-        };
-        format!(
-            "vide {}\nOS: {} ({})\nPlayback: {}\nActive hwdec: {}\nVideo codec: {} ({}x{})\nAudio codec: {}\nFFmpeg: {}\nHW encoders: {}\nFrame index: {}\n",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            mpv_ver,
-            self.snapshot.active_hwdec,
-            self.snapshot.video_codec,
-            self.snapshot.video_width,
-            self.snapshot.video_height,
-            self.snapshot.audio_codec,
-            ff_ver,
-            hw,
-            idx_info,
-        )
-    }
-
-    pub fn cycle_fit_mode(&mut self) {
+    pub fn cycle_fit_mode(&mut self) -> &'static str {
         let (next, label) = match self.snapshot.fit_mode {
             VideoFitMode::Fit => (VideoFitMode::Fill, "FIT  FILL"),
             VideoFitMode::Fill => (VideoFitMode::Original, "FIT  1:1"),
             VideoFitMode::Original => (VideoFitMode::Fit, "FIT  WINDOW"),
         };
         self.send_cmd(PlaybackCommand::SetVideoFitMode(next));
-        self.flash_osd(label);
+        label
     }
 
-    pub fn toggle_subtitles(&mut self) {
+    pub fn toggle_subtitles(&mut self) -> Option<bool> {
         let sub_tracks: Vec<_> = self
             .snapshot
             .tracks
@@ -2647,18 +2799,16 @@ impl AppState {
             .filter(|t| t.kind == media_core::TrackKind::Subtitle)
             .collect();
         if sub_tracks.is_empty() {
-            self.flash_osd("NO SUBTITLES");
-            return;
+            return None;
         }
         let any_selected = sub_tracks.iter().any(|t| t.selected);
         if any_selected {
             self.send_cmd(PlaybackCommand::SelectSubtitleTrack(None));
-            self.flash_osd("SUBTITLES  OFF");
+            Some(false)
         } else {
             let first = sub_tracks[0].id;
-            let label = sub_tracks[0].display_label().to_uppercase();
             self.send_cmd(PlaybackCommand::SelectSubtitleTrack(Some(first)));
-            self.flash_osd(format!("SUBTITLES  {label}"));
+            Some(true)
         }
     }
 }
@@ -2753,9 +2903,25 @@ fn move_linear(cur: f32, target: f32, max_delta: f32) -> f32 {
 }
 
 #[inline]
-fn smoothstep(t: f32) -> f32 {
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+#[inline]
+pub fn ease_out_quad(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv
+}
+
+#[inline]
+pub fn ease_in_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
 }
 
 /// Silently ensures `path` ends with `.expected_ext`:

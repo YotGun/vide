@@ -203,6 +203,7 @@ pub struct MpvBackend {
     event_rx: Receiver<PlaybackEvent>,
     running: Arc<AtomicBool>,
     event_thread: Mutex<Option<JoinHandle<()>>>,
+    boost: Arc<AtomicBool>,
     api_version_str: String,
     seeks: Arc<SeekGate>,
     event_wake: EventWake,
@@ -251,7 +252,7 @@ impl MpvBackend {
             ("input-vo-keyboard", "no"),
             ("ytdl", "no"),
             ("volume", "100"),
-            ("volume-max", "150"),
+            ("volume-max", "200"),
             ("audio-client-name", "vide"),
         ];
         for (k, v) in opts {
@@ -300,7 +301,9 @@ impl MpvBackend {
         let seeks = Arc::new(SeekGate::new());
         let event_wake: EventWake = Arc::new(std::sync::OnceLock::new());
 
+        let boost = Arc::new(AtomicBool::new(false));
         let backend = Arc::new(Self {
+            boost: boost.clone(),
             api: api.clone(),
             handle: SendHandle(handle),
             render_ctx: Mutex::new(None),
@@ -333,6 +336,7 @@ impl MpvBackend {
                     running,
                     seeks,
                     event_wake,
+                    boost,
                 );
             })
             .expect("spawn mpv-events thread");
@@ -685,8 +689,22 @@ impl PlaybackBackend for MpvBackend {
                 StepDirection::Backward => self.run_cmd(&["frame-back-step"])?,
             },
             PlaybackCommand::SetVolume(v) => {
-                let clamped = v.clamp(0.0, 150.0);
-                self.set_prop_f64("volume", clamped)?;
+                let clamped = v.clamp(0.0, 200.0);
+                if self.boost.load(Ordering::Acquire) {
+                    // mpv's own volume is downstream of af. Put excess gain *before*
+                    // the limiter so the output cannot clip at high settings.
+                    let gain = (clamped / 100.).max(1.);
+                    let prev = self.snapshot.read().volume;
+                    if clamped > 100. || prev > 100. {
+                        self.set_prop_str(
+                            "af",
+                            &format!("lavfi=[volume={gain:.3},alimiter=limit=0.95:level=false]"),
+                        )?;
+                    }
+                    self.set_prop_f64("volume", clamped.min(100.))?;
+                } else {
+                    self.set_prop_f64("volume", clamped)?
+                }
                 self.snapshot.write().volume = clamped;
                 self.bump_version();
             }
@@ -747,6 +765,46 @@ impl PlaybackBackend for MpvBackend {
                 self.set_prop_f64("audio-delay", secs)?;
                 self.snapshot.write().audio_delay = secs;
                 self.bump_version();
+            }
+            PlaybackCommand::SetRepeat(range) => {
+                self.set_prop_str("ab-loop-b", "no")?;
+                if let Some((a, b)) = range {
+                    self.set_prop_f64("ab-loop-a", a)?;
+                    self.set_prop_f64("ab-loop-b", b)?;
+                } else {
+                    self.set_prop_str("ab-loop-a", "no")?;
+                }
+            }
+            PlaybackCommand::SetRotation(rotation) => {
+                self.set_prop_str("video-rotate", &rotation.to_string())?;
+            }
+            PlaybackCommand::SetSubtitles {
+                languages,
+                size,
+                position,
+                outline,
+                background,
+            } => {
+                self.set_prop_str("slang", &languages)?;
+                self.set_prop_f64("sub-font-size", size as f64)?;
+                self.set_prop_str("sub-pos", &position.to_string())?;
+                self.set_prop_f64("sub-border-size", outline as f64)?;
+                self.set_prop_str(
+                    "sub-back-color",
+                    if background { "#A0000000" } else { "#00000000" },
+                )?;
+            }
+            PlaybackCommand::SetBoost(on) => {
+                self.boost.store(on, Ordering::Release);
+                let volume = self.snapshot.read().volume;
+                if !on {
+                    self.set_prop_str("af", "")?
+                }
+                self.send(PlaybackCommand::SetVolume(if on {
+                    volume
+                } else {
+                    volume.min(150.)
+                }))?;
             }
             PlaybackCommand::SetVideoFitMode(mode) => {
                 match mode {
@@ -809,7 +867,7 @@ impl Drop for MpvBackend {
     }
 }
 
-fn set_opt(api: &MpvApi, handle: *mut mpv_handle, k: &str, v: &str) {
+pub(crate) fn set_opt(api: &MpvApi, handle: *mut mpv_handle, k: &str, v: &str) {
     let ck = CString::new(k).unwrap();
     let cv = CString::new(v).unwrap();
     unsafe {
@@ -871,7 +929,7 @@ fn observe(api: &MpvApi, handle: *mut mpv_handle, id: u64, name: &str, fmt: c_in
     }
 }
 
-fn get_prop_string(api: &MpvApi, handle: *mut mpv_handle, name: &str) -> Option<String> {
+pub(crate) fn get_prop_string(api: &MpvApi, handle: *mut mpv_handle, name: &str) -> Option<String> {
     let cn = CString::new(name).unwrap();
     unsafe {
         let p = (api.get_property_string)(handle, cn.as_ptr());
@@ -917,6 +975,7 @@ fn run_event_loop(
     running: Arc<AtomicBool>,
     seeks: Arc<SeekGate>,
     event_wake: EventWake,
+    boost: Arc<AtomicBool>,
 ) {
     let wake = || {
         if let Some(w) = event_wake.get() {
@@ -1068,7 +1127,7 @@ fn run_event_loop(
                     }
                     6 if prop.format == MPV_FORMAT_DOUBLE => {
                         let vol = unsafe { *(prop.data as *const f64) };
-                        if vol.is_finite() {
+                        if vol.is_finite() && !boost.load(Ordering::Acquire) {
                             snapshot.write().volume = vol;
                             snapshot_version.fetch_add(1, Ordering::Release);
                         }
@@ -1148,6 +1207,12 @@ fn run_event_loop(
 
 #[derive(Deserialize)]
 struct MpvRawTrack {
+    #[serde(rename = "ff-index")]
+    ff_index: Option<usize>,
+    #[serde(rename = "src-id")]
+    demux_id: Option<i64>,
+    #[serde(default)]
+    external: bool,
     id: i64,
     #[serde(rename = "type")]
     kind: String,
@@ -1175,12 +1240,34 @@ fn refresh_tracks(
     snapshot_version: &Arc<AtomicU64>,
     event_tx: &Sender<PlaybackEvent>,
 ) {
-    let Some(json) = get_prop_string(api, handle, "track-list") else {
-        return;
-    };
-    let Ok(raw) = serde_json::from_str::<Vec<MpvRawTrack>>(&json) else {
-        return;
-    };
+    // Some libmpv versions expose a human-readable list instead of JSON.
+    let count = get_prop_string(api, handle, "track-list/count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let raw = get_prop_string(api, handle, "track-list")
+        .and_then(|s| serde_json::from_str::<Vec<MpvRawTrack>>(&s).ok())
+        .unwrap_or_else(|| {
+            (0..count)
+                .filter_map(|i| {
+                    let get =
+                        |key: &str| get_prop_string(api, handle, &format!("track-list/{i}/{key}"));
+                    let flag = |key| get(key).as_deref() == Some("yes");
+                    Some(MpvRawTrack {
+                        ff_index: get("ff-index").and_then(|n| n.parse().ok()),
+                        demux_id: get("src-id").and_then(|n| n.parse().ok()),
+                        external: flag("external"),
+                        id: get("id")?.parse().ok()?,
+                        kind: get("type")?,
+                        title: get("title"),
+                        lang: get("lang"),
+                        codec: get("codec"),
+                        selected: flag("selected"),
+                        default: flag("default"),
+                        forced: flag("forced"),
+                    })
+                })
+                .collect()
+        });
     let tracks: Vec<TrackInfo> = raw
         .into_iter()
         .filter_map(|t| {
@@ -1191,6 +1278,9 @@ fn refresh_tracks(
                 _ => return None,
             };
             Some(TrackInfo {
+                ff_index: t.ff_index,
+                demux_id: t.demux_id,
+                external: t.external,
                 id: t.id,
                 kind,
                 title: t.title,
@@ -1214,12 +1304,22 @@ fn refresh_chapters(
     snapshot_version: &Arc<AtomicU64>,
     event_tx: &Sender<PlaybackEvent>,
 ) {
-    let Some(json) = get_prop_string(api, handle, "chapter-list") else {
-        return;
-    };
-    let Ok(raw) = serde_json::from_str::<Vec<MpvRawChapter>>(&json) else {
-        return;
-    };
+    let count = get_prop_string(api, handle, "chapter-list/count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let raw = get_prop_string(api, handle, "chapter-list")
+        .and_then(|s| serde_json::from_str::<Vec<MpvRawChapter>>(&s).ok())
+        .unwrap_or_else(|| {
+            (0..count)
+                .filter_map(|i| {
+                    let title = get_prop_string(api, handle, &format!("chapter-list/{i}/title"));
+                    let time = get_prop_string(api, handle, &format!("chapter-list/{i}/time"))?
+                        .parse()
+                        .ok()?;
+                    Some(MpvRawChapter { title, time })
+                })
+                .collect()
+        });
     let chapters: Vec<ChapterInfo> = raw
         .into_iter()
         .enumerate()

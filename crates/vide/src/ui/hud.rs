@@ -1,0 +1,769 @@
+use super::*;
+use std::time::{Duration, Instant};
+
+fn menu_btn(
+    ui: &mut egui::Ui,
+    s: &mut AppState,
+    rect: Rect,
+    id: &str,
+    label: &str,
+    kind: ActivePopover,
+    alpha: f32,
+) {
+    let active = s.active_popover == kind;
+    let r = flat_icon_btn(ui, rect, id, alpha, active, |p, c, col| {
+        if kind == ActivePopover::Folder {
+            let text_r = p.text(
+                pos2(rect.left() + 7.0, c.y),
+                Align2::LEFT_CENTER,
+                label,
+                mono(T_LABEL),
+                col,
+            );
+            icons::paint_chevron_down(p, pos2(text_r.right() + 7.0, c.y + 0.5), 6.5, 1.35, col);
+        } else {
+            p.text(c, Align2::CENTER_CENTER, label, mono(T_LABEL), col);
+        }
+    });
+    if kind == ActivePopover::Folder && !active {
+        ui.painter().rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0, with_alpha(LINE_SOLID, alpha)),
+            StrokeKind::Inside,
+        );
+    }
+    if r.clicked() {
+        if s.active_popover != kind {
+            s.player.trigger = Some(r.id);
+            s.player.trigger_rect = Some(rect);
+        }
+        s.menu(kind)
+    }
+    let tip = if kind == ActivePopover::Folder {
+        "FOLDER PLAYLIST"
+    } else {
+        "EXPORT QUEUE"
+    };
+    artcraft_hover_tip(s, ui.ctx(), &r, id, tip);
+}
+
+struct Chip<'a> {
+    id: &'a str,
+    label: &'a str,
+    tip: &'a str,
+    accent: bool,
+    alpha: f32,
+}
+
+fn status_chip(
+    ui: &mut egui::Ui,
+    s: &AppState,
+    right_center: Pos2,
+    chip: Chip<'_>,
+) -> (f32, egui::Response) {
+    let w = (ui
+        .painter()
+        .layout_no_wrap(chip.label.to_owned(), mono(T_MICRO), INK_PRIMARY)
+        .size()
+        .x
+        + 12.0)
+        .ceil();
+    let rect = Rect::from_min_size(
+        pos2(right_center.x - w, right_center.y - 10.0),
+        vec2(w, 20.0),
+    );
+    let resp = ui
+        .interact(rect, Id::new(("chip", chip.id)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+        Id::new(("chip_h", chip.id)),
+        resp.hovered() || resp.has_focus(),
+        0.10,
+    ));
+    let p = ui.painter();
+    let bg = lerp_color(BG_SUNKEN, BG_HOVER, ht);
+    let border = if chip.accent {
+        lerp_color(ACCENT, INK_STRONG, ht * 0.4)
+    } else {
+        lerp_color(LINE_SOLID, LINE_STRONG, ht)
+    };
+    let fg = if chip.accent {
+        lerp_color(INK_PRIMARY, INK_STRONG, ht)
+    } else {
+        lerp_color(INK_MUTED, INK_STRONG, ht)
+    };
+    p.rect_filled(rect, 0.0, with_alpha(bg, chip.alpha));
+    p.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, with_alpha(border, chip.alpha)),
+        StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        chip.label,
+        mono(T_MICRO),
+        with_alpha(fg, chip.alpha),
+    );
+    artcraft_hover_tip(s, ui.ctx(), &resp, chip.id, chip.tip);
+    if resp.clicked() {
+        note_control_click(ui.ctx());
+    }
+    (w + 4.0, resp)
+}
+
+fn queue_badge(ui: &mut egui::Ui, s: &mut AppState, right: f32, y: f32, alpha: f32) -> f32 {
+    if !s.queue.visible() {
+        return 0.;
+    }
+    let pending = s.queue.waiting.len();
+    let issue = s.queue.error.is_some()
+        || s.queue
+            .results
+            .iter()
+            .any(|r| r.retry.is_some() && r.status != "CANCELLED");
+    let label = if s.export_cancelling() {
+        if pending > 0 {
+            format!("STOP +{pending}")
+        } else {
+            "STOPPING".into()
+        }
+    } else if let Some(progress) = &s.export_progress {
+        if pending > 0 {
+            format!("{:.0}% +{pending}", (progress.fraction * 100.).min(99.))
+        } else {
+            format!("{:.0}%", (progress.fraction * 100.).min(99.))
+        }
+    } else if issue {
+        "REVIEW".into()
+    } else {
+        format!("JOBS {}", s.queue.results.len())
+    };
+    let w = 64.;
+    let rect = Rect::from_center_size(pos2(right - w * 0.5, y), vec2(w, 22.));
+    menu_btn(ui, s, rect, "jobs", &label, ActivePopover::Queue, alpha);
+    if let Some(p) = &s.export_progress {
+        let f = smooth_scrubber(ui.ctx(), Id::new("queue_value"), p.fraction, 0.065, false);
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.left_bottom(), vec2(w * f, 1.)),
+            0.,
+            with_alpha(ACCENT, alpha),
+        );
+    } else {
+        ui.ctx()
+            .data_mut(|d| d.remove::<f32>(Id::new("queue_value")));
+        if issue {
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.left_bottom(), vec2(w, 1.)),
+                0.,
+                with_alpha(DANGER_RED, alpha),
+            );
+        }
+    }
+    w + 4.
+}
+
+pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> f32 {
+    let y = r.center().y;
+    let mut x = r.right();
+    let folder = s
+        .folder_pos_cached
+        .clone()
+        .unwrap_or_else(|| "1 / 1".into());
+    // Reserve space for label + chevron + horizontal padding so it clearly reads as a dropdown.
+    let width = ui
+        .painter()
+        .layout_no_wrap(folder.clone(), mono(T_LABEL), INK_PRIMARY)
+        .size()
+        .x
+        + 24.;
+    menu_btn(
+        ui,
+        s,
+        Rect::from_center_size(pos2(x - width / 2., y), vec2(width, 22.)),
+        "folder_count",
+        &folder,
+        ActivePopover::Folder,
+        a,
+    );
+    x -= width + 4.;
+
+    if !s.is_audio_only() {
+        let pip_rect = Rect::from_center_size(pos2(x - 12., y), vec2(24., 22.));
+        let pip = flat_icon_btn(ui, pip_rect, "pip", a, false, icons::paint_pip);
+        artcraft_hover_tip(s, ui.ctx(), &pip, "pip", "PICTURE IN PICTURE");
+        if pip.clicked() {
+            s.toggle_compact();
+        }
+        x -= 28.;
+
+        // Dedicated Always-on-Top Pin button right next to PiP
+        let pin_rect = Rect::from_center_size(pos2(x - 12., y), vec2(24., 22.));
+        let pinned = s.player.pinned;
+        let pin = flat_icon_btn(ui, pin_rect, "pin_win", a, pinned, |p, c, col| {
+            icons::paint_pin(p, c, 15.0, pinned, col);
+        });
+        artcraft_hover_tip(
+            s,
+            ui.ctx(),
+            &pin,
+            "pin_win",
+            if pinned {
+                "UNPIN WINDOW"
+            } else {
+                "PIN WINDOW ON TOP"
+            },
+        );
+        if pin.clicked() {
+            s.player.pinned = !s.player.pinned;
+        }
+        x -= 28.;
+
+        // Camera split control: left-click copies frame immediately; tiny adjacent chevron (or
+        // right-click) opens the Save PNG / Copy Frame popover anchored directly above Camera.
+        let chev_rect = Rect::from_center_size(pos2(x - 7., y), vec2(14., 22.));
+        let cam_rect = Rect::from_center_size(pos2(chev_rect.left() - 12., y), vec2(24., 22.));
+        let frame_open = s.active_popover == ActivePopover::Frame;
+
+        let chev = flat_icon_btn(ui, chev_rect, "capture_menu", a, frame_open, |p, c, col| {
+            icons::paint_chevron_down(p, c + vec2(0., 0.5), 6.5, 1.35, col);
+        });
+        artcraft_hover_tip(s, ui.ctx(), &chev, "capture_menu", "SAVE FRAME AS PNG…");
+        if chev.clicked() {
+            if s.active_popover != ActivePopover::Frame {
+                s.player.trigger = Some(chev.id);
+                s.player.trigger_rect = Some(cam_rect.union(chev_rect));
+            }
+            s.frame_menu();
+        }
+
+        let checked = s
+            .previews
+            .captured
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(950));
+        if checked && let Some(t) = s.previews.captured {
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(950).saturating_sub(t.elapsed()))
+        }
+        let resp = flat_icon_btn(ui, cam_rect, "capture", a, frame_open, |p, c, col| {
+            icons::paint_capture(
+                p,
+                c,
+                if s.player.capture_error.is_some() {
+                    DANGER_RED
+                } else if s.previews.capturing {
+                    INK_FAINT
+                } else {
+                    col
+                },
+                checked,
+            );
+        });
+        if resp.clicked() {
+            s.capture(FrameDestination::Clipboard)
+        }
+        if resp.secondary_clicked() {
+            if s.active_popover != ActivePopover::Frame {
+                s.player.trigger = Some(resp.id);
+                s.player.trigger_rect = Some(cam_rect.union(chev_rect));
+            }
+            s.frame_menu()
+        }
+        artcraft_hover_tip(
+            s,
+            ui.ctx(),
+            &resp,
+            "capture",
+            s.player.capture_error.as_deref().unwrap_or("COPY FRAME"),
+        );
+        x = cam_rect.left() - 4.;
+    }
+
+    x -= queue_badge(ui, s, x, y, a);
+
+    // Clickable Chapters chip when video has chapters and bar has breathing room
+    if !s.snapshot.chapters.is_empty() && x - r.left() > 210. {
+        let cur = s
+            .snapshot
+            .chapters
+            .partition_point(|c| c.start_secs <= s.display_position_secs() + 0.001)
+            .max(1);
+        let lbl = format!("CH {cur}/{} ▾", s.snapshot.chapters.len());
+        let (used, resp) = status_chip(
+            ui,
+            s,
+            pos2(x, y),
+            Chip {
+                id: "chapters_chip",
+                label: &lbl,
+                tip: "CHAPTERS",
+                accent: s.active_popover == ActivePopover::Chapters,
+                alpha: a,
+            },
+        );
+        if resp.clicked() {
+            if s.active_popover != ActivePopover::Chapters {
+                s.player.trigger = Some(resp.id);
+                s.player.trigger_rect = Some(resp.rect);
+            }
+            s.menu(ActivePopover::Chapters);
+        }
+        x -= used;
+    }
+
+    // Active status chips: Sleep Timer, Rotation, A–B Repeat, Loop (only shown when non-default!)
+    if let Some(until) = s.player.sleep
+        && x - r.left() > 190.
+    {
+        let mins = until
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .div_ceil(60);
+        if mins > 0 {
+            ui.ctx().request_repaint_after(Duration::from_secs(60));
+            let lbl = format!("SLEEP {mins}M");
+            let (used, resp) = status_chip(
+                ui,
+                s,
+                pos2(x, y),
+                Chip {
+                    id: "sleep_chip",
+                    label: &lbl,
+                    tip: "CLICK TO CANCEL SLEEP TIMER",
+                    accent: true,
+                    alpha: a,
+                },
+            );
+            if resp.clicked() {
+                s.player.sleep = None;
+                s.player.sleep_minutes = 0;
+            }
+            x -= used;
+        }
+    }
+
+    if s.player.rotation != 0 && x - r.left() > 180. {
+        let lbl = format!("{}°", s.player.rotation);
+        let (used, resp) = status_chip(
+            ui,
+            s,
+            pos2(x, y),
+            Chip {
+                id: "rot_chip",
+                label: &lbl,
+                tip: "CLICK TO RESET ROTATION TO 0°",
+                accent: true,
+                alpha: a,
+            },
+        );
+        if resp.clicked() {
+            let delta = -s.player.rotation;
+            s.rotate_by(delta);
+        }
+        x -= used;
+    }
+
+    if s.player.repeat[0].is_some() && x - r.left() > 170. {
+        let lbl = if s.player.repeat[1].is_some() {
+            "A–B"
+        } else {
+            "A…"
+        };
+        let tip = if s.player.repeat[1].is_some() {
+            "CLICK TO CLEAR A–B REPEAT"
+        } else {
+            "CLICK TO SET B POINT"
+        };
+        let (used, resp) = status_chip(
+            ui,
+            s,
+            pos2(x, y),
+            Chip {
+                id: "ab_chip",
+                label: lbl,
+                tip,
+                accent: true,
+                alpha: a,
+            },
+        );
+        if resp.clicked() {
+            s.set_ab();
+        }
+        x -= used;
+    }
+
+    if s.settings.loop_video && x - r.left() > 170. {
+        let (used, resp) = status_chip(
+            ui,
+            s,
+            pos2(x, y),
+            Chip {
+                id: "loop_chip",
+                label: "LOOP",
+                tip: "LOOP FILE ON  /  CLICK TO DISABLE",
+                accent: true,
+                alpha: a,
+            },
+        );
+        if resp.clicked() {
+            s.toggle_loop();
+        }
+        x -= used;
+    }
+
+    r.right() - x
+}
+
+fn quick_export_summary(s: &AppState) -> String {
+    let q = &s.settings.quick;
+    let mode = if q.custom {
+        match q.quality.preset {
+            media_core::Preset::Target => format!("{} MB MP4", q.quality.target_kb as f64 / 1000.),
+            p => format!("{p:?} MP4").to_uppercase(),
+        }
+    } else {
+        "NATIVE".into()
+    };
+    let dest = if q.beside_source {
+        "BESIDE VIDEO".into()
+    } else {
+        q.folder
+            .file_name()
+            .map(|n| n.to_string_lossy().to_uppercase())
+            .unwrap_or_else(|| "FIXED FOLDER".into())
+    };
+    format!("QUICK EXPORT → {mode}, {dest}")
+}
+
+pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexing: bool) -> f32 {
+    if indexing {
+        return 0.;
+    }
+    let y = r.center().y;
+    let dots = Rect::from_center_size(pos2(r.right() - 13., y), vec2(26., 24.));
+    let quick = Rect::from_center_size(pos2(dots.left() - 56., y), vec2(104., 24.));
+    let ready = s.trim_handles_placed();
+    let run = artcraft_secondary_btn_at(ui, quick, "quick_export", "QUICK EXPORT", ready);
+    artcraft_hover_tip(s, ui.ctx(), &run, "quick_export", &quick_export_summary(s));
+    if run.clicked() {
+        s.active_popover = ActivePopover::None;
+        s.quick_export(false);
+    }
+
+    // Single unified active + hover rendering for the `…` Trim Tools button (no double-paint!).
+    let active = matches!(
+        s.active_popover,
+        ActivePopover::Cuts | ActivePopover::Quick | ActivePopover::Ranges | ActivePopover::Queue
+    );
+    let more = ui
+        .interact(dots, Id::new(("sec_btn", "cut_actions")), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let t = ease_out_quad(ui.ctx().animate_bool_with_time(
+        Id::new(("sec_btn_h", "cut_actions")),
+        more.hovered() || more.has_focus(),
+        0.10,
+    ));
+    let bg = if active {
+        lerp_color(INVERT_BG, INVERT_BG_HOVER, t)
+    } else {
+        lerp_color(BG_SUNKEN, INVERT_BG, t)
+    };
+    let border = if more.has_focus() {
+        ACCENT
+    } else if active {
+        bg
+    } else {
+        lerp_color(LINE_SOLID, INVERT_BG, t)
+    };
+    let fg = if active {
+        INVERT_FG
+    } else {
+        lerp_color(INK_PRIMARY, INVERT_FG, t)
+    };
+    ui.painter().rect_filled(dots, 0.0, bg);
+    ui.painter()
+        .rect_stroke(dots, 0.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    icons::paint_more(ui.painter(), dots.center(), fg);
+    artcraft_hover_tip(
+        s,
+        ui.ctx(),
+        &more,
+        "cut_actions",
+        "TRIM TOOLS: RANGES, ZOOM, QUEUE",
+    );
+    if more.clicked() {
+        note_control_click(ui.ctx());
+        if active {
+            s.active_popover = ActivePopover::None;
+        } else {
+            s.player.trigger = Some(more.id);
+            s.player.trigger_rect = Some(dots);
+            s.menu(ActivePopover::Cuts);
+        }
+    }
+
+    let mut used = r.right() - quick.left() + S_SM;
+    if r.width() >= 460. {
+        used += queue_badge(ui, s, r.right() - used, y, 1.);
+    } else if s.queue.visible() {
+        let progress = s
+            .export_progress
+            .as_ref()
+            .map_or(1., |p| p.fraction.clamp(0., 1.));
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                dots.left_bottom() - vec2(0., 2.),
+                vec2(dots.width() * progress, 2.),
+            ),
+            0.,
+            if s.queue.error.is_some() {
+                DANGER_RED
+            } else {
+                ACCENT
+            },
+        );
+    }
+
+    // Zoom reset chip whenever timeline is zoomed
+    if let Some((lo, hi)) = s.cuts.viewport
+        && let Some(idx) = &s.current_index
+        && r.width() >= 520.
+    {
+        let total = idx.len().saturating_sub(1).max(1) as f32;
+        let zoom = (total / (hi - lo).max(1.0)).clamp(1.1, 999.0);
+        let lbl = format!("{zoom:.1}×  RESET");
+        let (cw, resp) = status_chip(
+            ui,
+            s,
+            pos2(r.right() - used, y),
+            Chip {
+                id: "trim_zoom_chip",
+                label: &lbl,
+                tip: "RESET FULL TIMELINE",
+                accent: true,
+                alpha: 1.0,
+            },
+        );
+        if resp.clicked() {
+            s.cuts.viewport = None;
+        }
+        used += cw;
+    }
+
+    // Compact Undo / Redo icon buttons on wider windows
+    if r.width() >= 680. && (s.can_undo_trim() || s.can_redo_trim()) {
+        let redo_rect = Rect::from_center_size(pos2(r.right() - used - 12., y), vec2(24., 22.));
+        let undo_rect = Rect::from_center_size(pos2(redo_rect.left() - 14., y), vec2(24., 22.));
+        let can_redo = s.can_redo_trim();
+        let can_undo = s.can_undo_trim();
+        let rr = flat_icon_btn(
+            ui,
+            redo_rect,
+            "trim_redo_btn",
+            if can_redo { 1.0 } else { 0.35 },
+            false,
+            |p, c, col| icons::paint_undo_redo(p, c, 14.0, true, col),
+        );
+        artcraft_hover_tip(s, ui.ctx(), &rr, "trim_redo_btn", "REDO TRIM");
+        if can_redo && rr.clicked() {
+            s.undo_trim(true);
+        }
+        let ur = flat_icon_btn(
+            ui,
+            undo_rect,
+            "trim_undo_btn",
+            if can_undo { 1.0 } else { 0.35 },
+            false,
+            |p, c, col| icons::paint_undo_redo(p, c, 14.0, false, col),
+        );
+        artcraft_hover_tip(s, ui.ctx(), &ur, "trim_undo_btn", "UNDO TRIM");
+        if can_undo && ur.clicked() {
+            s.undo_trim(false);
+        }
+        used += 56.0;
+    }
+
+    used
+}
+
+pub(super) fn thumbnail(
+    ui: &egui::Ui,
+    s: &mut AppState,
+    x: f32,
+    bottom: f32,
+    secs: f64,
+    alpha: f32,
+    mark: Option<&str>,
+) {
+    let ctx = ui.ctx();
+    let texture = s.preview(ctx, secs);
+    let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("thumbnail")));
+    let title = s
+        .snapshot
+        .chapters
+        .iter()
+        .rev()
+        .find(|c| c.start_secs <= secs)
+        .map(|c| c.title.as_str());
+    let time = if let Some(mark) = mark {
+        format!(
+            "{mark}  {}",
+            format_micros_hms_ms((secs * 1e6).round() as i64)
+        )
+    } else {
+        format_secs_compact(secs)
+    };
+    let screen = ctx.screen_rect();
+    let w = 176.;
+    let text_h = if title.is_some() { 44. } else { 24. };
+    let image_h = if s.is_audio_only() {
+        0.
+    } else {
+        (bottom - text_h - 16.).clamp(0., 100.)
+    };
+    let h = text_h + image_h;
+    let center = x.clamp(w / 2. + 8., screen.right() - w / 2. - 8.);
+    let r = Rect::from_min_size(
+        pos2(center - w / 2., bottom - h + (1. - alpha) * 3.),
+        vec2(w, h),
+    );
+    p.rect_filled(r, 0., with_alpha(BG_RAISED, alpha));
+    p.rect_stroke(
+        r,
+        0.,
+        Stroke::new(1., with_alpha(LINE_STRONG, alpha)),
+        StrokeKind::Inside,
+    );
+    if let Some(tex) = texture
+        && image_h > 10.
+    {
+        let img = tex.size_vec2();
+        let size = img * ((image_h - 4.) / img.y).min((w - 8.) / img.x);
+        let rect = Rect::from_center_size(pos2(center, r.top() + 4. + (image_h - 4.) / 2.), size);
+        p.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            with_alpha(Color32::WHITE, alpha),
+        );
+        if s.previews.placeholder && image_h > 32. {
+            let badge = Rect::from_min_size(rect.min + vec2(3., 3.), vec2(58., 16.));
+            p.rect_filled(badge, 0., with_alpha(Color32::BLACK, alpha * 0.82));
+            p.text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                "KEYFRAME",
+                mono(T_MICRO),
+                with_alpha(Color32::WHITE, alpha),
+            );
+        }
+    } else if image_h > 32. {
+        let middle = pos2(center, r.top() + image_h / 2.);
+        if s.previews.unavailable {
+            p.text(
+                middle,
+                Align2::CENTER_CENTER,
+                "FRAME UNAVAILABLE",
+                mono(T_MICRO),
+                with_alpha(INK_MUTED, alpha),
+            );
+        } else {
+            // Keep the thumbnail footprint fixed while a new frame decodes.
+            for dx in [-6., 0., 6.] {
+                p.rect_filled(
+                    Rect::from_center_size(middle + vec2(dx, 0.), vec2(2., 2.)),
+                    0.,
+                    with_alpha(INK_MUTED, alpha),
+                );
+            }
+        }
+    }
+    let text = r.top() + image_h + 12.;
+    p.text(
+        pos2(center, text),
+        Align2::CENTER_CENTER,
+        time,
+        mono(T_LABEL),
+        with_alpha(INK_PRIMARY, alpha),
+    );
+    if let Some(t) = title {
+        let clip = r.shrink(6.);
+        let upper = t.to_uppercase();
+        let galley = playback_title(&p, &upper, w - 16.);
+        p.with_clip_rect(clip).galley_with_override_text_color(
+            pos2(center - galley.size().x * 0.5, text + 11.),
+            galley,
+            with_alpha(INK_MUTED, alpha),
+        );
+    }
+}
+
+pub(super) fn compact(ctx: &egui::Context, s: &mut AppState, screen: Rect) -> bool {
+    let a = s.hud_alpha;
+    let r = Rect::from_center_size(
+        pos2(screen.center().x, screen.bottom() - 28. + (1. - a) * 6.),
+        vec2(156., 36.),
+    );
+    egui::Area::new(Id::new("compact"))
+        .fixed_pos(r.min)
+        .order(Order::Middle)
+        .show(ctx, |ui| {
+            ui.multiply_opacity(a);
+            ui.painter().rect_filled(r, 0., BG_RAISED);
+            ui.painter()
+                .rect_stroke(r, 0., Stroke::new(1., LINE_STRONG), StrokeKind::Inside);
+            let play = Rect::from_min_size(r.min + vec2(4., 4.), vec2(32., 28.));
+            let playing = s.snapshot.state == PlaybackState::Playing;
+            let p_resp = flat_icon_btn(ui, play, "mini_play", 1., false, |p, c, col| {
+                if playing {
+                    icons::paint_pause(p, c, 14., col)
+                } else {
+                    icons::paint_play(p, c, 14., col)
+                }
+            });
+            artcraft_hover_tip(
+                s,
+                ctx,
+                &p_resp,
+                "osc_play",
+                if playing { "PAUSE" } else { "PLAY" },
+            );
+            if p_resp.clicked() {
+                s.toggle_play_pause()
+            }
+            let m_resp = flat_icon_btn(
+                ui,
+                play.translate(vec2(36., 0.)),
+                "mini_mute",
+                1.,
+                false,
+                |p, c, col| {
+                    icons::paint_volume(p, c, 16., s.snapshot.muted, s.volume_percent(), col)
+                },
+            );
+            artcraft_hover_tip(
+                s,
+                ctx,
+                &m_resp,
+                "osc_mute",
+                if s.snapshot.muted { "UNMUTE" } else { "MUTE" },
+            );
+            if m_resp.clicked() {
+                s.send_cmd(PlaybackCommand::SetMute(!s.snapshot.muted))
+            }
+            let ret_resp = artcraft_secondary_btn_at(
+                ui,
+                Rect::from_min_size(r.min + vec2(76., 4.), vec2(76., 28.)),
+                "mini_return",
+                "RETURN",
+                true,
+            );
+            artcraft_hover_tip(s, ctx, &ret_resp, "pip", "RETURN TO PLAYER");
+            if ret_resp.clicked() {
+                s.player.compact = false;
+            }
+        });
+    ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| r.contains(p)))
+}

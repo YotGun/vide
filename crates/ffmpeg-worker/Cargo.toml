@@ -12,3 +12,4 @@ media-index.workspace = true
 crossbeam-channel.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tempfile = "3.27"

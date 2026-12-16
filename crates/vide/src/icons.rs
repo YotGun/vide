@@ -398,6 +398,103 @@ pub fn paint_app_icon(painter: &Painter, center: Pos2, side: f32) {
     );
 }
 
+pub fn paint_capture(p: &Painter, c: Pos2, color: Color32, checked: bool) {
+    let camera = &[
+        (1, 4, 14, 1),
+        (1, 5, 1, 8),
+        (14, 5, 1, 8),
+        (1, 13, 14, 1),
+        (5, 2, 6, 2),
+        (6, 7, 4, 1),
+        (5, 8, 1, 3),
+        (10, 8, 1, 3),
+        (6, 11, 4, 1),
+    ];
+    let tick = &[
+        (2, 8, 2, 2),
+        (4, 10, 2, 2),
+        (6, 12, 2, 2),
+        (8, 10, 2, 2),
+        (10, 8, 2, 2),
+        (12, 6, 2, 2),
+        (14, 4, 2, 2),
+    ];
+    paint_pixel_rects(p, c, 16., color, if checked { tick } else { camera });
+}
+
+pub fn paint_pip(p: &Painter, c: Pos2, color: Color32) {
+    paint_pixel_rects(
+        p,
+        c,
+        16.,
+        color,
+        &[
+            (0, 2, 16, 1),
+            (0, 13, 16, 1),
+            (0, 3, 1, 10),
+            (15, 3, 1, 10),
+            (7, 7, 6, 4),
+        ],
+    );
+}
+
+pub fn paint_more(p: &Painter, c: Pos2, color: Color32) {
+    paint_pixel_rects(
+        p,
+        c,
+        16.,
+        color,
+        &[(2, 7, 2, 2), (7, 7, 2, 2), (12, 7, 2, 2)],
+    );
+}
+
+/// Crisp 16x16 architectural pushpin icon for Always On Top.
+pub fn paint_pin(p: &Painter, c: Pos2, size: f32, pinned: bool, color: Color32) {
+    const UNPINNED: &[(u8, u8, u8, u8)] = &[
+        (5, 2, 6, 1),
+        (6, 3, 1, 4),
+        (9, 3, 1, 4),
+        (4, 7, 8, 2),
+        (7, 9, 2, 5),
+    ];
+    const PINNED: &[(u8, u8, u8, u8)] = &[(5, 2, 6, 5), (4, 7, 8, 2), (7, 9, 2, 5)];
+    paint_pixel_rects(p, c, size, color, if pinned { PINNED } else { UNPINNED });
+}
+
+/// Crisp downward chevron for dropdown triggers (`1 / 12 ▾`, chapters, camera split).
+pub fn paint_chevron_down(p: &Painter, c: Pos2, size: f32, stroke_w: f32, color: Color32) {
+    let dx = size * 0.44;
+    let dy = size * 0.25;
+    let stroke = Stroke::new(stroke_w, color);
+    let left = pos2(c.x - dx, c.y - dy);
+    let mid = pos2(c.x, c.y + dy);
+    let right = pos2(c.x + dx, c.y - dy);
+    p.add(Shape::line(vec![left, mid, right], stroke));
+}
+
+/// Crisp 16x16 undo/redo icon for Trim mode.
+pub fn paint_undo_redo(p: &Painter, c: Pos2, size: f32, redo: bool, color: Color32) {
+    const UNDO: &[(u8, u8, u8, u8)] = &[
+        (4, 3, 2, 1),
+        (3, 4, 2, 1),
+        (2, 5, 9, 2),
+        (3, 7, 2, 1),
+        (4, 8, 2, 1),
+        (11, 6, 2, 5),
+        (5, 11, 7, 2),
+    ];
+    const REDO: &[(u8, u8, u8, u8)] = &[
+        (10, 3, 2, 1),
+        (11, 4, 2, 1),
+        (5, 5, 9, 2),
+        (11, 7, 2, 1),
+        (10, 8, 2, 1),
+        (3, 6, 2, 5),
+        (4, 11, 7, 2),
+    ];
+    paint_pixel_rects(p, c, size, color, if redo { REDO } else { UNDO });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

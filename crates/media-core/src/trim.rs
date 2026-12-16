@@ -43,12 +43,63 @@ pub enum ExportMode {
     Gif,
 }
 
-/// User-facing export selector: Native or GIF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Preset {
+    High,
+    #[default]
+    Medium,
+    Low,
+    Target,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSettings {
+    pub preset: Preset,
+    /// Zero keeps all source frames. Otherwise this is an upper bound.
+    pub fps: u32,
+    /// Short edge in display orientation. Zero keeps source dimensions.
+    pub resolution: u32,
+    /// Decimal kilobytes, so a 10 MB upload limit means exactly 10,000,000 bytes.
+    pub target_kb: u32,
+}
+
+impl Default for CustomSettings {
+    fn default() -> Self {
+        Self {
+            preset: Preset::Medium,
+            fps: 0,
+            resolution: 0,
+            target_kb: 10_000,
+        }
+    }
+}
+
+impl CustomSettings {
+    pub fn limit(self) -> Option<u64> {
+        (self.preset == Preset::Target).then_some(u64::from(self.target_kb) * 1000)
+    }
+
+    pub fn dimensions(self, v: &crate::VideoStreamInfo) -> (u32, u32) {
+        let (w, h) = if v.rotation.rem_euclid(180) == 90 {
+            (v.height, v.width)
+        } else {
+            (v.width, v.height)
+        };
+        let scale = if self.resolution == 0 {
+            1.0
+        } else {
+            (self.resolution as f64 / w.min(h).max(1) as f64).min(1.0)
+        };
+        let even = |x| ((x as f64 * scale).round() as u32 & !1).max(2);
+        (even(w), even(h))
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RequestedExportMode {
     /// Exact frame cut. Stream-copy, smart-render, or a full constant-quality re-encode.
     #[default]
     Native,
+    Custom(CustomSettings),
     /// Palette-optimized animated GIF.
     Gif,
 }

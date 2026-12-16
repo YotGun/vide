@@ -267,6 +267,119 @@ fn selecting_audio_track_updates_snapshot_on_first_call() {
         assert!(confirmed, "mpv did not confirm audio track {target_id}");
     }
 
+    let subtitles = tmp_video.with_extension("srt");
+    std::fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:01,500\nSample\n").unwrap();
+    for cmd in [
+        PlaybackCommand::SetSubtitles {
+            languages: "en,fr".into(),
+            size: 55,
+            position: 80,
+            outline: 3,
+            background: true,
+        },
+        PlaybackCommand::AddExternalSubtitle(subtitles.clone()),
+        PlaybackCommand::SetAudioDelay(0.25),
+        PlaybackCommand::SetSubtitleDelay(-0.5),
+        PlaybackCommand::SetRate(2.0),
+        PlaybackCommand::SetRotation(90),
+        PlaybackCommand::SetRotation(0),
+        PlaybackCommand::SetRepeat(Some((0.25, 1.25))),
+        PlaybackCommand::SetRepeat(None),
+        PlaybackCommand::SetBoost(true),
+        PlaybackCommand::SetVolume(180.),
+    ] {
+        backend.send(cmd).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !backend
+        .snapshot()
+        .tracks
+        .iter()
+        .any(|t| t.kind == TrackKind::Subtitle && t.selected)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "external subtitle was not selected"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let snap = backend.snapshot();
+    assert_eq!(snap.volume, 180.);
+    assert_eq!(snap.rate, 2.);
+    assert_eq!(snap.audio_delay, 0.25);
+    assert_eq!(snap.subtitle_delay, -0.5);
+    backend.send(PlaybackCommand::SetBoost(false)).unwrap();
     drop(backend);
+    let _ = std::fs::remove_file(subtitles);
     let _ = std::fs::remove_file(&tmp_video);
+}
+
+#[test]
+fn preview_seeks_to_keyframe_then_exact_picture() {
+    let Some((mpv, ffmpeg)) = runtime_tools() else {
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("vide-preview-render-{}.mp4", std::process::id()));
+    let ok = Command::new(ffmpeg)
+        .args([
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            concat!(
+                "color=red:s=320x180:r=30:d=1[red];",
+                "color=blue:s=320x180:r=30:d=1[blue];",
+                "[red][blue]concat=n=2:v=1:a=0"
+            ),
+            "-c:v",
+            "libx264",
+            "-g",
+            "60",
+            "-sc_threshold",
+            "0",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let start = Instant::now();
+    let decoder = playback_mpv::PreviewDecoder::open(&mpv, &path).unwrap();
+    eprintln!("open {:?}", start.elapsed());
+    // A superseded exact seek may still be decoding. Its restart must not
+    // complete the next keyframe seek or report the superseded image.
+    for target in [0.3, 1.6, 0.4, 1.2] {
+        assert!(
+            decoder
+                .seek_while(target, true, || false)
+                .unwrap()
+                .is_none()
+        );
+    }
+    for (target, exact, expected) in [
+        (1.6, false, 0.),
+        (1.6, true, 1.6),
+        (0.3, true, 0.3),
+        (1.2, true, 1.2),
+    ] {
+        let t = Instant::now();
+        let img = decoder.seek(target, exact).unwrap();
+        let middle = (img.size[1] / 2 * img.size[0] + img.size[0] / 2) * 3;
+        let px = &img.rgb[middle..middle + 3];
+        eprintln!(
+            "seek {target} exact {exact} pts {} pixel {px:?} {:?}",
+            img.position,
+            t.elapsed()
+        );
+        assert!((img.position - expected).abs() < 0.001);
+        assert!(if expected < 1. {
+            px[0] > 200 && px[2] < 50
+        } else {
+            px[0] < 50 && px[2] > 200
+        });
+    }
+    drop(decoder);
+    std::fs::remove_file(path).unwrap();
 }

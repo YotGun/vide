@@ -99,7 +99,31 @@ pub struct SubtitleStreamInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamDetails {
+    pub index: usize,
+    pub kind: TrackKind,
+    pub demux_id: Option<i64>,
+    pub codec: String,
+    pub profile: Option<String>,
+    pub bitrate: Option<u64>,
+    pub resolution: Option<(u32, u32)>,
+    pub fps: Option<f64>,
+    pub pixel_aspect: Option<String>,
+    pub pixel_format: Option<String>,
+    pub channels: Option<u32>,
+    pub layout: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub title: Option<String>,
+    pub language: Option<String>,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub cover: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaProbeInfo {
+    #[serde(default)]
+    pub streams: Vec<StreamDetails>,
     pub format_name: String,
     pub duration_us: Option<i64>,
     pub start_time_us: Option<i64>,
@@ -121,6 +145,12 @@ pub enum TrackKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackInfo {
+    #[serde(default)]
+    pub ff_index: Option<usize>,
+    #[serde(default)]
+    pub demux_id: Option<i64>,
+    #[serde(default)]
+    pub external: bool,
     pub id: i64,
     pub kind: TrackKind,
     pub title: Option<String>,

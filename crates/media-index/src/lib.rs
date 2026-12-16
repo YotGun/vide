@@ -33,6 +33,64 @@ fn configure_cmd(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
+fn run_cmd_cancellable(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+) -> Result<std::process::Output, IndexError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(IndexError::Cancelled);
+    }
+    let mut child = cmd.spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut err, &mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 256 * 1024 {
+                    let take = n.min(256 * 1024 - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            buf
+        })
+    });
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(IndexError::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Err(IndexError::Cancelled);
+    }
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Sanitize a path passed to `-i` so it can never be mistaken for an option (Section 12).
 pub fn safe_input_arg(path: &Path) -> std::ffi::OsString {
     let s = path.as_os_str();
@@ -244,6 +302,15 @@ pub fn build_frame_index_ffprobe(
 
 /// Probe container and stream metadata via `ffprobe -of json`.
 pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, IndexError> {
+    probe_media_cancellable(ffprobe_path, input, &AtomicBool::new(false))
+}
+
+/// Probe container and stream metadata via `ffprobe -of json`, aborting promptly on `cancel`.
+pub fn probe_media_cancellable(
+    ffprobe_path: &Path,
+    input: &Path,
+    cancel: &AtomicBool,
+) -> Result<MediaProbeInfo, IndexError> {
     let mut cmd = Command::new(ffprobe_path);
     configure_cmd(&mut cmd);
     cmd.args([
@@ -260,7 +327,7 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    let output = cmd.output()?;
+    let output = run_cmd_cancellable(&mut cmd, cancel)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(IndexError::ProbeFailed(stderr.trim().to_string()));
@@ -300,6 +367,7 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
     let mut data_streams = Vec::new();
     let mut is_vfr = false;
 
+    let mut streams = vec![];
     for s in raw.streams.unwrap_or_default() {
         let codec_type = s.codec_type.as_deref().unwrap_or("");
         let codec_name = s.codec_name.clone().unwrap_or_else(|| "unknown".into());
@@ -308,6 +376,45 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
         let language = s.tags.as_ref().and_then(|t| t.language.clone());
         let title = s.tags.as_ref().and_then(|t| t.title.clone());
 
+        // Retain all playable streams for diagnostics, including alternate video tracks.
+        use media_core::TrackKind;
+        let kind = match codec_type {
+            "video" => Some(TrackKind::Video),
+            "audio" => Some(TrackKind::Audio),
+            "subtitle" => Some(TrackKind::Subtitle),
+            _ => None,
+        };
+        if let (Some(kind), Some(index)) = (kind, s.index) {
+            let fps = [s.avg_frame_rate.as_deref(), s.r_frame_rate.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter_map(Rational::parse_str)
+                .find(|r| r.num > 0 && r.den > 0)
+                .map(|r| r.as_f64());
+            streams.push(media_core::media::StreamDetails {
+                index,
+                kind,
+                demux_id: s.id.as_deref().and_then(|id| match id.strip_prefix("0x") {
+                    Some(hex) => i64::from_str_radix(hex, 16).ok(),
+                    None => id.parse().ok(),
+                }),
+                codec: s.codec_long_name.unwrap_or_else(|| codec_name.clone()),
+                profile: s.profile.clone(),
+                bitrate: s.bit_rate.as_deref().and_then(|v| v.parse().ok()),
+                resolution: s.width.zip(s.height),
+                fps,
+                pixel_aspect: s.sample_aspect_ratio.clone(),
+                pixel_format: s.pix_fmt.clone(),
+                channels: s.channels,
+                layout: s.channel_layout.clone(),
+                sample_rate: s.sample_rate.as_deref().and_then(|v| v.parse().ok()),
+                title: title.clone(),
+                language: language.clone(),
+                is_default,
+                is_forced,
+                cover: s.disposition.as_ref().and_then(|d| d.attached_pic) == Some(1),
+            });
+        }
         match codec_type {
             "video" if video.is_none() => {
                 // Skip attached cover art pictures (mjpeg/png with attached_pic disposition)
@@ -363,7 +470,7 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
                 let mut hdr10 = hdr10_from_side_data(side);
                 if is_pq && hdr10.is_none() {
                     // HEVC usually carries it in SEI messages: read the first frame's side data.
-                    hdr10 = probe_first_frame_hdr10(ffprobe_path, input);
+                    hdr10 = probe_first_frame_hdr10(ffprobe_path, input, cancel)?;
                 }
                 video = Some(VideoStreamInfo {
                     index: s.index.unwrap_or(0),
@@ -424,6 +531,7 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
     }
 
     Ok(MediaProbeInfo {
+        streams,
         format_name,
         duration_us,
         start_time_us,
@@ -438,6 +546,18 @@ pub fn probe_media(ffprobe_path: &Path, input: &Path) -> Result<MediaProbeInfo, 
 
 /// Count video packets in a file (used for Section 6.7 post-export verification).
 pub fn count_video_packets(ffprobe_path: &Path, input: &Path) -> Result<usize, IndexError> {
+    count_video_packets_cancellable(ffprobe_path, input, &AtomicBool::new(false))
+}
+
+/// Count video packets in a file, killing `ffprobe` promptly if `cancel` is set.
+pub fn count_video_packets_cancellable(
+    ffprobe_path: &Path,
+    input: &Path,
+    cancel: &AtomicBool,
+) -> Result<usize, IndexError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(IndexError::Cancelled);
+    }
     let mut cmd = Command::new(ffprobe_path);
     configure_cmd(&mut cmd);
     cmd.args([
@@ -456,16 +576,65 @@ pub fn count_video_packets(ffprobe_path: &Path, input: &Path) -> Result<usize, I
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    let output = cmd.output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| IndexError::ProbeFailed("missing stdout pipe".into()))?;
+    let stderr = child.stderr.take();
+    let count_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        let mut count = 0usize;
+        while let Ok(n) = reader.read_until(b'\n', &mut line) {
+            if n == 0 {
+                break;
+            }
+            if !line.iter().all(|b| b.is_ascii_whitespace()) {
+                count += 1;
+            }
+            line.clear();
+        }
+        count
+    });
+    let stderr_handle = stderr.map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut err, &mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 64 * 1024 {
+                    let take = n.min(64 * 1024 - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            buf
+        })
+    });
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(IndexError::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Err(IndexError::Cancelled);
+    }
+    let count = count_handle.join().unwrap_or(0);
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(IndexError::ProbeFailed(stderr.trim().to_string()));
     }
-    let count = output
-        .stdout
-        .split(|&b| b == b'\n')
-        .filter(|line| !line.iter().all(|b| b.is_ascii_whitespace()))
-        .count();
     Ok(count)
 }
 
@@ -485,6 +654,8 @@ struct RawFormat {
 
 #[derive(Deserialize)]
 struct RawStream {
+    id: Option<String>,
+    codec_long_name: Option<String>,
     index: Option<usize>,
     codec_type: Option<String>,
     codec_name: Option<String>,
@@ -622,33 +793,45 @@ struct RawFrame {
     side_data_list: Option<Vec<RawSideData>>,
 }
 
-fn probe_first_frame_hdr10(ffprobe_path: &Path, input: &Path) -> Option<Hdr10Metadata> {
+fn probe_first_frame_hdr10(
+    ffprobe_path: &Path,
+    input: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<Hdr10Metadata>, IndexError> {
     let mut cmd = Command::new(ffprobe_path);
     configure_cmd(&mut cmd);
-    let out = cmd
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-read_intervals",
-            "%+#1",
-            "-show_frames",
-            "-show_entries",
-            "frame=side_data_list",
-            "-of",
-            "json",
-            "-i",
-        ])
-        .arg(safe_input_arg(input))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let raw: RawFrames = serde_json::from_slice(&out.stdout).ok()?;
-    let frame = raw.frames?.into_iter().next()?;
-    hdr10_from_side_data(frame.side_data_list.as_deref().unwrap_or(&[]))
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-read_intervals",
+        "%+#1",
+        "-show_frames",
+        "-show_entries",
+        "frame=side_data_list",
+        "-of",
+        "json",
+        "-i",
+    ])
+    .arg(safe_input_arg(input))
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let out = match run_cmd_cancellable(&mut cmd, cancel) {
+        Ok(out) => out,
+        Err(IndexError::Cancelled) => return Err(IndexError::Cancelled),
+        Err(_) => return Ok(None),
+    };
+    let Ok(raw) = serde_json::from_slice::<RawFrames>(&out.stdout) else {
+        return Ok(None);
+    };
+    let Some(frame) = raw.frames.and_then(|f| f.into_iter().next()) else {
+        return Ok(None);
+    };
+    Ok(hdr10_from_side_data(
+        frame.side_data_list.as_deref().unwrap_or(&[]),
+    ))
 }
 
 #[cfg(test)]

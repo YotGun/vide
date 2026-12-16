@@ -13,10 +13,12 @@ use media_core::{FileFingerprint, FrameIndex};
 use media_library::{AppSettings, MediaLibrary, SavedPlaybackPosition, SavedWindowPlacement};
 
 enum Job {
+    Cuts(PathBuf, FileFingerprint, media_library::Cuts),
+    Peaks(PathBuf, FileFingerprint, Vec<u8>),
     Recent(PathBuf),
     ClearRecent,
     Position(PathBuf, SavedPlaybackPosition),
-    Settings(AppSettings),
+    Settings(Box<AppSettings>),
     WindowPlacement(SavedWindowPlacement),
     Encoders(Vec<String>),
     FrameIndex(PathBuf, FileFingerprint, Box<FrameIndex>),
@@ -64,6 +66,8 @@ impl Persist {
                         continue;
                     };
                     let res = match job {
+                        Job::Cuts(p, fp, cuts) => lib.save_clip_state(&p, fp, Some(&cuts), None),
+                        Job::Peaks(p, fp, data) => lib.save_clip_state(&p, fp, None, Some(&data)),
                         Job::Recent(p) => lib.record_recent(&p),
                         Job::ClearRecent => lib.clear_recent_files(),
                         Job::Position(p, pos) => lib.save_position(&p, &pos),
@@ -95,6 +99,12 @@ impl Persist {
         let _ = self.tx.send(job);
     }
 
+    pub fn save_cuts(&self, path: PathBuf, fp: FileFingerprint, cuts: media_library::Cuts) {
+        self.send(Job::Cuts(path, fp, cuts))
+    }
+    pub fn save_waveform(&self, path: PathBuf, fp: FileFingerprint, data: Vec<u8>) {
+        self.send(Job::Peaks(path, fp, data))
+    }
     pub fn record_recent(&self, path: PathBuf) {
         self.send(Job::Recent(path));
     }
@@ -108,7 +118,7 @@ impl Persist {
     }
 
     pub fn save_settings(&self, settings: AppSettings) {
-        self.send(Job::Settings(settings));
+        self.send(Job::Settings(Box::new(settings)));
     }
 
     pub fn save_window_placement(&self, placement: SavedWindowPlacement) {

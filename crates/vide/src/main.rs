@@ -3,10 +3,12 @@
 mod crashlog;
 mod fsutil;
 mod icons;
+mod input;
 mod persist;
 mod platform;
 mod single_instance;
 mod state;
+mod transport;
 mod ui;
 mod updater;
 
@@ -34,6 +36,7 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, Windo
 
 #[derive(Debug, Clone)]
 enum UserEvent {
+    Media(souvlaki::MediaControlEvent),
     MpvFrameReady,
     BgWake,
     ExternalOpen(Vec<PathBuf>),
@@ -197,7 +200,18 @@ enum FsPhase {
     FadeOut,
 }
 
+struct NormalWindow {
+    size: winit::dpi::PhysicalSize<u32>,
+    position: Option<winit::dpi::PhysicalPosition<i32>>,
+    fullscreen: bool,
+    maximized: bool,
+}
+
 struct VideApp {
+    normal_window: Option<NormalWindow>,
+    topmost: bool,
+    transport: transport::Session,
+    space_key: Option<KeyCode>,
     proxy: EventLoopProxy<UserEvent>,
     initial_paths: Vec<PathBuf>,
     state: AppState,
@@ -268,6 +282,10 @@ impl VideApp {
             proxy,
             initial_paths,
             state: AppState::new(wakeup),
+            transport: Default::default(),
+            normal_window: None,
+            topmost: false,
+            space_key: None,
             gl_rt: None,
             modifiers: ModifiersState::empty(),
             last_frame_time: Instant::now(),
@@ -505,7 +523,7 @@ impl VideApp {
         {
             let batch = std::mem::take(&mut self.dropped_batch);
             self.last_drop_time = None;
-            self.state.open_paths(batch);
+            self.state.open_dropped(batch);
         }
 
         self.state.poll();
@@ -513,6 +531,66 @@ impl VideApp {
         let Some(rt) = self.gl_rt.as_mut() else {
             return;
         };
+
+        self.transport.sync(&self.state, &rt.window, &self.proxy);
+        if !self.state.is_video_view_active() || self.state.is_audio_only() {
+            self.state.player.compact = false
+        }
+        let compact = self.state.player.compact;
+        let top = compact
+            || self.state.player.pinned
+            || (self.state.settings.preferences.pin_playing
+                && self.state.snapshot.state == PlaybackState::Playing);
+        if top != self.topmost {
+            rt.window.set_window_level(if top {
+                winit::window::WindowLevel::AlwaysOnTop
+            } else {
+                winit::window::WindowLevel::Normal
+            });
+            self.topmost = top;
+        }
+        if compact && self.normal_window.is_none() {
+            let fullscreen = platform::is_fullscreen(&rt.window);
+            let maximized = if fullscreen {
+                self.was_maximized_before_fs
+            } else {
+                rt.window.is_maximized()
+            };
+            if fullscreen {
+                platform::set_fullscreen(&rt.window, false)
+            }
+            if maximized {
+                rt.window.set_maximized(false)
+            }
+            self.normal_window = Some(NormalWindow {
+                size: rt.window.inner_size(),
+                position: rt.window.outer_position().ok(),
+                fullscreen,
+                maximized,
+            });
+            self.resize_anim = None;
+            rt.window
+                .set_min_inner_size(Some(LogicalSize::new(240., 135.)));
+            let ratio = self.state.snapshot.video_width.max(1) as f64
+                / self.state.snapshot.video_height.max(1) as f64;
+            let w = (360.0_f64.min(420. * ratio)).max(240.);
+            let _ = rt
+                .window
+                .request_inner_size(LogicalSize::new(w, (w / ratio).max(135.)));
+            self.maximized_dirty = true;
+        } else if !compact && let Some(saved) = self.normal_window.take() {
+            let _ = rt.window.request_inner_size(saved.size);
+            if let Some(pos) = saved.position {
+                rt.window.set_outer_position(pos)
+            }
+            if saved.maximized {
+                rt.window.set_maximized(true)
+            }
+            if saved.fullscreen {
+                self.state.req_toggle_fullscreen = true
+            }
+            self.maximized_dirty = true;
+        }
 
         // Advance cinema-grade fullscreen darken/reveal transition (fixes maximized -> fullscreen glitch!)
         if self.state.req_toggle_fullscreen {
@@ -708,7 +786,9 @@ impl VideApp {
             }
         }
 
-        if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
+        if let Some((vw, vh)) = self.state.pending_aspect_fit.take()
+            && !compact
+        {
             self.resize_anim = None;
             if !self.user_resized_window {
                 platform::apply_open_video_size(
@@ -847,13 +927,19 @@ impl VideApp {
             pointer_in_right_edge: false,
             video_clicked: false,
             video_double_clicked: false,
+            video_right_clicked: None,
             start_window_drag: false,
         };
         let full_output = rt.egui_ctx.run(raw_input, |ctx| {
             ui_out = ui::draw_ui(ctx, &mut self.state);
+            if let Some(text) = self.state.req_copy_diagnostics.take() {
+                ctx.copy_text(text);
+            }
         });
 
-        let desired_min = if !self.state.is_video_view_active() {
+        let desired_min = if compact {
+            (240u32, 135u32)
+        } else if !self.state.is_video_view_active() {
             (
                 540u32,
                 ui::landing_min_height(self.state.recent_files.len()),
@@ -878,17 +964,25 @@ impl VideApp {
             ui_out.pointer_in_right_edge,
         );
 
-        if ui_out.video_double_clicked {
+        if let Some(pos) = ui_out.video_right_clicked {
+            if !self.state.settings_open && !self.state.save_sheet_open {
+                self.state.open_context_menu(pos);
+            }
+        } else if ui_out.video_double_clicked {
             self.state.req_toggle_fullscreen = true;
         } else if ui_out.video_clicked {
-            self.state.toggle_ui_visibility();
+            if self.state.settings.preferences.click_pause
+                && !self.state.settings_open
+                && self.state.active_popover == ActivePopover::None
+                && !self.state.delete_confirm_open
+            {
+                self.state.toggle_play_pause()
+            } else {
+                self.state.toggle_ui_visibility();
+            }
         }
         if ui_out.start_window_drag {
             self.state.req_drag_window = true;
-        }
-
-        if let Some(diag_text) = self.state.req_copy_diagnostics.take() {
-            rt.egui_ctx.copy_text(diag_text);
         }
 
         self.egui_repaint_after = full_output
@@ -963,172 +1057,6 @@ impl VideApp {
         }
     }
 
-    fn handle_keyboard(&mut self, key: Key, physical: PhysicalKey) {
-        if let Some(rt) = &self.gl_rt
-            && rt.egui_ctx.wants_keyboard_input()
-        {
-            if key == Key::Named(NamedKey::Escape) {
-                if self.state.editing_title {
-                    self.state.cancel_title_edit();
-                } else if !self.state.export_running {
-                    self.state.save_sheet_open = false;
-                }
-            }
-            return;
-        }
-
-        if self.state.save_sheet_open {
-            if physical == PhysicalKey::Code(KeyCode::Escape) && !self.state.export_running {
-                self.state.save_sheet_open = false;
-            }
-            return;
-        }
-
-        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
-        let shift = self.modifiers.shift_key();
-        let alt = self.modifiers.alt_key();
-
-        if ctrl {
-            match physical {
-                PhysicalKey::Code(KeyCode::KeyO) => {
-                    self.state.open_file_dialog();
-                    return;
-                }
-                PhysicalKey::Code(KeyCode::KeyE) => {
-                    self.state.open_save_sheet();
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        if alt
-            && !ctrl
-            && !shift
-            && self.state.is_video_view_active()
-            && !self.state.is_audio_only()
-        {
-            let zoom = match physical {
-                PhysicalKey::Code(KeyCode::Backquote) => Some(platform::WindowZoom::Percent(0.25)),
-                PhysicalKey::Code(KeyCode::Digit1) => Some(platform::WindowZoom::Percent(0.5)),
-                PhysicalKey::Code(KeyCode::Digit2) => Some(platform::WindowZoom::Percent(1.0)),
-                PhysicalKey::Code(KeyCode::Digit3) => Some(platform::WindowZoom::Percent(2.0)),
-                PhysicalKey::Code(KeyCode::Digit4) => Some(platform::WindowZoom::AutoFit),
-                _ => None,
-            };
-            if let Some(zoom) = zoom {
-                self.pending_window_zoom = Some(zoom);
-                return;
-            }
-        }
-
-        match physical {
-            PhysicalKey::Code(KeyCode::Space) | PhysicalKey::Code(KeyCode::MediaPlayPause) => {
-                self.state.toggle_play_pause();
-            }
-            PhysicalKey::Code(KeyCode::ArrowLeft) => {
-                if self.state.trim_mode && self.state.snapshot.state != PlaybackState::Playing {
-                    self.state.step_frame(StepDirection::Backward);
-                } else {
-                    let base = self.state.settings.skip_interval_secs.max(1);
-                    let secs = if shift { 30.max(base * 2) } else { base };
-                    self.state.send_cmd(PlaybackCommand::SeekRelative {
-                        delta_secs: -(secs as f64),
-                        mode: SeekMode::Accurate,
-                    });
-                    self.state.poke_hud();
-                }
-            }
-            PhysicalKey::Code(KeyCode::ArrowRight) => {
-                if self.state.trim_mode && self.state.snapshot.state != PlaybackState::Playing {
-                    self.state.step_frame(StepDirection::Forward);
-                } else {
-                    let base = self.state.settings.skip_interval_secs.max(1);
-                    let secs = if shift { 30.max(base * 2) } else { base };
-                    self.state.send_cmd(PlaybackCommand::SeekRelative {
-                        delta_secs: secs as f64,
-                        mode: SeekMode::Accurate,
-                    });
-                    self.state.poke_hud();
-                }
-            }
-            PhysicalKey::Code(KeyCode::Comma) => {
-                self.state.step_frame(StepDirection::Backward);
-                self.state.poke_hud();
-            }
-            PhysicalKey::Code(KeyCode::Period) => {
-                self.state.step_frame(StepDirection::Forward);
-                self.state.poke_hud();
-            }
-            PhysicalKey::Code(KeyCode::ArrowUp) => {
-                self.state.adjust_volume(5.0);
-            }
-            PhysicalKey::Code(KeyCode::ArrowDown) => {
-                self.state.adjust_volume(-5.0);
-            }
-            PhysicalKey::Code(KeyCode::KeyM) => {
-                let next = !self.state.snapshot.muted;
-                self.state.send_cmd(PlaybackCommand::SetMute(next));
-                self.state.poke_hud();
-            }
-            PhysicalKey::Code(KeyCode::KeyF) => {
-                self.state.req_toggle_fullscreen = true;
-            }
-            PhysicalKey::Code(KeyCode::KeyV) => {
-                self.state.toggle_subtitles();
-            }
-            PhysicalKey::Code(KeyCode::KeyL) => {
-                self.state.toggle_loop();
-            }
-            PhysicalKey::Code(KeyCode::KeyA) => {
-                self.state.cycle_fit_mode();
-            }
-            PhysicalKey::Code(KeyCode::KeyT) => {
-                self.state.toggle_trim_mode();
-            }
-            PhysicalKey::Code(KeyCode::KeyI) => {
-                if !self.state.trim_mode {
-                    self.state.toggle_trim_mode();
-                }
-                self.state.set_trim_in_to_current();
-            }
-            PhysicalKey::Code(KeyCode::KeyO) => {
-                if !self.state.trim_mode {
-                    self.state.toggle_trim_mode();
-                }
-                self.state.set_trim_out_to_current();
-            }
-            PhysicalKey::Code(KeyCode::PageDown) | PhysicalKey::Code(KeyCode::MediaTrackNext) => {
-                self.state.navigate_next();
-            }
-            PhysicalKey::Code(KeyCode::PageUp) | PhysicalKey::Code(KeyCode::MediaTrackPrevious) => {
-                self.state.navigate_prev();
-            }
-            PhysicalKey::Code(KeyCode::Delete) if !self.state.trim_mode => {
-                self.state.request_delete_current();
-            }
-            PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter)
-                if self.state.delete_confirm_open =>
-            {
-                self.state.confirm_delete_current();
-            }
-            PhysicalKey::Code(KeyCode::Escape) => {
-                if self.state.delete_confirm_open {
-                    self.state.cancel_delete();
-                } else if self.state.save_sheet_open && !self.state.export_running {
-                    self.state.save_sheet_open = false;
-                } else if self.state.active_popover != ActivePopover::None {
-                    self.state.active_popover = ActivePopover::None;
-                } else if self.state.trim_mode {
-                    self.state.toggle_trim_mode();
-                } else if self.state.is_fullscreen {
-                    self.state.req_toggle_fullscreen = true;
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// True while the OS isn't drawing the window (minimized or occluded).
     fn window_hidden(&self) -> bool {
         self.occluded
@@ -1140,7 +1068,11 @@ impl VideApp {
 
     /// Record the current non-fullscreen window placement and debounce saving it to disk.
     fn capture_and_schedule_placement(&mut self) {
-        if !self.window_revealed || self.state.is_fullscreen || self.fs_phase != FsPhase::Idle {
+        if self.normal_window.is_some()
+            || !self.window_revealed
+            || self.state.is_fullscreen
+            || self.fs_phase != FsPhase::Idle
+        {
             return;
         }
         if let Some(rt) = &self.gl_rt
@@ -1157,6 +1089,7 @@ impl VideApp {
     fn flush_window_placement(&mut self, refresh: bool) {
         self.placement_save_at = None;
         if refresh
+            && self.normal_window.is_none()
             && self.window_revealed
             && !self.state.is_fullscreen
             && self.fs_phase == FsPhase::Idle
@@ -1179,6 +1112,9 @@ impl VideApp {
     }
 
     fn shutdown(&mut self) {
+        self.transport = Default::default();
+        self.state.stop_exports();
+        self.state.previews.reset();
         self.flush_window_placement(true);
         self.state.save_current_state_before_switch();
         // The resume position and settings must reach the disk before the process exits.
@@ -1211,6 +1147,11 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 if let Some(rt) = &self.gl_rt {
                     platform::bring_to_foreground(&rt.window);
                     rt.window.request_redraw();
+                }
+            }
+            UserEvent::Media(event) => {
+                if let Some(rt) = &self.gl_rt {
+                    self.transport.handle(event, &mut self.state, &rt.window)
                 }
             }
             UserEvent::MpvFrameReady => {
@@ -1359,6 +1300,40 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     rt.window.request_redraw();
                 }
             }
+            WindowEvent::Focused(false) => {
+                self.space_key = None;
+                self.state.release_space(false);
+                self.modifiers = ModifiersState::empty();
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Released
+                    && self
+                        .space_key
+                        .is_some_and(|k| event.physical_key == PhysicalKey::Code(k)) =>
+            {
+                self.space_key = None;
+                self.state.release_space(true);
+                if let Some(rt) = &self.gl_rt {
+                    rt.window.request_redraw()
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Back | MouseButton::Forward,
+                ..
+            } if !self.state.save_sheet_open => {
+                if matches!(
+                    event,
+                    WindowEvent::MouseInput {
+                        button: MouseButton::Back,
+                        ..
+                    }
+                ) {
+                    self.state.navigate_prev()
+                } else {
+                    self.state.navigate_next()
+                }
+            }
             WindowEvent::Focused(true) => {
                 let _ = self.state.folder.refresh_on_focus();
             }
@@ -1368,20 +1343,73 @@ impl ApplicationHandler<UserEvent> for VideApp {
             WindowEvent::KeyboardInput { event: key_ev, .. }
                 if key_ev.state == ElementState::Pressed =>
             {
-                self.handle_keyboard(key_ev.logical_key, key_ev.physical_key);
+                self.handle_keyboard(key_ev.logical_key, key_ev.physical_key, key_ev.repeat);
                 if let Some(rt) = &self.gl_rt {
                     rt.window.request_redraw();
                 }
             }
             WindowEvent::MouseWheel { delta, .. }
-                if !consumed_by_egui && !self.state.save_sheet_open =>
+                if self.state.active_popover != ActivePopover::Info
+                    && self.state.active_popover != ActivePopover::ContextMenu
+                    && !self.state.save_sheet_open
+                    && !self.state.settings_open
+                    && self.state.settings_alpha <= 0.01
+                    && (!consumed_by_egui
+                        || (self.state.trim_mode
+                            && self.state.active_popover == ActivePopover::None
+                            && (self.modifiers.control_key()
+                                || self.modifiers.super_key()
+                                || self.modifiers.shift_key()))) =>
             {
                 let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y as f64,
-                    MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        if y == 0. && self.modifiers.shift_key() {
+                            x as f64
+                        } else {
+                            y as f64
+                        }
+                    }
+                    MouseScrollDelta::PixelDelta(p) => {
+                        if p.y == 0. && self.modifiers.shift_key() {
+                            p.x / 40.
+                        } else {
+                            p.y / 40.0
+                        }
+                    }
                 };
                 if dy.abs() > 0.01 {
-                    self.state.adjust_volume(dy * 5.0);
+                    if self.state.trim_mode
+                        && (self.modifiers.control_key()
+                            || self.modifiers.super_key()
+                            || self.modifiers.shift_key())
+                    {
+                        let cursor = self
+                            .gl_rt
+                            .as_ref()
+                            .and_then(|r| {
+                                r.egui_ctx.data(|d| {
+                                    d.get_temp::<egui::Rect>(egui::Id::new("osc_bar_rect"))
+                                })
+                            })
+                            .zip(self.state.last_pointer_pos)
+                            .map_or(0.5, |(bar, p)| {
+                                ((p.x - bar.left() - 18.) / (bar.width() - 36.)).clamp(0., 1.)
+                            });
+                        if self.modifiers.shift_key() {
+                            self.state.zoom_timeline(cursor, 1., -0.1 * dy as f32)
+                        } else {
+                            self.state
+                                .zoom_timeline(cursor, 1.25f32.powf(-dy as f32), 0.)
+                        }
+                    } else if self.state.settings.preferences.scroll_seek {
+                        let delta_secs = dy * self.state.settings.skip_interval_secs as f64;
+                        self.state.send_cmd(PlaybackCommand::SeekRelative {
+                            delta_secs,
+                            mode: SeekMode::Accurate,
+                        });
+                    } else {
+                        self.state.adjust_volume(dy * 5.0);
+                    }
                     if let Some(rt) = &self.gl_rt {
                         rt.window.request_redraw();
                     }
@@ -1394,7 +1422,20 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     rt.window.request_redraw();
                 }
             }
+            WindowEvent::HoveredFile(path) => {
+                self.state.on_file_hover(&path);
+                if let Some(rt) = &self.gl_rt {
+                    rt.window.request_redraw();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.state.drag_hover_kind = None;
+                if let Some(rt) = &self.gl_rt {
+                    rt.window.request_redraw();
+                }
+            }
             WindowEvent::DroppedFile(path) => {
+                self.state.drag_hover_kind = None;
                 self.dropped_batch.push(path);
                 self.last_drop_time = Some(Instant::now());
                 if let Some(rt) = &self.gl_rt {
@@ -1475,11 +1516,36 @@ impl ApplicationHandler<UserEvent> for VideApp {
             }
         }
 
-        // Hidden window: keep end-of-file handling and resume-position saves going without redraws.
-        if self.window_hidden() && self.state.snapshot.state == PlaybackState::Playing {
+        if self.state.settings.preferences.pause_minimized
+            && self.state.snapshot.state == PlaybackState::Playing
+            && rt.window.is_minimized() == Some(true)
+        {
+            self.state.send_cmd(PlaybackCommand::Pause);
+        }
+        // A minimized window may never receive a redraw. Base its deadlines
+        // on the current clock so a stale animation can't keep waking the loop.
+        if self.window_hidden() && self.window_revealed && self.dropped_batch.is_empty() {
             self.state.poll();
-            let d = Duration::from_secs(1);
-            wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
+            self.transport.sync(&self.state, &rt.window, &self.proxy);
+            let now = Instant::now();
+            let mut wake = placement_wait;
+            if self.state.snapshot.state == PlaybackState::Playing {
+                let cadence = if self.state.trim_mode {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_secs(1)
+                };
+                wake = Some(wake.map_or(cadence, |d| d.min(cadence)));
+            }
+            if let Some(at) = self.state.player.sleep {
+                let remaining = at.saturating_duration_since(now);
+                wake = Some(wake.map_or(remaining, |d| d.min(remaining)));
+            }
+            self.frames_continuous = false;
+            event_loop.set_control_flow(
+                wake.map_or(ControlFlow::Wait, |d| ControlFlow::WaitUntil(now + d)),
+            );
+            return;
         }
 
         if let Some(d) = placement_wait {

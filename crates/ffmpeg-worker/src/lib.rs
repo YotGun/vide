@@ -1,3 +1,5 @@
+mod custom;
+pub use custom::target_budget;
 pub mod discovery;
 pub mod encoders;
 pub mod executor;

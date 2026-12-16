@@ -1,6 +1,9 @@
 use crate::encoders::degrade_encoder;
 use crate::planner::{plan_export, plan_export_force_full};
-use crate::verify::{verify_export_basic, verify_export_frames};
+use crate::verify::{
+    verify_export_basic_cancellable, verify_export_frames_cancellable,
+    verify_shown_frame_count_cancellable,
+};
 use crossbeam_channel::Sender;
 use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportMode, ExportOptions, ExportPlan, FrameIndex,
@@ -13,7 +16,6 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 #[cfg(windows)]
@@ -25,6 +27,10 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub enum ExportError {
     #[error("refusing to overwrite source file")]
     WouldOverwriteSource,
+    #[error("Destination already exists. Choose a new name.")]
+    DestinationExists,
+    #[error("Size too small. Increase MB, reduce resolution or FPS, or shorten the clip.")]
+    TargetTooSmall,
     #[error("ffmpeg/ffprobe binary not found: {0}")]
     MissingTool(String),
     #[error("io error: {0}")]
@@ -52,33 +58,21 @@ pub struct ExportResult {
     pub fallback_note: Option<String>,
 }
 
-fn format_us_seconds(us: i64) -> String {
+pub(crate) fn format_us_seconds(us: i64) -> String {
     let us = us.max(0);
     let secs = us / 1_000_000;
     let rem = us % 1_000_000;
     format!("{secs}.{rem:06}")
 }
 
-fn temp_output_path(dest: &Path, container: &str) -> PathBuf {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let stem = dest
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "vide_export".to_string());
-    parent.join(format!(".{stem}.{ts}.tmp.{container}"))
-}
-
-fn temp_work_dir(dest: &Path) -> PathBuf {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    parent.join(format!(".vide_smart_{ts}"))
+// Stage each attempt in its own directory on the destination volume. This
+// also keeps temporary segments, palettes and partial clips out of the playlist.
+pub(crate) fn staging_dir(dest: &Path) -> std::io::Result<tempfile::TempDir> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    tempfile::Builder::new().prefix(".vide-").tempdir_in(parent)
 }
 
 /// Execute an export transaction with temp-file atomicity, verification, and Native fallback ladder.
@@ -100,6 +94,12 @@ pub fn execute_export(
         return Err(ExportError::WouldOverwriteSource);
     }
 
+    if options.output_path.try_exists()? {
+        return Err(ExportError::DestinationExists);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     let initial_plan = plan_export(
         selection,
         index,
@@ -110,13 +110,35 @@ pub fn execute_export(
         available_hw,
     );
 
+    if let RequestedExportMode::Custom(settings) = options.requested_mode {
+        return crate::custom::run(
+            ffmpeg_path,
+            ffprobe_path,
+            &selection.source_path,
+            &options.output_path,
+            &initial_plan,
+            index,
+            settings,
+            progress_tx,
+            cancel,
+        );
+    }
+
     // Smart render copies the middle from keyframe K1 to keyframe K2. In open-GOP H.264 the
     // keyframe flag also marks non-IDR I-frames whose neighbours reference the previous GOP;
     // copying from there gives an undecodable middle. Go straight to a full encode instead.
     if initial_plan.mode == ExportMode::Smart
-        && let Some(k) =
-            smart_open_gop_boundary(ffprobe_path, &selection.source_path, index, &initial_plan)
+        && let Some(k) = smart_open_gop_boundary(
+            ffprobe_path,
+            &selection.source_path,
+            index,
+            &initial_plan,
+            cancel,
+        )?
     {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ExportError::Cancelled);
+        }
         tracing::info!("keyframe {k} is not an IDR frame (open GOP); smart render skipped");
         let full_plan = plan_export_force_full(
             selection,
@@ -171,6 +193,7 @@ pub fn execute_export(
     match result {
         Ok(res) => Ok(res),
         Err(ExportError::Cancelled) => Err(ExportError::Cancelled),
+        Err(_) if cancel.load(Ordering::Acquire) => Err(ExportError::Cancelled),
         Err(first_err) => {
             if options.requested_mode == RequestedExportMode::Native
                 && matches!(initial_plan.mode, ExportMode::Copy | ExportMode::Smart)
@@ -225,39 +248,56 @@ fn smart_open_gop_boundary(
     source: &Path,
     index: &FrameIndex,
     plan: &ExportPlan,
-) -> Option<usize> {
+    cancel: &AtomicBool,
+) -> Result<Option<usize>, ExportError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     let is_h264 = plan
         .probe
         .as_ref()
         .and_then(|p| p.video.as_ref())
         .is_some_and(|v| v.codec_name == "h264");
     if !is_h264 {
-        return None;
+        return Ok(None);
     }
-    let copy = plan.segments.iter().find(|s| s.kind == SegmentKind::Copy)?;
+    let Some(copy) = plan.segments.iter().find(|s| s.kind == SegmentKind::Copy) else {
+        return Ok(None);
+    };
     let mut bounds = vec![copy.start_frame];
     if copy.end_frame_exclusive < index.len() {
         bounds.push(copy.end_frame_exclusive);
     }
-    bounds
-        .into_iter()
-        .find(|&k| h264_packet_is_idr(ffprobe, source, index, k) == Some(false))
+    for k in bounds {
+        if h264_packet_is_idr(ffprobe, source, index, k, cancel)? == Some(false) {
+            return Ok(Some(k));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the packet of frame `k` holds an IDR slice (NAL type 5), from its bytes.
 /// Reads two seconds of packets ending at the frame (seeks in MPEG-TS are inexact).
-fn h264_packet_is_idr(ffprobe: &Path, source: &Path, index: &FrameIndex, k: usize) -> Option<bool> {
-    let entry = index.get(k)?;
+fn h264_packet_is_idr(
+    ffprobe: &Path,
+    source: &Path,
+    index: &FrameIndex,
+    k: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<bool>, ExportError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
+    let Some(entry) = index.get(k) else {
+        return Ok(None);
+    };
     let tb = index.time_base;
     if tb.den == 0 {
-        return None;
+        return Ok(None);
     }
     let secs = entry.pts as f64 * tb.num as f64 / tb.den as f64;
     let mut cmd = Command::new(ffprobe);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd
-        .args(["-v", "error", "-select_streams", "v:0", "-read_intervals"])
+    cmd.args(["-v", "error", "-select_streams", "v:0", "-read_intervals"])
         .arg(format!("{:.6}%{:.6}", (secs - 2.0).max(0.0), secs + 0.05))
         .args([
             "-show_entries",
@@ -269,23 +309,39 @@ fn h264_packet_is_idr(ffprobe: &Path, source: &Path, index: &FrameIndex, k: usiz
         ])
         .arg(safe_input_arg(source))
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let packet = json
-        .get("packets")?
-        .as_array()?
-        .iter()
-        .find(|p| p.get("pts").and_then(|v| v.as_i64()) == Some(entry.pts))?;
-    let bytes = hexdump_bytes(packet.get("data")?.as_str()?);
-    let types = h264_nal_types(&bytes)?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = match run_cmd_cancellable(&mut cmd, cancel) {
+        Ok(out) => out,
+        Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
+        Err(_) => return Ok(None),
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Ok(None);
+    };
+    let Some(packet) = json
+        .get("packets")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|p| p.get("pts").and_then(|v| v.as_i64()) == Some(entry.pts))
+        })
+    else {
+        return Ok(None);
+    };
+    let Some(data) = packet.get("data").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let bytes = hexdump_bytes(data);
+    let Some(types) = h264_nal_types(&bytes) else {
+        return Ok(None);
+    };
     if types.contains(&5) {
-        Some(true)
+        Ok(Some(true))
     } else if types.contains(&1) {
-        Some(false)
+        Ok(Some(false))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -360,6 +416,9 @@ fn run_full_resilient(
     let mut current = plan.clone();
     let original = current.video_encoder.clone();
     for _ in 0..4 {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ExportError::Cancelled);
+        }
         match run_plan_once(
             ffmpeg_path,
             ffprobe_path,
@@ -383,6 +442,7 @@ fn run_full_resilient(
                 return Ok(res);
             }
             Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
+            Err(_) if cancel.load(Ordering::Acquire) => return Err(ExportError::Cancelled),
             Err(err) => {
                 let failed = current.video_encoder.clone().unwrap_or_default();
                 match degrade_encoder(encoders, &failed, &current.encoder_args) {
@@ -411,7 +471,11 @@ fn run_plan_once(
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<ExportResult, ExportError> {
-    let tmp_out = temp_output_path(dest, &plan.container);
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
+    let work = staging_dir(dest)?;
+    let tmp_out = work.path().join(format!("clip.{}", plan.container));
 
     let run = |extras: bool| match plan.mode {
         ExportMode::Copy => run_copy_export(
@@ -432,10 +496,10 @@ fn run_plan_once(
             progress_tx,
             cancel,
         ),
-        ExportMode::Smart => run_smart_export(
+        ExportMode::Smart => run_smart_inner(
             ffmpeg_path,
             input,
-            dest,
+            work.path(),
             &tmp_out,
             plan,
             extras,
@@ -451,7 +515,10 @@ fn run_plan_once(
     let has_extras = plan.mode != ExportMode::Gif && !extra_stream_args(plan, 0).is_empty();
     let mut note = None;
     let mut run_res = run(has_extras);
-    if has_extras && matches!(run_res, Err(ExportError::FfmpegFailed { .. })) {
+    if has_extras
+        && !cancel.load(Ordering::Acquire)
+        && matches!(run_res, Err(ExportError::FfmpegFailed { .. }))
+    {
         let _ = std::fs::remove_file(&tmp_out);
         tracing::warn!("export with subtitle/data tracks failed; retrying without them");
         run_res = run(false);
@@ -460,10 +527,26 @@ fn run_plan_once(
 
     if let Err(e) = run_res {
         let _ = std::fs::remove_file(&tmp_out);
+        if cancel.load(Ordering::Acquire) {
+            return Err(ExportError::Cancelled);
+        }
         return Err(e);
     }
 
-    // Verify temp output before atomic rename
+    if cancel.load(Ordering::Acquire) {
+        let _ = std::fs::remove_file(&tmp_out);
+        return Err(ExportError::Cancelled);
+    }
+
+    if let Some(tx) = progress_tx {
+        let _ = tx.try_send(ExportProgress {
+            fraction: 0.98,
+            speed: String::new(),
+            stage: "Verifying...".into(),
+        });
+    }
+
+    // Verify temp output before atomic rename (every check polls `cancel` promptly)
     let actual_frames = if plan.mode == ExportMode::Gif {
         let meta = std::fs::metadata(&tmp_out)
             .map_err(|e| ExportError::VerificationFailed(e.to_string()))?;
@@ -475,28 +558,42 @@ fn run_plan_once(
     } else {
         let strict =
             matches!(plan.mode, ExportMode::Copy | ExportMode::Smart) && plan.edit_list.is_none();
-        match verify_export_basic(
+        let verify_res = verify_export_basic_cancellable(
             ffprobe_path,
             &tmp_out,
             plan.expected_frame_count,
             plan.expected_duration_us,
             strict,
+            cancel,
         )
         .and_then(|n| match plan.edit_list {
-            Some(_) => crate::verify::verify_shown_frame_count(
+            Some(_) => verify_shown_frame_count_cancellable(
                 ffprobe_path,
                 &tmp_out,
                 plan.expected_frame_count,
+                cancel,
             ),
             None => Ok(n),
         })
         .and_then(|n| {
-            verify_export_frames(ffmpeg_path, ffprobe_path, input, &tmp_out, plan).map(|_| n)
-        }) {
+            verify_export_frames_cancellable(
+                ffmpeg_path,
+                ffprobe_path,
+                input,
+                &tmp_out,
+                plan,
+                cancel,
+            )
+            .map(|_| n)
+        });
+        match verify_res {
             Ok(n) => n,
-            Err(msg) => {
+            Err(err) => {
                 let _ = std::fs::remove_file(&tmp_out);
-                return Err(ExportError::VerificationFailed(msg));
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ExportError::Cancelled);
+                }
+                return Err(err);
             }
         }
     };
@@ -519,18 +616,23 @@ fn run_plan_once(
     })
 }
 
-// Verification can outlast a cancellation request. Keep the previous destination intact
-// until the same-directory rename succeeds, even if Windows has the destination locked.
-fn publish_export(tmp: &Path, dest: &Path, cancel: &AtomicBool) -> Result<(), ExportError> {
-    let result = if cancel.load(Ordering::Relaxed) {
-        Err(ExportError::Cancelled)
-    } else {
-        std::fs::rename(tmp, dest).map_err(ExportError::Io)
-    };
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
+// Publish the verified bytes without replacing a file created while encoding.
+pub(crate) fn publish_export(
+    tmp: &Path,
+    dest: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), ExportError> {
+    let file = tempfile::TempPath::try_from_path(tmp)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
     }
-    result
+    file.persist_noclobber(dest).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            ExportError::DestinationExists
+        } else {
+            ExportError::Io(e.error)
+        }
+    })
 }
 
 fn run_gif_export(
@@ -541,6 +643,9 @@ fn run_gif_export(
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<(), ExportError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     let seg = &plan.segments[0];
     let gif = &plan.gif;
     let palette = tmp_out.with_extension("palette.png");
@@ -593,6 +698,10 @@ fn run_gif_export(
         let _ = std::fs::remove_file(&palette);
         return Err(err);
     }
+    if cancel.load(Ordering::Acquire) {
+        let _ = std::fs::remove_file(&palette);
+        return Err(ExportError::Cancelled);
+    }
 
     let pass2 = vec![
         "-hide_banner".into(),
@@ -630,7 +739,7 @@ fn run_gif_export(
         &pass2,
         plan.expected_duration_us.max(1),
         0.4,
-        1.0,
+        0.96,
         "Writing GIF...",
         progress_tx,
         cancel,
@@ -705,11 +814,14 @@ fn run_copy_export(
         &args,
         seg.duration_us.max(1),
         0.0,
-        1.0,
+        0.96,
         "Copying streams...",
         progress_tx,
         cancel,
     )?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     if let Some((skip, count)) = plan.edit_list {
         media_index::mp4::trim_with_edit_list(tmp_out, skip, count).map_err(|e| {
             ExportError::VerificationFailed(format!("could not write the edit list: {e}"))
@@ -728,6 +840,9 @@ fn run_full_export(
     cancel: &AtomicBool,
 ) -> Result<(), ExportError> {
     let seg = &plan.segments[0];
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     let enc = plan.video_encoder.as_deref().unwrap_or("libx264");
     let frame_count = seg.end_frame_exclusive.saturating_sub(seg.start_frame);
 
@@ -797,39 +912,11 @@ fn run_full_export(
         &args,
         plan.expected_duration_us.max(1),
         0.0,
-        1.0,
+        0.96,
         &format!("Encoding ({enc})..."),
         progress_tx,
         cancel,
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_smart_export(
-    ffmpeg_path: &Path,
-    input: &Path,
-    dest: &Path,
-    tmp_out: &Path,
-    plan: &ExportPlan,
-    extras: bool,
-    progress_tx: Option<&Sender<ExportProgress>>,
-    cancel: &AtomicBool,
-) -> Result<(), ExportError> {
-    let work_dir = temp_work_dir(dest);
-    std::fs::create_dir_all(&work_dir)?;
-
-    let res = run_smart_inner(
-        ffmpeg_path,
-        input,
-        &work_dir,
-        tmp_out,
-        plan,
-        extras,
-        progress_tx,
-        cancel,
-    );
-    let _ = std::fs::remove_dir_all(&work_dir);
-    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -843,6 +930,9 @@ fn run_smart_inner(
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<(), ExportError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     let enc = plan.video_encoder.as_deref().unwrap_or("libx264");
     let vinfo = plan.probe.as_ref().and_then(|p| p.video.as_ref());
     let bsf = match vinfo.map(|v| v.codec_name.as_str()) {
@@ -872,7 +962,7 @@ fn run_smart_inner(
             .map(|(idx, seg)| {
                 let seg_path = seg_files[idx].clone();
                 scope.spawn(move || {
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Acquire) {
                         return Err(ExportError::Cancelled);
                     }
                     let report_tx = if seg.kind == SegmentKind::Copy || plan.segments.len() == 1 {
@@ -989,6 +1079,9 @@ fn run_smart_inner(
             })
             .collect()
     });
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     for res in seg_results {
         res?;
     }
@@ -1035,18 +1128,24 @@ fn run_smart_inner(
             &args,
             full_dur_us,
             p_start,
-            0.98,
+            0.96,
             "Joining & muxing...",
             progress_tx,
             cancel,
         )
     };
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     match mux(false) {
         Err(ExportError::FfmpegFailed { stderr, .. })
-            if rotation != 0 && stderr.contains("display_rotation") =>
+            if !cancel.load(Ordering::Acquire)
+                && rotation != 0
+                && stderr.contains("display_rotation") =>
         {
             mux(true)
         }
+        Err(_) if cancel.load(Ordering::Acquire) => Err(ExportError::Cancelled),
         other => other,
     }
 }
@@ -1353,8 +1452,71 @@ fn push_color_and_pixfmt_args(args: &mut Vec<OsString>, v: &VideoStreamInfo, str
     }
 }
 
+/// Spawn a subprocess and wait for its output while polling `cancel` every 20 ms.
+/// Kills and reaps the child immediately on cancellation so post-export probes and
+/// verification steps can never hang at 99%.
+pub(crate) fn run_cmd_cancellable(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+) -> Result<std::process::Output, ExportError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut err, &mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 256 * 1024 {
+                    let take = n.min(256 * 1024 - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            buf
+        })
+    });
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ExportError::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_ffmpeg_with_progress(
+pub(crate) fn spawn_ffmpeg_with_progress(
     ffmpeg_path: &Path,
     args: &[OsString],
     total_us: i64,
@@ -1364,6 +1526,9 @@ fn spawn_ffmpeg_with_progress(
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<(), ExportError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportError::Cancelled);
+    }
     let mut cmd = Command::new(ffmpeg_path);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1392,21 +1557,37 @@ fn spawn_ffmpeg_with_progress(
         buf
     });
 
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
+    // FFmpeg may take seconds to emit its first progress line. Drain stdout
+    // independently so cancellation is also responsive during seeks and stalls.
+    let (lines_tx, lines_rx) = crossbeam_channel::bounded(32);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut current_speed = String::new();
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(ExportError::Cancelled);
         }
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
+        let line = match lines_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(Ok(line)) => line,
+            Ok(Err(e)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ExportError::Cancelled);
+                }
+                return Err(e.into());
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        };
         let trimmed = line.trim();
         if let Some(v) = trimmed.strip_prefix("speed=") {
             current_speed = v.trim().to_string();
@@ -1425,12 +1606,22 @@ fn spawn_ffmpeg_with_progress(
         }
     }
 
-    let status = child.wait()?;
-    let stderr_text = stderr_handle.join().unwrap_or_default();
-
-    if cancel.load(Ordering::Relaxed) {
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ExportError::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
     if !status.success() {
         return Err(ExportError::FfmpegFailed {
             code: status.code(),
@@ -1451,7 +1642,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn publish_preserves_previous_export_until_success() {
+    fn publish_never_overwrites_an_existing_file() {
         let dir = std::env::temp_dir().join(format!("vide_publish_{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let dest = dir.join("clip.mp4");
@@ -1467,6 +1658,10 @@ mod tests {
         ));
         assert!(!tmp.exists());
         assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+        std::fs::write(&tmp, b"verified").unwrap();
+        assert!(publish_export(&tmp, &dest, &cancel).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+        std::fs::remove_file(&dest).unwrap();
         std::fs::write(&tmp, b"verified").unwrap();
         publish_export(&tmp, &dest, &cancel).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"verified");
@@ -1544,5 +1739,47 @@ mod tests {
         push_hdr_args(&mut args, "libx265", &sdr);
         push_hdr_args(&mut args, "hevc_videotoolbox", &v);
         assert!(args.is_empty());
+    }
+
+    #[test]
+    fn run_cmd_cancellable_kills_long_running_subprocess_mid_flight() {
+        let Some(ffmpeg) = crate::discovery::discover_tools().ffmpeg else {
+            return;
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            trigger.store(true, Ordering::Release);
+        });
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args([
+            "-hide_banner",
+            "-nostdin",
+            "-v",
+            "error",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:r=30:d=300",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let started = std::time::Instant::now();
+        let res = run_cmd_cancellable(&mut cmd, &cancel);
+        assert!(
+            matches!(res, Err(ExportError::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "subprocess was not killed promptly: {:?}",
+            started.elapsed()
+        );
     }
 }

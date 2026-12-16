@@ -122,9 +122,39 @@ pub fn scan_media_folder(dir: &Path) -> Vec<PathBuf> {
     items.into_iter().map(|(_, p)| p).collect()
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderOrder {
+    #[default]
+    Name,
+    Date,
+    Size,
+    Shuffle(u64),
+}
+
+fn order_files(entries: &mut [PathBuf], order: FolderOrder) {
+    match order {
+        FolderOrder::Name => {
+            entries.sort_by(|a, b| natural_cmp(&file_name_str(a), &file_name_str(b)))
+        }
+        FolderOrder::Date => entries.sort_by_cached_key(|p| {
+            std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok())
+        }),
+        FolderOrder::Size => {
+            entries.sort_by_cached_key(|p| std::cmp::Reverse(p.metadata().ok().map(|m| m.len())))
+        }
+        FolderOrder::Shuffle(seed) => entries.sort_by_cached_key(|p| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::hash::DefaultHasher::new();
+            (seed, p).hash(&mut hasher);
+            hasher.finish()
+        }),
+    }
+}
+
 /// Events produced by live folder watching or async initial enumeration.
 #[derive(Debug, Clone)]
 pub enum FolderEvent {
+    Sorted(u64, FolderOrder, Vec<PathBuf>),
     Enumerated {
         dir: PathBuf,
         entries: Vec<PathBuf>,
@@ -138,6 +168,8 @@ pub enum FolderEvent {
 
 /// Implicit folder playlist with live file watching (Design Doc Section 4).
 pub struct FolderContext {
+    pub order: FolderOrder,
+    pub sorting: bool,
     dir: Option<PathBuf>,
     entries: Vec<PathBuf>,
     current: Option<PathBuf>,
@@ -167,6 +199,8 @@ impl FolderContext {
     pub fn new() -> Self {
         let (event_tx, event_rx) = bounded(16);
         Self {
+            order: Default::default(),
+            sorting: false,
             dir: None,
             entries: Vec::new(),
             current: None,
@@ -186,6 +220,29 @@ impl FolderContext {
     /// Wake the UI after background folder scans and watcher events.
     pub fn set_wakeup(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.wake = Some(wake);
+    }
+
+    pub fn select(&mut self, path: &Path) {
+        if let Some(item) = self.entries.iter().find(|p| p.as_path() == path) {
+            self.current = Some(item.clone());
+            self.recompute_cached_index();
+        }
+    }
+
+    pub fn sort(&mut self, order: FolderOrder) {
+        self.order = order;
+        self.sorting = true;
+        let mut items = self.entries.clone();
+        let generation = self.generation;
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            order_files(&mut items, order);
+            let _ = tx.send(FolderEvent::Sorted(generation, order, items));
+            if let Some(wake) = wake {
+                wake()
+            }
+        });
     }
 
     pub fn generation(&self) -> u64 {
@@ -231,6 +288,8 @@ impl FolderContext {
             return;
         }
 
+        self.order = FolderOrder::Name;
+        self.sorting = false;
         self.explicit_list = false;
         self.stop_watcher();
 
@@ -267,6 +326,8 @@ impl FolderContext {
     /// Open an explicit list of files (e.g., multiple files dropped or passed on CLI).
     pub fn open_explicit_list(&mut self, mut paths: Vec<PathBuf>) {
         self.stop_watcher();
+        self.order = FolderOrder::Name;
+        self.sorting = false;
         self.explicit_list = true;
         self.dir = None;
         paths.retain(|p| p.is_file());
@@ -283,6 +344,16 @@ impl FolderContext {
 
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
+                FolderEvent::Sorted(generation, order, entries) => {
+                    if order == self.order && self.sorting {
+                        if self.generation == generation {
+                            self.sorting = false;
+                            self.apply_new_entries(entries);
+                        } else {
+                            self.sort(order)
+                        }
+                    }
+                }
                 FolderEvent::Enumerated {
                     dir,
                     entries,
@@ -291,6 +362,9 @@ impl FolderContext {
                     if self.dir.as_ref() == Some(&dir) && !self.explicit_list {
                         let removed = self.apply_new_entries(entries);
                         current_removed |= refresh && removed;
+                        if self.order != FolderOrder::Name {
+                            self.sort(self.order)
+                        }
                     }
                 }
                 FolderEvent::DirectoryChanged { dir } => {
@@ -508,6 +582,46 @@ impl Drop for FolderContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorting_preserves_the_current_file_and_ignores_superseded_results() {
+        let mut folder = FolderContext::new();
+        let root = std::env::temp_dir().join(format!("vide-sort-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let items = ["clip10.mp4", "clip2.mp4", "clip3.mp4"].map(|p| root.join(p));
+        for (i, path) in items.iter().enumerate() {
+            std::fs::write(path, vec![0; i + 1]).unwrap();
+        }
+        folder.open_explicit_list(items.to_vec());
+        folder.select(&items[1]);
+        let wait = |folder: &mut FolderContext| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while folder.sorting {
+                folder.poll_events();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(folder.current(), Some(&items[1]));
+            assert_eq!(folder.entries()[folder.current_index().unwrap()], items[1]);
+        };
+        folder.sort(FolderOrder::Size);
+        wait(&mut folder);
+        assert_eq!(folder.entries()[0], items[2]);
+        folder.sort(FolderOrder::Date);
+        folder.sort(FolderOrder::Shuffle(123));
+        wait(&mut folder);
+        let shuffled = folder.entries().to_vec();
+        folder.sort(FolderOrder::Name);
+        wait(&mut folder);
+        assert_eq!(folder.entries()[0], items[1]);
+        folder.sort(FolderOrder::Shuffle(123));
+        wait(&mut folder);
+        assert_eq!(folder.entries(), shuffled);
+        for path in items {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn natural_sort_matches_explorer_ordering() {

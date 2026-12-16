@@ -658,3 +658,325 @@ fn edit_list_cut_is_exact_without_reencoding() {
         }
     }
 }
+
+#[test]
+fn custom_presets_enforce_budget_and_inclusive_bounds() {
+    use media_core::{CustomSettings, Preset};
+    let env = Env::new("custom");
+    let src = env.h264_fixture("clip.mp4", &[]);
+    let (probe, index) = env.analyse(&src);
+    for (n, (preset, fps, start, end)) in [
+        (Preset::High, 0, 37, 37),
+        (Preset::Medium, 60, 9, 66),
+        (Preset::Low, 24, 5, 81),
+        (Preset::Target, 15, 3, 130),
+        (Preset::Target, 0, 45, 89),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let selection = TrimSelection {
+            source_path: src.clone(),
+            fingerprint: FileFingerprint::from_path(&src).unwrap(),
+            in_frame: FrameRef {
+                index: start,
+                ts: index.timestamp(start).unwrap(),
+            },
+            out_frame: FrameRef {
+                index: end,
+                ts: index.timestamp(end).unwrap(),
+            },
+            out_exclusive: index.exclusive_end(end).unwrap(),
+        };
+        let s = CustomSettings {
+            preset,
+            fps,
+            resolution: if n == 2 { 120 } else { 720 },
+            target_kb: 220,
+        };
+        let opts = ExportOptions {
+            requested_mode: RequestedExportMode::Custom(s),
+            gif: Default::default(),
+            output_path: env.dir.join(format!("out-{n}.mp4")),
+            edit_list: false,
+        };
+        let run = || {
+            execute_export(
+                &env.ffmpeg,
+                &env.ffprobe,
+                &selection,
+                &index,
+                Some(&probe),
+                &opts,
+                &Default::default(),
+                &Default::default(),
+                &[],
+                None,
+                &AtomicBool::new(false),
+            )
+        };
+        let out = run().unwrap();
+        assert!(run().is_err());
+        if let Some(limit) = s.limit() {
+            assert!(out.output_path.metadata().unwrap().len() <= limit);
+        }
+        let (info, frames) = env.analyse(&out.output_path);
+        assert_eq!(info.audio_streams.len(), 1);
+        let video = info.video.unwrap();
+        assert_eq!(video.height, if n == 2 { 120 } else { 180 });
+        assert_eq!(
+            frames.len(),
+            if fps == 0 || fps >= 30 {
+                end - start + 1
+            } else {
+                (end - start) * fps as usize / 30 + 1
+            }
+        );
+    }
+}
+
+#[test]
+fn custom_variable_rate_preserves_samples_and_rejects_impossible_limit() {
+    use media_core::{CustomSettings, Preset};
+    let env = Env::new("custom_vfr");
+    let src = env.h264_fixture(
+        "vfr.mp4",
+        &[
+            "-vf",
+            "select='if(lt(t,2),1,not(mod(n,3)))'",
+            "-fps_mode",
+            "vfr",
+            "-an",
+        ],
+    );
+    let (probe, index) = env.analyse(&src);
+    let (a, b) = (13, index.len() - 4);
+    let selection = TrimSelection {
+        source_path: src.clone(),
+        fingerprint: FileFingerprint::from_path(&src).unwrap(),
+        in_frame: FrameRef {
+            index: a,
+            ts: index.timestamp(a).unwrap(),
+        },
+        out_frame: FrameRef {
+            index: b,
+            ts: index.timestamp(b).unwrap(),
+        },
+        out_exclusive: index.exclusive_end(b).unwrap(),
+    };
+    for (fps, kb) in [(0, 500), (15, 500), (60, 500), (30, 1)] {
+        let settings = CustomSettings {
+            preset: Preset::Target,
+            fps,
+            resolution: 0,
+            target_kb: kb,
+        };
+        let opts = ExportOptions {
+            requested_mode: RequestedExportMode::Custom(settings),
+            output_path: env.dir.join(format!("sample-{fps}.mp4")),
+            gif: Default::default(),
+            edit_list: false,
+        };
+        let result = execute_export(
+            &env.ffmpeg,
+            &env.ffprobe,
+            &selection,
+            &index,
+            Some(&probe),
+            &opts,
+            &Default::default(),
+            &Default::default(),
+            &[],
+            None,
+            &AtomicBool::new(false),
+        );
+        if kb == 1 {
+            assert!(matches!(
+                result,
+                Err(ffmpeg_worker::ExportError::TargetTooSmall)
+            ));
+            assert!(!opts.output_path.exists());
+            continue;
+        }
+        let output = result.unwrap();
+        assert!(output.output_path.metadata().unwrap().len() <= settings.limit().unwrap());
+        let (_, frames) = env.analyse(&output.output_path);
+        if fps == 15 {
+            assert!(frames.len() < b - a + 1);
+        } else {
+            assert_eq!(frames.len(), b - a + 1);
+        }
+        assert!(
+            frames
+                .entries
+                .windows(2)
+                .all(|pair| pair[0].pts < pair[1].pts)
+        );
+        let duration = frames.exclusive_end(frames.len() - 1).unwrap().to_micros();
+        assert!(
+            (duration - selection.duration_us()).abs() < 105_000,
+            "{fps}: {duration} us"
+        );
+    }
+}
+
+#[test]
+fn cancel_during_verification_aborts_promptly_and_never_falls_back() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let env = Env::new("cancel_verify");
+    let src = env.h264_fixture("src.mp4", &[]);
+    let (probe, index) = env.analyse(&src);
+    let sel = TrimSelection {
+        source_path: src.clone(),
+        fingerprint: FileFingerprint::from_path(&src).unwrap(),
+        in_frame: FrameRef {
+            index: 0,
+            ts: index.timestamp(0).unwrap(),
+        },
+        out_frame: FrameRef {
+            index: index.len() - 1,
+            ts: index.timestamp(index.len() - 1).unwrap(),
+        },
+        out_exclusive: index.exclusive_end(index.len() - 1).unwrap(),
+    };
+    let out = env.dir.join("cancelled_copy.mp4");
+    let opts = ExportOptions {
+        requested_mode: RequestedExportMode::Native,
+        gif: GifSettings::default(),
+        output_path: out.clone(),
+        edit_list: false,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancel.clone();
+    let (ptx, prx) = crossbeam_channel::bounded(64);
+    let ffmpeg = env.ffmpeg.clone();
+    let ffprobe = env.ffprobe.clone();
+    let sel_c = sel.clone();
+    let index_c = index.clone();
+    let probe_c = probe.clone();
+    let opts_c = opts.clone();
+
+    let started = Instant::now();
+    let handle = std::thread::spawn(move || {
+        execute_export(
+            &ffmpeg,
+            &ffprobe,
+            &sel_c,
+            &index_c,
+            Some(&probe_c),
+            &opts_c,
+            &CodecCapabilityTable::default(),
+            &EncoderProfileTable::default(),
+            &[],
+            Some(&ptx),
+            &cancel_worker,
+        )
+    });
+
+    // Wait until ffmpeg finishes copying and enters the post-export verification phase
+    // (where the badge used to sit at 99% and ignore cancellation), then cancel immediately.
+    let mut saw_verifying = false;
+    while let Ok(progress) = prx.recv_timeout(Duration::from_secs(15)) {
+        if progress.stage.to_ascii_lowercase().contains("verifying") {
+            saw_verifying = true;
+            cancel.store(true, Ordering::Release);
+            break;
+        }
+    }
+    assert!(saw_verifying, "expected Verifying stage progress update");
+    let cancel_at = Instant::now();
+    let res = handle.join().expect("export worker did not panic");
+    assert!(
+        matches!(res, Err(ffmpeg_worker::ExportError::Cancelled)),
+        "expected Cancelled, got {res:?}"
+    );
+    assert!(
+        cancel_at.elapsed() < Duration::from_secs(20),
+        "cancellation during verification took too long: {:?} (total {:?})",
+        cancel_at.elapsed(),
+        started.elapsed()
+    );
+    assert!(
+        !out.exists(),
+        "cancelled export must not publish the destination file"
+    );
+}
+
+#[test]
+fn cancelling_active_ffprobe_verification_kills_subprocess_mid_flight() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let env = Env::new("cancel_mid_verify");
+    let src = env.h264_fixture("long.mp4", &[]);
+    let (probe, index) = env.analyse(&src);
+    // Cancel mid-way through an active edit-list export (which runs `ffprobe -count_frames`).
+    let sel = TrimSelection {
+        source_path: src.clone(),
+        fingerprint: FileFingerprint::from_path(&src).unwrap(),
+        in_frame: FrameRef {
+            index: 15,
+            ts: index.timestamp(15).unwrap(),
+        },
+        out_frame: FrameRef {
+            index: index.len() - 1,
+            ts: index.timestamp(index.len() - 1).unwrap(),
+        },
+        out_exclusive: index.exclusive_end(index.len() - 1).unwrap(),
+    };
+    let out = env.dir.join("cancelled_edit_list.mp4");
+    let opts = ExportOptions {
+        requested_mode: RequestedExportMode::Native,
+        gif: GifSettings::default(),
+        output_path: out.clone(),
+        edit_list: true,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancel.clone();
+    let (ptx, prx) = crossbeam_channel::bounded(64);
+    let ffmpeg = env.ffmpeg.clone();
+    let ffprobe = env.ffprobe.clone();
+    let sel_c = sel.clone();
+    let index_c = index.clone();
+    let probe_c = probe.clone();
+    let opts_c = opts.clone();
+
+    let handle = std::thread::spawn(move || {
+        execute_export(
+            &ffmpeg,
+            &ffprobe,
+            &sel_c,
+            &index_c,
+            Some(&probe_c),
+            &opts_c,
+            &CodecCapabilityTable::default(),
+            &EncoderProfileTable::default(),
+            &[],
+            Some(&ptx),
+            &cancel_worker,
+        )
+    });
+
+    while let Ok(progress) = prx.recv_timeout(Duration::from_secs(30)) {
+        if progress.stage.to_ascii_lowercase().contains("verifying") {
+            cancel.store(true, Ordering::Release);
+            break;
+        }
+    }
+    let cancel_at = Instant::now();
+    let res = handle.join().expect("export worker did not panic");
+    assert!(
+        matches!(res, Err(ffmpeg_worker::ExportError::Cancelled)),
+        "expected Cancelled, got {res:?}"
+    );
+    assert!(
+        cancel_at.elapsed() < Duration::from_secs(20),
+        "edit-list verification cancel took {:?}",
+        cancel_at.elapsed()
+    );
+    assert!(!out.exists());
+}

@@ -1,0 +1,813 @@
+use super::forms::{caption, field};
+use super::*;
+use crate::state::SettingsCategory;
+use std::time::{Duration, Instant};
+
+fn heading(ui: &mut egui::Ui, text: &str) {
+    caption(ui, text, INK_FAINT);
+    ui.add_space(S_SM);
+}
+
+pub(super) fn row(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    label: &str,
+    detail: &str,
+    selected: bool,
+    w: f32,
+) -> bool {
+    let (slot, resp) = ui.allocate_exact_size(vec2(w, 32.), Sense::click());
+    let rect = slot.shrink2(vec2(0., 2.));
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    let ht = ease_hover(ui.ctx().animate_bool_with_time(
+        Id::new(("tool", id)),
+        resp.hovered() || resp.has_focus(),
+        HOVER_ANIM_SECS,
+    ));
+    let p = ui.painter();
+    let fill = if resp.is_pointer_button_down_on() {
+        LINE_SOLID
+    } else if selected {
+        BG_HOVER
+    } else {
+        lerp_color(BG_SUNKEN, BG_HOVER, ht)
+    };
+    p.rect_filled(rect, 0., fill);
+    let border = if resp.has_focus() || selected {
+        ACCENT
+    } else {
+        lerp_color(LINE_SOLID, LINE_STRONG, ht)
+    };
+    p.rect_stroke(rect, 0., Stroke::new(1., border), StrokeKind::Inside);
+    let detail_rect = p.text(
+        rect.right_center() - vec2(8., 0.),
+        Align2::RIGHT_CENTER,
+        detail,
+        mono(T_LABEL),
+        if selected {
+            ACCENT
+        } else {
+            lerp_color(INK_MUTED, INK_STRONG, ht)
+        },
+    );
+    let upper = label.to_uppercase();
+    let clip = Rect::from_min_max(rect.min, pos2(detail_rect.left() - 6., rect.bottom()));
+    let ink = p.with_clip_rect(clip).text(
+        rect.left_center() + vec2(10., 0.),
+        Align2::LEFT_CENTER,
+        &upper,
+        mono(T_CONTROL),
+        lerp_color(INK_PRIMARY, INK_STRONG, ht),
+    );
+    let clicked = resp.clicked();
+    if ink.right() > clip.right() {
+        resp.artcraft_tip(&upper);
+    }
+    clicked
+}
+
+pub(super) fn delay(ui: &mut egui::Ui, s: &mut AppState, w: f32, audio: bool) {
+    let current = if audio {
+        s.snapshot.audio_delay
+    } else {
+        s.snapshot.subtitle_delay
+    };
+    let (r, _) = ui.allocate_exact_size(vec2(w, 26.), Sense::hover());
+    let what = if audio { "AUDIO" } else { "SUB" };
+    ui.painter().text(
+        r.left_center(),
+        Align2::LEFT_CENTER,
+        format!("{what} DELAY  {current:+.1}S"),
+        mono(T_LABEL),
+        INK_MUTED,
+    );
+    for (i, (label, step)) in [("-0.1", -0.1), ("0", 0.), ("+0.1", 0.1)]
+        .into_iter()
+        .enumerate()
+    {
+        let rect = Rect::from_min_size(
+            r.right_top() - vec2((3 - i) as f32 * 46. - S_XS, 0.),
+            vec2(42., 26.),
+        );
+        if artcraft_secondary_btn_at(ui, rect, &format!("{what}-{i}"), label, true).clicked() {
+            let value = if i == 1 { 0. } else { current + step };
+            s.send_cmd(if audio {
+                PlaybackCommand::SetAudioDelay(value)
+            } else {
+                PlaybackCommand::SetSubtitleDelay(value)
+            });
+        }
+    }
+}
+
+pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopover) {
+    use ActivePopover::*;
+    match kind {
+        Folder => {
+            let total = s.folder.entries().len();
+            let filter = (s.folder.generation(), s.player.search.to_lowercase());
+            let refresh = s.player.folder_filter.as_ref() != Some(&filter);
+            if refresh {
+                s.player.folder_matches = s
+                    .folder
+                    .entries()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        filter.1.is_empty()
+                            || p.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_lowercase()
+                                .contains(&filter.1)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                s.player.folder_filter = Some(filter);
+                s.player.folder_cursor = 0;
+            }
+
+            let matched = s.player.folder_matches.len();
+            let (hdr, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
+            ui.painter().text(
+                hdr.left_center(),
+                Align2::LEFT_CENTER,
+                "01  /  FOLDER",
+                mono(T_LABEL),
+                INK_FAINT,
+            );
+            let count_txt = if s.player.search.is_empty() {
+                format!("{total} FILES")
+            } else {
+                format!("{matched} / {total}")
+            };
+            ui.painter().text(
+                hdr.right_center(),
+                Align2::RIGHT_CENTER,
+                count_txt,
+                mono(T_LABEL),
+                INK_MUTED,
+            );
+            ui.add_space(S_SM);
+
+            let search = field(ui, "search_folder", &mut s.player.search, "SEARCH FILES", w);
+            if s.player.focus_input && s.active_popover == Folder {
+                search.request_focus();
+                s.player.focus_input = false
+            }
+            ui.add_space(S_SM);
+            use navigation::FolderOrder::*;
+            let mut order = match s.folder.order {
+                Name => 0,
+                Date => 1,
+                Size => 2,
+                Shuffle(_) => 3,
+            };
+            if artcraft_segmented_strip(
+                ui,
+                "folder_sort",
+                &[(0, "NAME"), (1, "DATE"), (2, "SIZE"), (3, "SHUFFLE")],
+                &mut order,
+                true,
+                true,
+            ) {
+                s.folder.sort(match order {
+                    0 => Name,
+                    1 => Date,
+                    2 => Size,
+                    _ => Shuffle(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64,
+                    ),
+                });
+            }
+            ui.add_space(S_SM);
+
+            let list_len = s.player.folder_matches.len();
+            if list_len > 0 {
+                let (up, down) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::ArrowDown),
+                    )
+                });
+                if down {
+                    s.player.folder_cursor = (s.player.folder_cursor + 1).min(list_len - 1);
+                } else if up {
+                    s.player.folder_cursor = s.player.folder_cursor.saturating_sub(1);
+                }
+                s.player.folder_cursor = s.player.folder_cursor.min(list_len - 1);
+            } else {
+                s.player.folder_cursor = 0;
+            }
+
+            let list = &s.player.folder_matches;
+            let cursor = s.player.folder_cursor;
+            let mut pick = std::option::Option::None;
+            let footer_reserve = 36.0;
+            // Reserve the same viewport for every query, including zero results and async sorts.
+            let full_height = s.folder.entries().len().clamp(1, 8) as f32 * (26. + S_XS) - S_XS;
+            let height = full_height.min((ui.available_height() - footer_reserve - 1.).max(56.));
+            let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+            if s.folder.sorting || list.is_empty() {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    if s.folder.sorting {
+                        "SORTING…"
+                    } else {
+                        "NO MATCHES"
+                    },
+                    mono(T_CONTROL),
+                    INK_MUTED,
+                );
+            } else {
+                // Extend the scroll area into the popover's right gutter so the scrollbar
+                // sits cleanly outside row borders without resizing rows or the menu.
+                let scroll_rect = Rect::from_min_size(rect.min, vec2(w + SCROLL_GUTTER, height));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
+                child.set_clip_rect(child.clip_rect().intersect(scroll_rect));
+                child.spacing_mut().item_spacing.y = S_XS;
+                let scroll = menu_scroll(&child, "playlist", refresh || search.gained_focus())
+                    .auto_shrink([false, false])
+                    .max_height(height);
+                let _shown = scroll.show_rows(&mut child, 26., list.len(), |ui, rows| {
+                    for n in rows {
+                        let i = list[n];
+                        let name = s.folder.entries()[i]
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_uppercase();
+                        let is_current = s.folder.current_index() == Some(i);
+                        let resp = artcraft_select_row(ui, ("playlist", i), &name, is_current, w);
+                        if n == cursor && (!s.player.search.is_empty() || search.has_focus()) {
+                            ui.painter().rect_stroke(
+                                resp.rect,
+                                0.0,
+                                Stroke::new(1.0, ACCENT),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        if resp.artcraft_tip(&name).clicked() {
+                            pick = Some(i)
+                        }
+                    }
+                });
+                #[cfg(test)]
+                child
+                    .ctx()
+                    .data_mut(|d| d.insert_temp(Id::new("folder_scroll_y"), _shown.state.offset.y));
+                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    pick = list.get(cursor).or_else(|| list.first()).copied();
+                }
+            }
+
+            // Compact file-action footer replacing the old Settings -> Files & Folders buttons
+            ui.add_space(S_SM);
+            let (foot, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+            let half = (w - S_SM) * 0.5;
+            if artcraft_secondary_btn_at(
+                ui,
+                Rect::from_min_size(foot.min, vec2(half, 26.0)),
+                "folder_open_file",
+                "OPEN FILE…",
+                true,
+            )
+            .clicked()
+            {
+                s.active_popover = None;
+                s.open_file_dialog();
+            }
+            if artcraft_secondary_btn_at(
+                ui,
+                Rect::from_min_size(pos2(foot.min.x + half + S_SM, foot.min.y), vec2(half, 26.0)),
+                "folder_reveal",
+                "REVEAL FOLDER",
+                s.snapshot.path.is_some(),
+            )
+            .clicked()
+                && let Some(path) = &s.snapshot.path
+            {
+                show_in_folder(path);
+                s.active_popover = None;
+            }
+
+            if let Some(i) = pick {
+                let path = s.folder.entries()[i].clone();
+                s.folder.select(&path);
+                s.active_popover = None;
+                if s.snapshot.path.as_ref() != Some(&path) {
+                    s.open_single_file(path, false, false)
+                }
+            }
+        }
+        Position => {
+            heading(ui, "01  /  GO TO POSITION");
+            let resp = field(
+                ui,
+                "goto",
+                &mut s.player.position,
+                "01:23.500   /   #120   /   50%",
+                w,
+            );
+            if s.player.focus_input && s.active_popover == Position {
+                resp.request_focus();
+                s.player.focus_input = false
+            }
+            ui.add_space(S_SM);
+            let target = s.resolve_position();
+            let txt = if let Some(t) = target {
+                format_micros_hms_ms((t * 1e6).round() as i64)
+            } else if s.current_index.is_some() {
+                "TIME, #FRAME (FROM 1) OR PERCENT".into()
+            } else {
+                "TIME OR PERCENT".into()
+            };
+            caption(
+                ui,
+                &txt,
+                if target.is_none() && !s.player.position.is_empty() {
+                    DANGER_RED
+                } else {
+                    INK_MUTED
+                },
+            );
+            ui.add_space(S_MD);
+            let jump = artcraft_primary_btn(ui, "GO TO", target.is_some(), vec2(w, 28.)).clicked()
+                || resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if jump && let Some(t) = target {
+                s.click_seek_timeline(t);
+                s.active_popover = None
+            }
+        }
+        Chapters => {
+            heading(
+                ui,
+                &format!("01  /  CHAPTERS ({})", s.snapshot.chapters.len()),
+            );
+            let (nav, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+            let half = (w - S_SM) * 0.5;
+            if artcraft_secondary_btn_at(
+                ui,
+                Rect::from_min_size(nav.min, vec2(half, 26.0)),
+                "prev_ch_btn",
+                "← PREVIOUS",
+                true,
+            )
+            .clicked()
+            {
+                s.chapter(false);
+            }
+            if artcraft_secondary_btn_at(
+                ui,
+                Rect::from_min_size(pos2(nav.min.x + half + S_SM, nav.min.y), vec2(half, 26.0)),
+                "next_ch_btn",
+                "NEXT →",
+                true,
+            )
+            .clicked()
+            {
+                s.chapter(true);
+            }
+            ui.add_space(S_SM);
+            draw_hairline(ui, w);
+            ui.add_space(S_SM);
+            let current = s
+                .snapshot
+                .chapters
+                .partition_point(|c| c.start_secs <= s.display_position_secs() + 0.001);
+            let mut pick = std::option::Option::None;
+            for (i, c) in s.snapshot.chapters.iter().enumerate() {
+                if row(
+                    ui,
+                    ("ch", i),
+                    &c.title,
+                    &format_secs_compact(c.start_secs),
+                    current == i + 1,
+                    w,
+                ) {
+                    pick = Some(c.start_secs)
+                }
+            }
+            if let Some(t) = pick {
+                s.click_seek_timeline(t);
+                s.active_popover = None
+            }
+        }
+        Frame => {
+            heading(ui, "01  /  CAPTURE FRAME");
+            if button(ui, "COPY TO CLIPBOARD", w) {
+                s.capture(FrameDestination::Clipboard);
+            }
+            ui.add_space(S_XS);
+            if button(ui, "SAVE PNG BESIDE VIDEO", w) {
+                s.capture(FrameDestination::Beside);
+            }
+            ui.add_space(S_XS);
+            if button(ui, "SAVE PNG TO FOLDER…", w) {
+                s.capture(FrameDestination::Folder);
+            }
+        }
+        Cuts => cuts(ui, s, w),
+        Ranges => ranges(ui, s, w),
+        Queue => queue(ui, s, w),
+        _ => {}
+    }
+}
+
+pub(super) fn button(ui: &mut egui::Ui, label: &str, w: f32) -> bool {
+    artcraft_secondary_btn(ui, label, true, vec2(w, H_BAR_BTN)).clicked()
+}
+
+/// Consistent left-side `← BACK` button + right-aligned / adjacent title (matches arrow direction!).
+pub(super) fn page_header(
+    ui: &mut egui::Ui,
+    s: &mut AppState,
+    label: &str,
+    w: f32,
+    back: ActivePopover,
+) {
+    let (r, _) = ui.allocate_exact_size(vec2(w, 24.), Sense::hover());
+    if artcraft_secondary_btn_at(
+        ui,
+        Rect::from_min_size(r.min, vec2(64., 24.)),
+        "menu_back",
+        "← BACK",
+        true,
+    )
+    .clicked()
+    {
+        s.menu(back);
+    }
+    let clip = Rect::from_min_max(pos2(r.min.x + 74., r.top()), r.max);
+    ui.painter().with_clip_rect(clip).text(
+        pos2(r.max.x, r.center().y),
+        Align2::RIGHT_CENTER,
+        label,
+        mono(T_LABEL),
+        INK_FAINT,
+    );
+    ui.add_space(S_MD);
+}
+
+fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
+    heading(ui, "01  /  EXPORT");
+    if button(ui, "QUICK EXPORT SETTINGS", w) {
+        s.open_quick()
+    }
+    ui.add_space(S_XS);
+    if button(ui, "EXPORT QUEUE", w) {
+        s.menu(ActivePopover::Queue)
+    }
+    ui.add_space(S_MD);
+    heading(ui, "02  /  SELECTION");
+    if button(ui, "SAVED RANGES", w) {
+        s.menu(ActivePopover::Ranges)
+    }
+    ui.add_space(S_XS);
+    let (ur, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
+    let half = (w - S_SM) * 0.5;
+    if artcraft_secondary_btn_at(
+        ui,
+        Rect::from_min_size(ur.min, vec2(half, H_BAR_BTN)),
+        "cuts_undo",
+        "↶ UNDO",
+        s.can_undo_trim(),
+    )
+    .clicked()
+    {
+        s.undo_trim(false);
+    }
+    if artcraft_secondary_btn_at(
+        ui,
+        Rect::from_min_size(
+            pos2(ur.min.x + half + S_SM, ur.min.y),
+            vec2(half, H_BAR_BTN),
+        ),
+        "cuts_redo",
+        "↷ REDO",
+        s.can_redo_trim(),
+    )
+    .clicked()
+    {
+        s.undo_trim(true);
+    }
+    ui.add_space(S_XS);
+    if button(ui, "FIT SELECTION", w) {
+        s.fit_cut();
+        s.active_popover = ActivePopover::None;
+    }
+    if s.cuts.viewport.is_some() {
+        ui.add_space(S_XS);
+        if button(ui, "FULL TIMELINE", w) {
+            s.cuts.viewport = None;
+            s.active_popover = ActivePopover::None;
+        }
+    }
+    ui.add_space(S_MD);
+    draw_hairline(ui, w);
+    ui.add_space(S_SM);
+    if button(ui, "SETTINGS…", w) {
+        s.open_settings(Some(SettingsCategory::Export));
+    }
+}
+
+fn ranges(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
+    page_header(ui, s, "SAVED RANGES", w, ActivePopover::Cuts);
+    let edit = field(ui, "range_name", &mut s.cuts.name, "NAME THIS SELECTION", w);
+    ui.add_space(S_XS);
+    if artcraft_secondary_btn(
+        ui,
+        "SAVE CURRENT RANGE",
+        !s.cuts.name.trim().is_empty(),
+        vec2(w, 28.),
+    )
+    .clicked()
+        || edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    {
+        s.add_range()
+    }
+    ui.add_space(S_SM);
+    if s.cuts.ranges.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "SAVE MULTIPLE CUTS FROM THIS VIDEO TO JUMP BETWEEN THEM OR BATCH-EXPORT TOGETHER.",
+                )
+                .font(mono(T_LABEL))
+                .color(INK_MUTED),
+            )
+            .wrap(),
+        );
+        ui.add_space(S_SM);
+    }
+    let mut remove = None;
+    for i in 0..s.cuts.ranges.len() {
+        let (name, a, b) = &s.cuts.ranges[i];
+        let (a, b) = (*a, *b);
+        let (r, _) = ui.allocate_exact_size(vec2(w, 32.), Sense::hover());
+        let checked = s.cuts.checked.get_mut(i).unwrap();
+        if artcraft_secondary_btn_at(
+            ui,
+            Rect::from_min_size(r.min, vec2(28., 28.)),
+            &format!("check-{i}"),
+            if *checked { "✓" } else { "" },
+            true,
+        )
+        .clicked()
+        {
+            *checked = !*checked
+        }
+        let span_label = s
+            .current_index
+            .as_ref()
+            .and_then(|idx| {
+                let a_us = crate::state::pb_micros(idx, a, s.playback_origin_us)?;
+                let b_us = crate::state::pb_micros(idx, b, s.playback_origin_us)?;
+                Some(format!(
+                    "{} – {}",
+                    format_micros_hms_ms(a_us),
+                    format_micros_hms_ms(b_us)
+                ))
+            })
+            .unwrap_or_else(|| format!("#{} – #{}", a + 1, b + 1));
+        let name_upper = name.to_uppercase();
+        let label = format!("{name_upper}   /   {span_label}");
+        let tip = format!(
+            "{name_upper}   ({span_label}, FRAMES #{}–#{})",
+            a + 1,
+            b + 1
+        );
+        let inner = Rect::from_min_size(r.min + vec2(32., 0.), vec2(w - 64., 28.));
+        if ui
+            .allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                artcraft_select_row(ui, ("range", i), &label, s.marks() == (a, b), w - 64.)
+                    .artcraft_tip(&tip)
+                    .clicked()
+            })
+            .inner
+        {
+            s.set_marks((a, b));
+            s.jump_mark(false);
+            s.active_popover = ActivePopover::None;
+        }
+        if artcraft_secondary_btn_at(
+            ui,
+            Rect::from_min_size(r.right_top() - vec2(28., 0.), vec2(28., 28.)),
+            &format!("remove-{i}"),
+            "×",
+            true,
+        )
+        .artcraft_tip("REMOVE SAVED RANGE")
+        .clicked()
+        {
+            remove = Some(i)
+        }
+    }
+    if let Some(i) = remove {
+        s.cuts.ranges.remove(i);
+        s.cuts.checked.remove(i);
+        s.persist_cuts()
+    }
+    ui.add_space(S_SM);
+    let n = s.cuts.checked.iter().filter(|&&v| v).count();
+    if artcraft_primary_btn(
+        ui,
+        &format!("QUICK EXPORT  /  {n} SELECTED"),
+        n > 0,
+        vec2(w, 28.),
+    )
+    .clicked()
+    {
+        s.active_popover = ActivePopover::None;
+        s.quick_export(true);
+    }
+}
+
+pub(super) fn queue_header_title(s: &AppState) -> String {
+    let running = usize::from(s.queue.active.is_some());
+    let queued = s.queue.waiting.len();
+    let done = s.queue.results.len();
+    match (running, queued, done) {
+        (r, q, _) if r > 0 && q > 0 => format!("EXPORT QUEUE  ·  {r} RUNNING, {q} QUEUED"),
+        (r, 0, _) if r > 0 => format!("EXPORT QUEUE  ·  {r} RUNNING"),
+        (0, q, _) if q > 0 => format!("EXPORT QUEUE  ·  {q} QUEUED"),
+        (0, 0, d) if d > 0 => format!("EXPORT QUEUE  ·  {d} DONE"),
+        _ => "EXPORT QUEUE".into(),
+    }
+}
+
+fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
+    let title = queue_header_title(s);
+    if s.trim_mode {
+        page_header(ui, s, &title, w, ActivePopover::Cuts);
+    } else {
+        heading(ui, &title);
+    }
+    if let Some(err) = &s.queue.error {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(err.to_uppercase())
+                    .font(mono(T_LABEL))
+                    .color(DANGER_RED),
+            )
+            .wrap(),
+        );
+        ui.add_space(S_XS);
+        if artcraft_secondary_btn(ui, "DISMISS", true, vec2(w, 26.)).clicked() {
+            s.queue.error = None;
+        }
+        ui.add_space(S_SM);
+    }
+    if !s.queue.visible() {
+        caption(ui, "NO EXPORTS YET", INK_MUTED)
+    }
+    let has_succeeded = s.queue.results.iter().any(|r| r.retry.is_none());
+    if has_succeeded {
+        if artcraft_secondary_btn(ui, "CLEAR COMPLETED", true, vec2(w, 24.)).clicked() {
+            s.queue.results.retain(|r| r.retry.is_some());
+        }
+        ui.add_space(S_SM);
+    }
+
+    let mut cancel = None;
+    let name = |p: &std::path::Path| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_uppercase()
+    };
+    for (i, job) in s.queue.active.iter().chain(&s.queue.waiting).enumerate() {
+        let (line, _) = ui.allocate_exact_size(vec2(w, 28.), Sense::hover());
+        let path = &job.options.output_path;
+        let canceling = i == 0 && s.export_cancelling();
+        let file_rect = Rect::from_min_max(line.min, line.max - vec2(100., 0.));
+        forms::path_label(ui, file_rect, &name(path), T_CONTROL, INK_PRIMARY);
+        ui.interact(file_rect, Id::new(("queued_file", path)), Sense::hover())
+            .artcraft_tip(path.display());
+        if artcraft_secondary_btn_at(
+            ui,
+            Rect::from_min_size(line.right_top() - vec2(92., 0.), vec2(92., 28.)),
+            &format!("cancel-{}", path.display()),
+            if canceling { "CANCELLING" } else { "CANCEL" },
+            !canceling,
+        )
+        .clicked()
+        {
+            cancel = Some(i)
+        }
+        ui.add_space(4.);
+        caption(ui, &job.label(), INK_MUTED);
+        if i == 0
+            && let Some(p) = &s.export_progress
+        {
+            ui.add_space(4.);
+            let label = if canceling {
+                "CANCELLING…".to_owned()
+            } else {
+                format!(
+                    "{}  /  {:.0}%",
+                    p.stage.to_uppercase(),
+                    (p.fraction * 100.).min(99.)
+                )
+            };
+            draw_artcraft_progress(ui, w, p.fraction, &label);
+        }
+        ui.add_space(8.);
+    }
+    if let Some(i) = cancel {
+        if i == 0 && s.queue.active.is_some() {
+            s.cancel_export()
+        } else if let Some(job) =
+            s.queue
+                .waiting
+                .remove(if s.queue.active.is_some() { i - 1 } else { i })
+        {
+            s.queue.record(job, "CANCELLED".into(), true)
+        }
+    }
+    let mut retry = None;
+    let mut remove = None;
+    for (i, r) in s.queue.results.iter().enumerate() {
+        draw_hairline(ui, w);
+        ui.add_space(8.);
+        let (filename, _) = ui.allocate_exact_size(vec2(w, 16.), Sense::hover());
+        forms::path_label(ui, filename, &name(&r.path), T_CONTROL, INK_PRIMARY);
+        ui.interact(filename, Id::new(("result_file", &r.path)), Sense::hover())
+            .artcraft_tip(r.path.display().to_string().to_uppercase());
+        ui.add_space(4.);
+        caption(ui, &r.range, INK_MUTED);
+        ui.add_space(4.);
+        let failed = r.retry.is_some();
+        let ink = if failed && r.status != "CANCELLED" {
+            DANGER_RED
+        } else {
+            INK_MUTED
+        };
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(r.status.to_uppercase())
+                    .font(mono(T_LABEL))
+                    .color(ink),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.);
+        let (rect, _) = ui.allocate_exact_size(vec2(w, 26.), Sense::hover());
+        let mut copy_label = "COPY FILE";
+        if let Some((path, at)) = &s.queue.copied
+            && *path == r.path
+            && at.elapsed() < Duration::from_millis(950)
+        {
+            copy_label = "COPIED";
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(950).saturating_sub(at.elapsed()));
+        }
+        let mut action = |id_key: &str, label: &str, x: f32, width: f32| {
+            artcraft_secondary_btn_at(
+                ui,
+                Rect::from_min_size(rect.min + vec2(x, 0.), vec2(width, 26.)),
+                &format!("job{i}_{id_key}"),
+                label,
+                true,
+            )
+            .clicked()
+        };
+        if failed {
+            if action("retry", "RETRY", 0., 96.) {
+                retry = Some(i)
+            }
+        } else {
+            if action("reveal", "REVEAL", 0., 96.) {
+                show_in_folder(&r.path)
+            }
+            if action("copy", copy_label, 100., 104.) {
+                if !r.path.is_file() {
+                    s.queue.error = Some("THE EXPORTED FILE HAS BEEN MOVED OR REMOVED.".into());
+                } else {
+                    match arboard::Clipboard::new().and_then(|mut c| c.set().file_list(&[&r.path]))
+                    {
+                        Ok(()) => s.queue.copied = Some((r.path.clone(), Instant::now())),
+                        Err(e) => s.queue.error = Some(e.to_string()),
+                    }
+                }
+            }
+        }
+        if action("dismiss", "DISMISS", w - 80., 80.) {
+            remove = Some(i)
+        }
+        ui.add_space(8.);
+    }
+    if let Some(i) = retry {
+        s.retry(i)
+    }
+    if let Some(i) = remove {
+        s.queue.results.remove(i);
+    }
+}

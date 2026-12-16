@@ -45,9 +45,11 @@ Check [GitHub Releases](https://github.com/YotGun/vide/releases) for available b
 ## Key Features
 
 - **Playback** uses libmpv with event-driven OpenGL rendering. Scrubbing seeks to nearby keyframes, then refines the position when you stop.
-- **Navigation** follows the current folder. Open more files in the running window, rename a file from the playback bar or move it to the Recycle Bin or Trash after confirmation.
+- **Find a moment** by hovering over the timeline, opening the chapter list with `C`, or jumping to a time, frame or percentage with `Ctrl+G`. Hold Space during playback for temporary 2× speed.
+- **Navigation** follows the current folder. Click the file counter or press `Ctrl+Tab` to search, sort or shuffle. Open more files in the running window, rename a file from the playback bar or move it to the Recycle Bin or Trash after confirmation.
 - **Indexing** reads supported MP4/MOV sample tables directly. Other files, including MKV and TS, use an FFprobe scan. vide caches indexes locally.
-- **Resume** is optional. Enable **Resume where you left off** in Settings to use saved positions.
+- **Copy a frame** with the camera button. Right-click it to save a PNG beside the video or in a folder you choose. The adjacent picture-in-picture button opens the compact player.
+- **Resume** is optional. Enable **Resume where you left off** in **Settings → Playback** to use saved positions.
 - **Check for updates** contacts GitHub when clicked and links to newer releases. It does not install updates.
 
 ## Trimming and export
@@ -59,13 +61,19 @@ Click **IN** or **OUT** to enter seconds or a timestamp such as `01:23.500`. Pre
 | Native export method | When vide uses it | Video quality |
 |---|---|---|
 | Stream copy | The index, codec and both boundaries allow copying. With reordered frames, the frame after OUT generally needs to be a keyframe or the clip must reach the end. | Original compressed video |
-| Edit list | Optional for compatible MP4/MOV files, including HEVC. Enable **MP4/MOV: Exact cut by hiding frames** in Settings. | Original compressed video, with extra frames hidden |
+| Edit list | Optional for compatible MP4/MOV files, including HEVC. Enable **MP4/MOV: Exact cut by hiding frames** in **Settings → Export**. | Original compressed video, with extra frames hidden |
 | Smart Render | Eligible H.264 cuts with a middle section that can be copied safely | Re-encoded edges and original middle |
 | Full encode | Other cuts, including incompatible open GOPs, or fallback after a failed copy or smart render | Re-encoded throughout |
 
 **Edit lists do not remove hidden footage.** Players and editors that ignore them can expose frames outside the selection. Leave this setting off when the excluded footage must be removed.
 
-vide writes a temporary file before replacing the destination. For native exports with source video metadata, it compares decoded previews of the first and last frames with the selection and checks smart-render joins. A fallback to full encoding can reduce quality. The **CPU encoding** setting selects software encoding for full re-encodes. Subtitle, audio and metadata handling depends on the output format.
+vide stages each clip in its own temporary folder. It verifies the clip before publishing it and refuses to overwrite an existing destination. For native exports with source video metadata, it compares decoded previews of the first and last frames with the selection and checks smart-render joins. A fallback to full encoding can reduce quality. The **CPU encoding** setting selects software encoding for full re-encodes. Subtitle, audio and metadata handling depends on the output format.
+
+**Custom** re-encodes to MP4. High, Medium and Low balance detail against size. Target sets a maximum in decimal MB for the complete file, including audio and container overhead. FPS and resolution start at Source and only reduce the source. A failed size check leaves the destination untouched.
+
+**Quick Export** saves your folder, naming pattern and Native or Custom settings. Press `Ctrl+Shift+E` to open setup the first time. Choose **Save Quick Export**, then use the black **Quick Export** button or the shortcut to queue the current selection. Review progress and results with `Ctrl+J`. Changes in the one-off sheet stay separate.
+
+**Trim tools** live under the **…** button beside **Quick Export**. Press `Ctrl+U` to open Quick Export settings, review the queue, fit the selection or save named ranges. The waveform appears automatically for videos with audio. IN and OUT stay set when you leave Trim. Opening another file resets them, including when you return to the previous video. **Snap for Copy** lives in the one-off **Native** export sheet.
 
 **GIF** uses a two-pass palette with adjustable frame rate, width, colour count, dithering and looping.
 
@@ -89,19 +97,33 @@ vide writes a temporary file before replacing the destination. For native export
 
 ## Controls & Shortcuts
 
+Press `?` during playback for the complete reference, including remapping and conflict detection. On macOS use Command for Ctrl shortcuts. See the [player and trimming guide](docs/player-and-trim.md) for setup, naming tokens, behavior and verification.
+
 | Action | Shortcut / Gesture |
 | --- | --- |
 | Toggle HUD visibility | Single-click video (move mouse to reveal again) |
 | Drag borderless window | Click and drag video or top strip |
 | Toggle Fullscreen | `F` or Double-click video |
-| Play / Pause | `Space` |
+| Play / Pause / temporarily accelerate | Tap `Space` / hold it for 2× during playback |
+| Folder list / Chapters / Go to | `Ctrl+Tab` / `C` / `Ctrl+G` |
+| Settings / Diagnostics / Tracks | `Ctrl+,` / `Ctrl+I` / `Ctrl+T` |
+| Save frame / Copy frame / Copy timestamp | `S` / `Ctrl+C` / `Ctrl+Shift+C` |
+| Pin window / Picture in picture | `Ctrl+P` / `P` |
+| Slower / Faster / Normal speed | `[` / `]` / `Backspace` |
+| Jump to 0–90% / Undo seek | `0` through `9` / `Ctrl+Backspace` |
+| Set A, set B, clear repeat | `B` during ordinary playback |
 | Seek backward / forward | `Left` / `Right` (10 s by default). Hold `Shift` for twice the interval, at least 30 s |
 | Step frame backward / forward | `,` / `.` (or `Left` / `Right` while paused in Trim mode) |
 | Volume / Mute | `Up` / `Down`, Mouse Wheel / `M` |
 | Previous / Next file in folder | `PageUp` / `PageDown` or Side Edge Arrows |
 | Toggle Trim mode | `T` |
 | Set Trim In / Out point | `I` / `O` |
-| Open Export Clip sheet | `Ctrl+E` |
+| Jump to IN / OUT | `Shift+I` / `Shift+O` |
+| Undo / Redo trim change | `Ctrl+Z` / `Ctrl+Y` |
+| Zoom / Pan timeline | `Ctrl+Scroll` / `Shift+Scroll` |
+| Fit selection / Full timeline | `Shift+F` / `Shift+R` |
+| Trim tools / Export Clip sheet | `Ctrl+U` / `Ctrl+E` |
+| Quick Export / Export queue | `Ctrl+Shift+E` / `Ctrl+J` |
 | Rename current video | Click filename in playback bar |
 | Open file(s) | `Ctrl+O` or Drag & Drop files/folders |
 | Toggle Subtitles / Cycle Fit mode | `V` / `A` |
@@ -201,7 +223,7 @@ crates/
 ├── media-index     # MP4/MOV header index, streaming cancellable ffprobe packet indexer & stream prober
 ├── navigation      # Implicit folder playlist, Explorer natural sort, debounced notify folder watcher
 ├── media-library   # Bundled SQLite store (resume positions, recents, cached frame indexes, settings, HW encoders)
-├── ffmpeg-worker   # Tool discovery, HW encoder probing, Native/GIF export planner, atomic Copy/Smart/Full/GIF executor
+├── ffmpeg-worker   # Tool discovery, HW encoder probing, Native, Custom and GIF planning, encoding and verification
 ├── playback-mpv    # Dynamic libmpv-2.dll loader, lock-free position reads, coalesced seeking, OpenGL FBO renderer
 └── vide            # Desktop GUI shell (winit + glutin + glow + egui), Win32 DWM/aspect-lock, ArtCraft HUD
 ```
