@@ -49,7 +49,7 @@ Check [GitHub Releases](https://github.com/YotGun/vide/releases) for available b
 - **Navigation** follows the current folder. Click the file counter or press `Ctrl+Tab` to search, sort or shuffle. Open more files in the running window, rename a file from the playback bar or move it to the Recycle Bin or Trash after confirmation.
 - **Indexing** reads supported MP4/MOV sample tables directly. Other files, including MKV and TS, use an FFprobe scan. vide caches indexes locally.
 - **Copy a frame** with the camera button. Right-click it to save a PNG beside the video or in a folder you choose. The adjacent picture-in-picture button opens the compact player.
-- **Resume** is optional. Enable **Resume where you left off** in **Settings → Playback** to use saved positions.
+- **Resume** is optional. Enable **Resume playback position** in **Settings → Playback** to use saved positions.
 - **Check for updates** contacts GitHub when clicked and links to newer releases. It does not install updates.
 
 ## Trimming and export
@@ -61,7 +61,7 @@ Click **IN** or **OUT** to enter seconds or a timestamp such as `01:23.500`. Pre
 | Native export method | When vide uses it | Video quality |
 |---|---|---|
 | Stream copy | The index, codec and both boundaries allow copying. With reordered frames, the frame after OUT generally needs to be a keyframe or the clip must reach the end. | Original compressed video |
-| Edit list | Optional for compatible MP4/MOV files, including HEVC. Enable **MP4/MOV: Exact cut by hiding frames** in **Settings → Export**. | Original compressed video, with extra frames hidden |
+| Edit list | Optional for compatible MP4/MOV files, including HEVC. Enable **Exact cut via MP4/MOV edit list** in **Settings → Export**. | Original compressed video, with extra frames hidden |
 | Smart Render | Eligible H.264 cuts with a middle section that can be copied safely | Re-encoded edges and original middle |
 | Full encode | Other cuts, including incompatible open GOPs, or fallback after a failed copy or smart render | Re-encoded throughout |
 
@@ -71,7 +71,7 @@ vide stages each clip in its own temporary folder. It verifies the clip before p
 
 **Custom** re-encodes to MP4. High, Medium and Low balance detail against size. Target sets a maximum in decimal MB for the complete file, including audio and container overhead. FPS and resolution start at Source and only reduce the source. A failed size check leaves the destination untouched.
 
-**Quick Export** saves your folder, naming pattern and Native or Custom settings. Press `Ctrl+Shift+E` to open setup the first time. Choose **Save Quick Export**, then use the black **Quick Export** button or the shortcut to queue the current selection. Review progress and results with `Ctrl+J`. Changes in the one-off sheet stay separate.
+**Quick Export** saves your folder, naming pattern and Native or Custom settings. Click **Quick Export** or press `Ctrl+Shift+E` to immediately queue the current selection using your saved preset (or defaults beside the source file). Configure it anytime under **… → Quick Export Settings** or **Settings → Export**, and review progress and results with `Ctrl+J`. Changes in the one-off sheet stay separate.
 
 **Trim tools** live under the **…** button beside **Quick Export**. Press `Ctrl+U` to open Quick Export settings, review the queue, fit the selection or save named ranges. The waveform appears automatically for videos with audio. IN and OUT stay set when you leave Trim. Opening another file resets them, including when you return to the previous video. **Snap for Copy** lives in the one-off **Native** export sheet.
 
@@ -120,7 +120,7 @@ Press `?` during playback for the complete reference, including remapping and co
 | Set Trim In / Out point | `I` / `O` |
 | Jump to IN / OUT | `Shift+I` / `Shift+O` |
 | Undo / Redo trim change | `Ctrl+Z` / `Ctrl+Y` |
-| Zoom / Pan timeline | `Ctrl+Scroll` / `Shift+Scroll` |
+| Zoom / Pan timeline | `Ctrl+Scroll` / `Scroll` |
 | Fit selection / Full timeline | `Shift+F` / `Shift+R` |
 | Trim tools / Export Clip sheet | `Ctrl+U` / `Ctrl+E` |
 | Quick Export / Export queue | `Ctrl+Shift+E` / `Ctrl+J` |
