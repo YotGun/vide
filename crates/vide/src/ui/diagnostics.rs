@@ -55,33 +55,41 @@ pub(super) fn draw(
             ui.set_max_size(rect.size());
             ui.spacing_mut().item_spacing = vec2(0., 0.);
             let panel = Rect::from_min_size(ui.min_rect().min, rect.size());
-            let head_h = 54.0;
+            let head_h = 58.0;
             let head = Rect::from_min_size(panel.min, vec2(width, head_h));
             let p = ui.painter().clone();
             p.rect_filled(panel, 0., BG_RAISED);
 
             let pad = 18.0;
             let left = head.left() + pad;
-            p.text(
-                pos2(left, head.center().y - 10.0),
-                Align2::LEFT_CENTER,
-                "VIDE  /  INSPECT",
-                mono(T_LABEL),
-                INK_FAINT,
-            );
-            p.text(
-                pos2(left, head.center().y + 9.0),
-                Align2::LEFT_CENTER,
-                "MEDIA INFO & DIAGNOSTICS",
-                mono(T_SHEET_TITLE),
-                INK_STRONG,
-            );
-
             let close = Rect::from_center_size(
                 pos2(head.right() - pad - 31., head.center().y),
                 vec2(62., 26.),
             );
-            let copy = close.translate(vec2(-68., 0.));
+            let copy = close.translate(vec2(-70., 0.));
+            let head_text_max_w = (copy.left() - 12.0 - left).max(60.0);
+            let eyebrow_g =
+                p.layout_no_wrap("VIDE  /  INSPECT".to_owned(), mono(T_LABEL), INK_FAINT);
+            let mut title_job = egui::text::LayoutJob::simple_singleline(
+                "MEDIA INFO & DIAGNOSTICS".to_owned(),
+                mono(T_SHEET_TITLE),
+                INK_STRONG,
+            );
+            title_job.wrap.max_width = head_text_max_w;
+            title_job.wrap.max_rows = 1;
+            title_job.wrap.break_anywhere = true;
+            let title_g = p.layout_job(title_job);
+            let title_right = left + title_g.size().x;
+            let stack_gap = 4.0;
+            let stack_h = eyebrow_g.size().y + stack_gap + title_g.size().y;
+            let stack_top = head.center().y - stack_h * 0.5;
+            p.galley(pos2(left, stack_top), eyebrow_g.clone(), INK_FAINT);
+            p.galley(
+                pos2(left, stack_top + eyebrow_g.size().y + stack_gap),
+                title_g,
+                INK_STRONG,
+            );
+
             let copied = state
                 .player
                 .diagnostics_copied_at
@@ -104,13 +112,19 @@ pub(super) fn draw(
                 state.req_copy_diagnostics = Some(state.build_diagnostics_text());
                 state.player.diagnostics_copied_at = Some(Instant::now());
             }
+            let head_line_y = head.bottom().round() + 0.5;
             p.line_segment(
-                [head.left_bottom(), head.right_bottom()],
+                [
+                    pos2(panel.min.x + 1.0, head_line_y),
+                    pos2(panel.max.x - 1.0, head_line_y),
+                ],
                 Stroke::new(1.0_f32, LINE_SOLID),
             );
 
-            let body =
-                Rect::from_min_max(pos2(left, head.bottom() + 1.), panel.max - vec2(6., 10.));
+            let body = Rect::from_min_max(
+                pos2(left, head.bottom().round() + 1.0),
+                pos2(panel.max.x - 6.0, panel.max.y - 1.0),
+            );
             let mut ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(body)
@@ -157,9 +171,9 @@ pub(super) fn draw(
                 ui.set_width(w);
                 let col = (w * 0.34).clamp(112.0, 168.0).round();
                 for (i, section) in state.diagnostics().into_iter().enumerate() {
-                    ui.add_space(if i == 0 { 12.0 } else { 16.0 });
+                    ui.add_space(if i == 0 { 14.0 } else { 16.0 });
                     draw_section_header(ui, i + 1, &section.title.to_uppercase(), None, w);
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     for (label, value) in section.rows {
                         let text = ui.painter().layout(
                             value.to_uppercase(),
@@ -176,10 +190,14 @@ pub(super) fn draw(
                         let row_h = lbl.size().y.max(text.size().y) + 6.0;
                         let (r, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
                         if ui.is_rect_visible(r) {
-                            ui.painter()
-                                .galley(pos2(r.min.x, r.min.y + 3.0), lbl, INK_MUTED);
+                            let val_line_h =
+                                text.rows.first().map_or(text.size().y, |row| row.height());
+                            let lbl_line_h =
+                                lbl.rows.first().map_or(lbl.size().y, |row| row.height());
+                            let lbl_y = r.min.y + 3.0 + (val_line_h - lbl_line_h) * 0.5;
+                            ui.painter().galley(pos2(r.min.x, lbl_y), lbl, INK_MUTED);
                             ui.painter().galley(
-                                pos2(r.min.x + col, r.min.y + 2.0),
+                                pos2(r.min.x + col, r.min.y + 3.0),
                                 text,
                                 INK_STRONG,
                             );
@@ -190,11 +208,16 @@ pub(super) fn draw(
             });
             let limit = (output.content_size.y - output.inner_rect.height()).max(0.);
             ctx.data_mut(|d| d.insert_temp(id.with("limit"), limit));
-            if limit > 0. && width > 460. {
+            let scroll_hint = "↑ ↓  SCROLL";
+            let scroll_hint_w = p
+                .layout_no_wrap(scroll_hint.to_owned(), mono(T_LABEL), INK_FAINT)
+                .size()
+                .x;
+            if limit > 0. && copy.left() - 12.0 - scroll_hint_w > title_right + 14.0 {
                 p.text(
                     pos2(copy.left() - 12.0, head.center().y),
                     Align2::RIGHT_CENTER,
-                    "↑ ↓  SCROLL",
+                    scroll_hint,
                     mono(T_LABEL),
                     INK_FAINT,
                 );

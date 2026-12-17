@@ -41,19 +41,19 @@ pub(super) fn field(
     let (r, _) = ui.allocate_exact_size(vec2(w, H_FORM_ROW), Sense::hover());
     ui.painter().rect_filled(r, 0., BG_SUNKEN);
     let resp = ui.put(
-        r.shrink2(vec2(8., 2.)),
+        r.shrink2(vec2(10., 2.)),
         egui::TextEdit::singleline(buf)
             .id(Id::new(("field", id)))
             .font(mono(T_CONTROL))
             .hint_text(
                 egui::RichText::new(hint)
                     .font(mono(T_CONTROL))
-                    .color(INK_MUTED),
+                    .color(INK_FAINT),
             )
             .text_color(INK_STRONG)
             .frame(false)
             .vertical_align(Align::Center)
-            .desired_width((w - 16.).max(24.)),
+            .desired_width((w - 20.).max(24.)),
     );
     if resp.gained_focus() {
         resp.scroll_to_me(None);
@@ -111,7 +111,7 @@ pub(super) fn quality(
     quick: bool,
 ) -> bool {
     let old = *s;
-    let gap = if quick { 4. } else { 8. };
+    let gap = if quick { 4. } else { 10. };
     let id = |name: &str| format!("{}-{name}", if quick { "quick" } else { "sheet" });
     let mut preset = |ui: &mut egui::Ui| {
         artcraft_segmented_strip(
@@ -191,7 +191,7 @@ pub(super) fn quality(
                         "INCREASE TARGET"
                     };
                     let r = Rect::from_min_max(pos2(slot.left() + 174., slot.top()), slot.max);
-                    ui.painter().text(
+                    ui.painter().with_clip_rect(r).text(
                         r.left_center(),
                         Align2::LEFT_CENTER,
                         label,
@@ -252,8 +252,9 @@ pub(super) fn quality(
     if quick {
         return old != *s;
     }
-    ui.add_space(S_SM);
-    if let Some(v) = video {
+    // 4×28 + 3×10 + 14 + 24 = exact 180px, pixel-aligned with GIF and Native tabs!
+    ui.add_space(14.0);
+    let summary = if let Some(v) = video {
         let (x, y) = s.dimensions(v);
         let fps = if s.fps == 0 {
             source
@@ -268,10 +269,26 @@ pub(super) fn quality(
             format!("{fps:.2} FPS")
         };
         let method = if target { "  /  MP4 RE-ENCODE" } else { "" };
-        caption(ui, &format!("{x}×{y}  /  {rate}{method}"), INK_MUTED);
+        format!("{x}×{y}  /  {rate}{method}")
     } else {
-        caption(ui, "SOURCE LIMITS APPLY", INK_MUTED)
-    }
+        "SOURCE LIMITS APPLY".to_owned()
+    };
+    let (sum_r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+    ui.painter().text(
+        sum_r.left_center(),
+        Align2::LEFT_CENTER,
+        "OUTPUT",
+        mono(T_LABEL),
+        INK_FAINT,
+    );
+    let val_r = Rect::from_min_max(pos2(sum_r.min.x + 78.0, sum_r.min.y), sum_r.max);
+    ui.painter().with_clip_rect(val_r).text(
+        val_r.right_center(),
+        Align2::RIGHT_CENTER,
+        &summary,
+        mono(T_LABEL),
+        INK_MUTED,
+    );
     old != *s
 }
 
@@ -492,7 +509,7 @@ fn quick_fields(
     artcraft_form_row(ui, "SAVE TO", w, |ui| {
         let available = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(available, H_FORM_ROW), Sense::hover());
-        let left = Rect::from_min_max(r.min, r.max - vec2(76., 0.));
+        let left = Rect::from_min_max(r.min, r.max - vec2(74., 0.));
         let changed = ui
             .allocate_new_ui(egui::UiBuilder::new().max_rect(left), |ui| {
                 artcraft_segmented_strip(
@@ -694,7 +711,7 @@ pub(super) fn quick_inline(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     let sel = s.build_trim_selection();
     let dur = sel.as_ref().map_or(0, |t| t.duration_us());
     let (browse, valid) = quick_fields(ui, s, &mut q, w, dur, false, "set_quick");
-    ui.add_space(S_SM);
+    ui.add_space(10.0);
     let (footer, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
     let saved = q == s.settings.quick;
     if artcraft_primary_btn_at(
@@ -730,7 +747,7 @@ pub(super) fn quick(ui: &mut egui::Ui, s: &mut AppState, w: f32, h: f32, reset: 
     menu_scroll(ui, "quick_settings", reset)
         .auto_shrink([false, true])
         .min_scrolled_height(24.)
-        .max_height((h - 36.).max(40.))
+        .max_height((h - 38.).max(40.))
         .show(ui, |ui| {
             ui.set_max_width(w);
             ui.spacing_mut().item_spacing = vec2(0., 0.);
@@ -738,7 +755,7 @@ pub(super) fn quick(ui: &mut egui::Ui, s: &mut AppState, w: f32, h: f32, reset: 
             browse = b;
             valid = v;
         });
-    ui.add_space(S_SM);
+    ui.add_space(10.0);
     let (footer, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
     let saved = q == s.settings.quick;
     if artcraft_primary_btn_at(

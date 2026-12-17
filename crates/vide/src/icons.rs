@@ -318,13 +318,17 @@ pub fn paint_win_maximize(painter: &Painter, center: Pos2, maximized: bool, colo
     let cy = snap(center.y);
     let stroke = Stroke::new(1.25_f32, color);
     if maximized {
-        // Sharp 0px overlapping restore squares
+        // Sharp 0px overlapping restore squares connected cleanly to the front frame
         let front = Rect::from_center_size(pos2(cx - 1.0, cy + 1.0), vec2(8.0, 8.0));
         painter.rect_stroke(front, 0.0, stroke, StrokeKind::Inside);
-        let back_tl = pos2(cx - 2.5, cy - 5.0);
-        let back_tr = pos2(cx + 5.0, cy - 5.0);
-        let back_br = pos2(cx + 5.0, cy + 2.5);
-        painter.add(Shape::line(vec![back_tl, back_tr, back_br], stroke));
+        let back = vec![
+            pos2(cx - 2.5, cy - 3.0),
+            pos2(cx - 2.5, cy - 5.0),
+            pos2(cx + 5.0, cy - 5.0),
+            pos2(cx + 5.0, cy + 2.5),
+            pos2(cx + 3.0, cy + 2.5),
+        ];
+        painter.add(Shape::line(back, stroke));
     } else {
         let r = Rect::from_center_size(pos2(cx, cy), vec2(10.0, 10.0));
         painter.rect_stroke(r, 0.0, stroke, StrokeKind::Inside);
@@ -411,13 +415,13 @@ pub fn paint_capture(p: &Painter, c: Pos2, color: Color32, checked: bool) {
         (6, 11, 4, 1),
     ];
     let tick = &[
-        (2, 8, 2, 2),
-        (4, 10, 2, 2),
-        (6, 12, 2, 2),
-        (8, 10, 2, 2),
-        (10, 8, 2, 2),
-        (12, 6, 2, 2),
-        (14, 4, 2, 2),
+        (1, 7, 2, 2),
+        (3, 9, 2, 2),
+        (5, 11, 2, 2),
+        (7, 9, 2, 2),
+        (9, 7, 2, 2),
+        (11, 5, 2, 2),
+        (13, 3, 2, 2),
     ];
     paint_pixel_rects(p, c, 16., color, if checked { tick } else { camera });
 }

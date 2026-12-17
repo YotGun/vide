@@ -14,18 +14,18 @@ fn menu_btn(
     let r = flat_icon_btn(ui, rect, id, alpha, active, |p, c, col| {
         if kind == ActivePopover::Folder {
             let text_r = p.text(
-                pos2(rect.left() + 7.0, c.y),
+                pos2(rect.left() + 8.0, c.y),
                 Align2::LEFT_CENTER,
                 label,
                 mono(T_LABEL),
                 col,
             );
-            icons::paint_chevron_down(p, pos2(text_r.right() + 7.0, c.y + 0.5), 6.5, 1.35, col);
+            icons::paint_chevron_down(p, pos2(text_r.right() + 8.4, c.y + 0.5), 6.5, 1.35, col);
         } else {
             p.text(c, Align2::CENTER_CENTER, label, mono(T_LABEL), col);
         }
     });
-    if kind == ActivePopover::Folder && !active {
+    if matches!(kind, ActivePopover::Folder | ActivePopover::Queue) && !active {
         ui.painter().rect_stroke(
             rect,
             0.0,
@@ -53,6 +53,8 @@ struct Chip<'a> {
     label: &'a str,
     tip: &'a str,
     accent: bool,
+    chevron: bool,
+    height: f32,
     alpha: f32,
 }
 
@@ -62,16 +64,19 @@ fn status_chip(
     right_center: Pos2,
     chip: Chip<'_>,
 ) -> (f32, egui::Response) {
-    let w = (ui
+    let text_w = ui
         .painter()
         .layout_no_wrap(chip.label.to_owned(), mono(T_MICRO), INK_PRIMARY)
         .size()
-        .x
-        + 12.0)
-        .ceil();
+        .x;
+    let w = if chip.chevron {
+        (text_w + 25.0).ceil()
+    } else {
+        (text_w + 14.0).ceil()
+    };
     let rect = Rect::from_min_size(
-        pos2(right_center.x - w, right_center.y - 10.0),
-        vec2(w, 20.0),
+        pos2(right_center.x - w, right_center.y - chip.height * 0.5),
+        vec2(w, chip.height),
     );
     let resp = ui
         .interact(rect, Id::new(("chip", chip.id)), Sense::click())
@@ -96,13 +101,30 @@ fn status_chip(
         Stroke::new(1.0_f32, with_alpha(border, chip.alpha)),
         StrokeKind::Inside,
     );
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        chip.label,
-        mono(T_MICRO),
-        with_alpha(fg, chip.alpha),
-    );
+    if chip.chevron {
+        let tr = p.text(
+            pos2(rect.left() + 7.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            chip.label,
+            mono(T_MICRO),
+            with_alpha(fg, chip.alpha),
+        );
+        icons::paint_chevron_down(
+            p,
+            pos2(tr.right() + 7.8, rect.center().y + 0.5),
+            6.0,
+            1.3,
+            with_alpha(fg, chip.alpha),
+        );
+    } else {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            chip.label,
+            mono(T_MICRO),
+            with_alpha(fg, chip.alpha),
+        );
+    }
     artcraft_hover_tip(s, ui.ctx(), &resp, chip.id, chip.tip);
     if resp.clicked() {
         note_control_click(ui.ctx());
@@ -110,7 +132,14 @@ fn status_chip(
     (w + 4.0, resp)
 }
 
-fn queue_badge(ui: &mut egui::Ui, s: &mut AppState, right: f32, y: f32, alpha: f32) -> f32 {
+fn queue_badge(
+    ui: &mut egui::Ui,
+    s: &mut AppState,
+    right: f32,
+    y: f32,
+    height: f32,
+    alpha: f32,
+) -> f32 {
     if !s.queue.visible() {
         return 0.;
     }
@@ -137,13 +166,20 @@ fn queue_badge(ui: &mut egui::Ui, s: &mut AppState, right: f32, y: f32, alpha: f
     } else {
         format!("JOBS {}", s.queue.results.len())
     };
-    let w = 64.;
-    let rect = Rect::from_center_size(pos2(right - w * 0.5, y), vec2(w, 22.));
+    let w = (ui
+        .painter()
+        .layout_no_wrap(label.clone(), mono(T_LABEL), INK_PRIMARY)
+        .size()
+        .x
+        + 16.0)
+        .ceil()
+        .max(64.0);
+    let rect = Rect::from_center_size(pos2(right - w * 0.5, y), vec2(w, height));
     menu_btn(ui, s, rect, "jobs", &label, ActivePopover::Queue, alpha);
     if let Some(p) = &s.export_progress {
         let f = smooth_scrubber(ui.ctx(), Id::new("queue_value"), p.fraction, 0.065, false);
         ui.painter().rect_filled(
-            Rect::from_min_size(rect.left_bottom(), vec2(w * f, 1.)),
+            Rect::from_min_size(rect.left_bottom() - vec2(0., 2.), vec2(w * f, 2.)),
             0.,
             with_alpha(ACCENT, alpha),
         );
@@ -152,7 +188,7 @@ fn queue_badge(ui: &mut egui::Ui, s: &mut AppState, right: f32, y: f32, alpha: f
             .data_mut(|d| d.remove::<f32>(Id::new("queue_value")));
         if issue {
             ui.painter().rect_filled(
-                Rect::from_min_size(rect.left_bottom(), vec2(w, 1.)),
+                Rect::from_min_size(rect.left_bottom() - vec2(0., 2.), vec2(w, 2.)),
                 0.,
                 with_alpha(DANGER_RED, alpha),
             );
@@ -168,13 +204,14 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
         .folder_pos_cached
         .clone()
         .unwrap_or_else(|| "1 / 1".into());
-    // Reserve space for label + chevron + horizontal padding so it clearly reads as a dropdown.
-    let width = ui
+    // Reserve symmetric 8px left/right padding + 5.5px gap + 6.5px chevron.
+    let width = (ui
         .painter()
         .layout_no_wrap(folder.clone(), mono(T_LABEL), INK_PRIMARY)
         .size()
         .x
-        + 24.;
+        + 27.)
+        .ceil();
     menu_btn(
         ui,
         s,
@@ -227,7 +264,7 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
         let chev = flat_icon_btn(ui, chev_rect, "capture_menu", a, frame_open, |p, c, col| {
             icons::paint_chevron_down(p, c + vec2(0., 0.5), 6.5, 1.35, col);
         });
-        artcraft_hover_tip(s, ui.ctx(), &chev, "capture_menu", "SAVE FRAME AS PNG…");
+        artcraft_hover_tip(s, ui.ctx(), &chev, "capture_menu", "SAVE FRAME AS PNG");
         if chev.clicked() {
             if s.active_popover != ActivePopover::Frame {
                 s.player.trigger = Some(chev.id);
@@ -275,10 +312,10 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
             "capture",
             s.player.capture_error.as_deref().unwrap_or("COPY FRAME"),
         );
-        x = cam_rect.left() - 4.;
+        x = cam_rect.left() - 6.;
     }
 
-    x -= queue_badge(ui, s, x, y, a);
+    x -= queue_badge(ui, s, x, y, 22.0, a);
 
     // Clickable Chapters chip when video has chapters and bar has breathing room
     if !s.snapshot.chapters.is_empty() && x - r.left() > 210. {
@@ -287,7 +324,7 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
             .chapters
             .partition_point(|c| c.start_secs <= s.display_position_secs() + 0.001)
             .max(1);
-        let lbl = format!("CH {cur}/{} ▾", s.snapshot.chapters.len());
+        let lbl = format!("CH {cur}/{}", s.snapshot.chapters.len());
         let (used, resp) = status_chip(
             ui,
             s,
@@ -297,6 +334,8 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
                 label: &lbl,
                 tip: "CHAPTERS",
                 accent: s.active_popover == ActivePopover::Chapters,
+                chevron: true,
+                height: 22.0,
                 alpha: a,
             },
         );
@@ -330,6 +369,8 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
                     label: &lbl,
                     tip: "CLICK TO CANCEL SLEEP TIMER",
                     accent: true,
+                    chevron: false,
+                    height: 22.0,
                     alpha: a,
                 },
             );
@@ -352,6 +393,8 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
                 label: &lbl,
                 tip: "CLICK TO RESET ROTATION TO 0°",
                 accent: true,
+                chevron: false,
+                height: 22.0,
                 alpha: a,
             },
         );
@@ -382,6 +425,8 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
                 label: lbl,
                 tip,
                 accent: true,
+                chevron: false,
+                height: 22.0,
                 alpha: a,
             },
         );
@@ -401,6 +446,8 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
                 label: "LOOP",
                 tip: "LOOP FILE ON  /  CLICK TO DISABLE",
                 accent: true,
+                chevron: false,
+                height: 22.0,
                 alpha: a,
             },
         );
@@ -503,7 +550,7 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
 
     let mut used = r.right() - quick.left() + S_SM;
     if r.width() >= 460. {
-        used += queue_badge(ui, s, r.right() - used, y, 1.);
+        used += queue_badge(ui, s, r.right() - used, y, 24.0, 1.);
     } else if s.queue.visible() {
         let progress = s
             .export_progress
@@ -540,6 +587,8 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
                 label: &lbl,
                 tip: "RESET FULL TIMELINE",
                 accent: true,
+                chevron: false,
+                height: 24.0,
                 alpha: 1.0,
             },
         );
@@ -549,10 +598,10 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
         used += cw;
     }
 
-    // Compact Undo / Redo icon buttons on wider windows
+    // Compact Undo / Redo icon buttons on wider windows (24px tall matching Row 1, 4px gap)
     if r.width() >= 680. && (s.can_undo_trim() || s.can_redo_trim()) {
-        let redo_rect = Rect::from_center_size(pos2(r.right() - used - 12., y), vec2(24., 22.));
-        let undo_rect = Rect::from_center_size(pos2(redo_rect.left() - 14., y), vec2(24., 22.));
+        let redo_rect = Rect::from_center_size(pos2(r.right() - used - 12., y), vec2(24., 24.));
+        let undo_rect = Rect::from_center_size(pos2(redo_rect.left() - 16., y), vec2(24., 24.));
         let can_redo = s.can_redo_trim();
         let can_undo = s.can_undo_trim();
         let rr = flat_icon_btn(
@@ -579,7 +628,7 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
         if can_undo && ur.clicked() {
             s.undo_trim(false);
         }
-        used += 56.0;
+        used += 60.0;
     }
 
     used
@@ -677,22 +726,39 @@ pub(super) fn thumbnail(
             }
         }
     }
-    let text = r.top() + image_h + 12.;
-    p.text(
-        pos2(center, text),
-        Align2::CENTER_CENTER,
-        time,
-        mono(T_LABEL),
-        with_alpha(INK_PRIMARY, alpha),
-    );
+    let footer_top = r.top() + image_h;
     if let Some(t) = title {
-        let clip = r.shrink(6.);
-        let upper = t.to_uppercase();
-        let galley = playback_title(&p, &upper, w - 16.);
-        p.with_clip_rect(clip).galley_with_override_text_color(
-            pos2(center - galley.size().x * 0.5, text + 11.),
-            galley,
+        let time_g = p.layout_no_wrap(time, mono(T_LABEL), with_alpha(INK_PRIMARY, alpha));
+        let mut title_job = egui::text::LayoutJob::simple_singleline(
+            t.to_uppercase(),
+            mono(T_LABEL),
             with_alpha(INK_MUTED, alpha),
+        );
+        title_job.wrap.max_width = w - 16.0;
+        title_job.wrap.max_rows = 1;
+        title_job.wrap.break_anywhere = true;
+        let title_g = p.layout_job(title_job);
+        let gap = 4.0;
+        let stack_h = time_g.size().y + gap + title_g.size().y;
+        let y0 = footer_top + (text_h - stack_h) * 0.5;
+        p.galley(
+            pos2(center - time_g.size().x * 0.5, y0),
+            time_g.clone(),
+            with_alpha(INK_PRIMARY, alpha),
+        );
+        let clip = r.shrink(6.);
+        p.with_clip_rect(clip).galley(
+            pos2(center - title_g.size().x * 0.5, y0 + time_g.size().y + gap),
+            title_g,
+            with_alpha(INK_MUTED, alpha),
+        );
+    } else {
+        p.text(
+            pos2(center, footer_top + text_h * 0.5),
+            Align2::CENTER_CENTER,
+            time,
+            mono(T_LABEL),
+            with_alpha(INK_PRIMARY, alpha),
         );
     }
 }
@@ -720,6 +786,7 @@ pub(super) fn compact(ctx: &egui::Context, s: &mut AppState, screen: Rect) -> bo
             if !s.player.compact {
                 ui.disable();
             }
+            let _ = ui.allocate_exact_size(r.size(), Sense::hover());
             ui.painter().rect_filled(r, 0., BG_RAISED);
             ui.painter()
                 .rect_stroke(r, 0., Stroke::new(1.0_f32, LINE_STRONG), StrokeKind::Inside);

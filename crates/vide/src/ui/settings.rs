@@ -350,11 +350,13 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
         508.0
     };
 
+    let modal_rect = Rect::from_center_size(
+        screen.center() + vec2(0.0, if compact { 0.0 } else { -6.0 } + slide),
+        vec2(modal_w, modal_h),
+    );
     let modal_resp = egui::Area::new(Id::new("settings_modal"))
-        .anchor(
-            Align2::CENTER_CENTER,
-            vec2(0.0, if compact { 0.0 } else { -6.0 } + slide),
-        )
+        .fixed_pos(modal_rect.min)
+        .constrain(false)
         .movable(false)
         .interactable(interactive)
         .order(Order::Foreground)
@@ -393,16 +395,17 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
                 state.player.remapping = None;
                 state.player.conflict = None;
             }
+            let head_line_y = head.bottom().round() + 0.5;
             p.line_segment(
                 [
-                    pos2(panel.min.x + 1.0, head.bottom()),
-                    pos2(panel.max.x - 1.0, head.bottom()),
+                    pos2(panel.min.x + 1.0, head_line_y),
+                    pos2(panel.max.x - 1.0, head_line_y),
                 ],
                 Stroke::new(1.0_f32, LINE_SOLID),
             );
 
             let body = Rect::from_min_max(
-                pos2(panel.min.x + 1.0, head.bottom() + 1.0),
+                pos2(panel.min.x + 1.0, head.bottom().round() + 1.0),
                 pos2(panel.max.x - 1.0, panel.max.y - 1.0),
             );
             if compact {
@@ -438,18 +441,19 @@ fn draw_two_pane_body(ui: &mut egui::Ui, s: &mut AppState, body: Rect) {
     );
 
     // Left Sidebar: Search + 7 Categories + Pinned Footer (Media Info & Updates)
+    // Exact 65px footer height (1px hairline + 8px + 26px + 4px + 26px) keeps exact 12px bottom margin!
     let rail_inner = rail.shrink2(vec2(12.0, 12.0));
-    let footer_h = 68.0;
+    let footer_h = 65.0;
+    let foot_rect = Rect::from_min_max(
+        pos2(rail_inner.min.x, rail_inner.max.y - footer_h),
+        rail_inner.max,
+    );
     let nav_rect = Rect::from_min_max(
         rail_inner.min,
         pos2(
             rail_inner.max.x,
-            (rail_inner.max.y - footer_h).max(rail_inner.min.y + 40.0),
+            (foot_rect.min.y - 8.0).max(rail_inner.min.y + 40.0),
         ),
-    );
-    let foot_rect = Rect::from_min_max(
-        pos2(rail_inner.min.x, rail_inner.max.y - footer_h + 6.0),
-        rail_inner.max,
     );
 
     ui.allocate_new_ui(
@@ -586,8 +590,8 @@ fn draw_search_input(ui: &mut egui::Ui, s: &mut AppState, id: &str, w: f32) {
     ui.painter().rect_filled(r, 0.0, BG_SUNKEN);
     let clear_w = if has_text { 24.0 } else { 0.0 };
     let edit_rect = Rect::from_min_max(
-        r.min + vec2(8.0, 2.0),
-        pos2(r.max.x - 8.0 - clear_w, r.max.y - 2.0),
+        r.min + vec2(10.0, 2.0),
+        pos2(r.max.x - 10.0 - clear_w, r.max.y - 2.0),
     );
     let resp = ui.put(
         edit_rect,
@@ -764,126 +768,132 @@ fn draw_content_pane(ui: &mut egui::Ui, s: &mut AppState, pane: Rect, gutter: f3
     let tab_slide = (1.0 - tab_a) * 6.0;
     let animated = pane.translate(vec2(0.0, tab_slide));
 
-    ui.allocate_new_ui(
+    let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(animated)
             .layout(Layout::top_down(Align::Min)),
-        |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(pane));
-            ui.multiply_opacity(tab_a);
+    );
+    let ui = &mut child;
+    ui.set_clip_rect(ui.clip_rect().intersect(pane));
+    ui.multiply_opacity(tab_a);
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+    let query = s.player.settings_search.trim().to_lowercase();
+    let w = (pane.width() - gutter).max(160.0);
+    let pin_shortcuts_header = query.is_empty()
+        && s.settings_category == SettingsCategory::Shortcuts
+        && pane.height() >= 190.0;
+
+    if pin_shortcuts_header {
+        // Align bordered filter bar top to exact 14px from pane top (matching 14px bottom margin).
+        ui.add_space(2.0);
+        draw_shortcuts_header(ui, s, w);
+        ui.add_space(10.0);
+    }
+
+    let avail_h = (animated.bottom() - ui.cursor().top()).max(20.0);
+    menu_scroll(ui, ("settings_pane", s.settings_category as u8), reset)
+        .auto_shrink([false, false])
+        .max_height(avail_h)
+        .show(ui, |ui| {
+            ui.set_max_width(w);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let mut changed = false;
 
-            let query = s.player.settings_search.trim().to_lowercase();
-            let w = (pane.width() - gutter).max(160.0);
-            let pin_shortcuts_header = query.is_empty()
-                && s.settings_category == SettingsCategory::Shortcuts
-                && pane.height() >= 190.0;
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.remove::<Vec<String>>(Id::new("settings_rendered_sections")));
 
-            if pin_shortcuts_header {
-                draw_shortcuts_header(ui, s, w);
-                ui.add_space(10.0);
+            if !query.is_empty() {
+                changed |= draw_search_results(ui, s, &query, w);
+            } else {
+                let mut sections = SectionCounter::new();
+                match s.settings_category {
+                    SettingsCategory::Playback => {
+                        sections.heading(ui, "BEHAVIOR", w);
+                        changed |= draw_setting(ui, s, SettingId::LoopVideo, w);
+                        ui.add_space(6.0);
+                        changed |= draw_setting(ui, s, SettingId::ResumePlayback, w);
+                        ui.add_space(6.0);
+                        changed |= draw_setting(ui, s, SettingId::RememberTracks, w);
+                        sections.heading(ui, "SEEKING", w);
+                        changed |= draw_setting(ui, s, SettingId::SkipInterval, w);
+                        sections.heading(ui, "FOLDER PLAYBACK", w);
+                        changed |= draw_setting(ui, s, SettingId::AutoAdvance, w);
+                        ui.add_space(6.0);
+                        changed |= draw_setting(ui, s, SettingId::WrapFolder, w);
+                    }
+                    SettingsCategory::VideoAudio => {
+                        sections.heading(ui, "VIDEO", w);
+                        changed |= draw_setting(ui, s, SettingId::HardwareDecode, w);
+                        ui.add_space(8.0);
+                        changed |= draw_setting(ui, s, SettingId::VideoFit, w);
+                        sections.heading(ui, "AUDIO", w);
+                        changed |= draw_setting(ui, s, SettingId::VolumeBoost, w);
+                    }
+                    SettingsCategory::Subtitles => {
+                        sections.heading(ui, "LANGUAGES", w);
+                        changed |= draw_setting(ui, s, SettingId::SubLanguages, w);
+                        sections.heading(ui, "APPEARANCE", w);
+                        changed |= draw_setting(ui, s, SettingId::SubSize, w);
+                        ui.add_space(8.0);
+                        changed |= draw_setting(ui, s, SettingId::SubPosition, w);
+                        ui.add_space(8.0);
+                        changed |= draw_setting(ui, s, SettingId::SubOutline, w);
+                        ui.add_space(8.0);
+                        changed |= draw_setting(ui, s, SettingId::SubBackground, w);
+                        sections.heading(ui, "PREVIEW", w);
+                        draw_subtitle_preview(ui, s, w);
+                    }
+                    SettingsCategory::WindowControls => {
+                        sections.heading(ui, "WINDOW", w);
+                        changed |= draw_setting(ui, s, SettingId::PinPlaying, w);
+                        ui.add_space(6.0);
+                        changed |= draw_setting(ui, s, SettingId::PauseMinimized, w);
+                        ui.add_space(6.0);
+                        changed |= draw_setting(ui, s, SettingId::LockAspect, w);
+                        ui.add_space(8.0);
+                        changed |= draw_setting(ui, s, SettingId::OpenSize, w);
+                        sections.heading(ui, "PLAYER HUD", w);
+                        changed |= draw_setting(ui, s, SettingId::ProgressLine, w);
+                        sections.heading(ui, "MOUSE CONTROLS", w);
+                        changed |= draw_setting(ui, s, SettingId::ClickAction, w);
+                        ui.add_space(10.0);
+                        changed |= draw_setting(ui, s, SettingId::ScrollAction, w);
+                    }
+                    SettingsCategory::FilesHistory => {
+                        sections.heading(ui, "RECENT FILES", w);
+                        changed |= draw_setting(ui, s, SettingId::KeepRecents, w);
+                        ui.add_space(8.0);
+                        changed |= draw_setting(ui, s, SettingId::ClearRecents, w);
+                    }
+                    SettingsCategory::Export => {
+                        sections.heading(ui, "NATIVE EXPORT", w);
+                        changed |= draw_setting(ui, s, SettingId::EditListCuts, w);
+                        ui.add_space(8.0);
+                        draw_edit_list_notice(ui, w, s.settings.edit_list_cuts);
+                        ui.add_space(8.0);
+                        changed |= draw_setting(ui, s, SettingId::CpuEncoding, w);
+                        ui.add_space(8.0);
+                        draw_encoder_status(ui, s, w);
+                        sections.heading(ui, "QUICK EXPORT PRESET", w);
+                        draw_setting(ui, s, SettingId::QuickExport, w);
+                    }
+                    SettingsCategory::Shortcuts => {
+                        if !pin_shortcuts_header {
+                            ui.add_space(2.0);
+                            draw_shortcuts_header(ui, s, w);
+                            ui.add_space(10.0);
+                        }
+                        changed |= draw_shortcuts_list(ui, s, w, &mut sections);
+                    }
+                }
             }
 
-            let avail_h = (animated.bottom() - ui.cursor().top()).max(20.0);
-            menu_scroll(ui, ("settings_pane", s.settings_category as u8), reset)
-                .auto_shrink([false, false])
-                .max_height(avail_h)
-                .show(ui, |ui| {
-                    ui.set_max_width(w);
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    let mut changed = false;
-
-                    #[cfg(test)]
-                    ui.ctx().data_mut(|d| {
-                        d.remove::<Vec<String>>(Id::new("settings_rendered_sections"))
-                    });
-
-                    if !query.is_empty() {
-                        changed |= draw_search_results(ui, s, &query, w);
-                    } else {
-                        let mut sections = SectionCounter::new();
-                        match s.settings_category {
-                            SettingsCategory::Playback => {
-                                sections.heading(ui, "BEHAVIOR", w);
-                                changed |= draw_setting(ui, s, SettingId::LoopVideo, w);
-                                changed |= draw_setting(ui, s, SettingId::ResumePlayback, w);
-                                changed |= draw_setting(ui, s, SettingId::RememberTracks, w);
-                                sections.heading(ui, "SEEKING", w);
-                                changed |= draw_setting(ui, s, SettingId::SkipInterval, w);
-                                sections.heading(ui, "FOLDER PLAYBACK", w);
-                                changed |= draw_setting(ui, s, SettingId::AutoAdvance, w);
-                                changed |= draw_setting(ui, s, SettingId::WrapFolder, w);
-                            }
-                            SettingsCategory::VideoAudio => {
-                                sections.heading(ui, "VIDEO", w);
-                                changed |= draw_setting(ui, s, SettingId::HardwareDecode, w);
-                                ui.add_space(6.0);
-                                changed |= draw_setting(ui, s, SettingId::VideoFit, w);
-                                sections.heading(ui, "AUDIO", w);
-                                changed |= draw_setting(ui, s, SettingId::VolumeBoost, w);
-                            }
-                            SettingsCategory::Subtitles => {
-                                sections.heading(ui, "LANGUAGES", w);
-                                changed |= draw_setting(ui, s, SettingId::SubLanguages, w);
-                                sections.heading(ui, "APPEARANCE", w);
-                                changed |= draw_setting(ui, s, SettingId::SubSize, w);
-                                ui.add_space(8.0);
-                                changed |= draw_setting(ui, s, SettingId::SubPosition, w);
-                                ui.add_space(8.0);
-                                changed |= draw_setting(ui, s, SettingId::SubOutline, w);
-                                ui.add_space(8.0);
-                                changed |= draw_setting(ui, s, SettingId::SubBackground, w);
-                                sections.heading(ui, "PREVIEW", w);
-                                draw_subtitle_preview(ui, s, w);
-                            }
-                            SettingsCategory::WindowControls => {
-                                sections.heading(ui, "WINDOW", w);
-                                changed |= draw_setting(ui, s, SettingId::PinPlaying, w);
-                                changed |= draw_setting(ui, s, SettingId::PauseMinimized, w);
-                                changed |= draw_setting(ui, s, SettingId::LockAspect, w);
-                                ui.add_space(8.0);
-                                changed |= draw_setting(ui, s, SettingId::OpenSize, w);
-                                sections.heading(ui, "PLAYER HUD", w);
-                                changed |= draw_setting(ui, s, SettingId::ProgressLine, w);
-                                sections.heading(ui, "MOUSE CONTROLS", w);
-                                changed |= draw_setting(ui, s, SettingId::ClickAction, w);
-                                ui.add_space(10.0);
-                                changed |= draw_setting(ui, s, SettingId::ScrollAction, w);
-                            }
-                            SettingsCategory::FilesHistory => {
-                                sections.heading(ui, "RECENT FILES", w);
-                                changed |= draw_setting(ui, s, SettingId::KeepRecents, w);
-                                ui.add_space(6.0);
-                                changed |= draw_setting(ui, s, SettingId::ClearRecents, w);
-                            }
-                            SettingsCategory::Export => {
-                                sections.heading(ui, "NATIVE EXPORT", w);
-                                changed |= draw_setting(ui, s, SettingId::EditListCuts, w);
-                                ui.add_space(6.0);
-                                draw_edit_list_notice(ui, w, s.settings.edit_list_cuts);
-                                ui.add_space(8.0);
-                                changed |= draw_setting(ui, s, SettingId::CpuEncoding, w);
-                                ui.add_space(8.0);
-                                draw_encoder_status(ui, s, w);
-                                sections.heading(ui, "QUICK EXPORT PRESET", w);
-                                draw_setting(ui, s, SettingId::QuickExport, w);
-                            }
-                            SettingsCategory::Shortcuts => {
-                                if !pin_shortcuts_header {
-                                    draw_shortcuts_header(ui, s, w);
-                                    ui.add_space(10.0);
-                                }
-                                changed |= draw_shortcuts_list(ui, s, w, &mut sections);
-                            }
-                        }
-                    }
-
-                    if changed {
-                        s.save_settings();
-                    }
-                });
-        },
-    );
+            if changed {
+                s.save_settings();
+            }
+        });
 }
 
 struct SectionCounter(usize);
@@ -907,7 +917,7 @@ impl SectionCounter {
             list.push(format!("{:02} / {label}", self.0));
             d.insert_temp(key, list);
         });
-        ui.add_space(12.0);
+        ui.add_space(10.0);
     }
 }
 
@@ -980,9 +990,10 @@ fn draw_search_results(ui: &mut egui::Ui, s: &mut AppState, query: &str, w: f32)
         if last_cat != Some(meta.category) {
             sections.heading(ui, category_name(meta.category), w);
             last_cat = Some(meta.category);
+        } else {
+            ui.add_space(8.0);
         }
         changed |= draw_setting(ui, s, meta.id, w);
-        ui.add_space(4.0);
     }
 
     if !matched_shortcuts.is_empty() {
@@ -1282,7 +1293,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             let title_g =
                 ui.painter()
                     .layout(meta.title.to_owned(), mono(T_CONTROL), INK_PRIMARY, text_w);
-            let row_h = (title_g.size().y + 12.0).max(32.0);
+            let row_h = (title_g.size().y + 12.0).max(H_BAR_BTN);
             let (row_r, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
             ui.painter().galley(
                 pos2(row_r.min.x, row_r.center().y - title_g.size().y * 0.5),
@@ -1337,10 +1348,9 @@ fn setting_block_header(ui: &mut egui::Ui, title: &str, w: f32) {
     let title_g = ui
         .painter()
         .layout(title.to_owned(), mono(T_CONTROL), INK_PRIMARY, w);
-    let (r, _) = ui.allocate_exact_size(vec2(w, title_g.size().y + 6.0), Sense::hover());
-    ui.painter()
-        .galley(pos2(r.min.x, r.min.y + 1.0), title_g, INK_PRIMARY);
-    ui.add_space(4.0);
+    let (r, _) = ui.allocate_exact_size(vec2(w, title_g.size().y), Sense::hover());
+    ui.painter().galley(r.min, title_g, INK_PRIMARY);
+    ui.add_space(6.0);
 }
 
 fn draw_subtitle_preview(ui: &mut egui::Ui, s: &AppState, w: f32) {
@@ -1362,19 +1372,20 @@ fn draw_subtitle_preview(ui: &mut egui::Ui, s: &AppState, w: f32) {
         _ => T_SHEET_TITLE,
     };
     let y = match p.position {
-        0..=35 => rect.min.y + 16.0,
-        36..=89 => rect.center().y - 3.0,
-        _ => rect.max.y - 16.0,
+        0..=35 => rect.min.y + 15.0,
+        36..=89 => rect.max.y - 23.0,
+        _ => rect.max.y - 14.0,
     };
     let sample = "SAMPLE SUBTITLE LINE";
-    let galley = painter.layout_no_wrap(sample.to_owned(), mono(font_px), INK_STRONG);
+    let clipped = painter.with_clip_rect(rect.shrink(1.0));
+    let galley = clipped.layout_no_wrap(sample.to_owned(), mono(font_px), INK_STRONG);
     let text_pos = pos2(
         rect.center().x - galley.size().x * 0.5,
         y - galley.size().y * 0.5,
     );
     let text_rect = Rect::from_min_size(text_pos, galley.size()).expand2(vec2(8.0, 3.0));
     if p.background {
-        painter.rect_filled(
+        clipped.rect_filled(
             text_rect,
             0.0,
             Color32::from_rgba_unmultiplied(0, 0, 0, 196),
@@ -1383,7 +1394,7 @@ fn draw_subtitle_preview(ui: &mut egui::Ui, s: &AppState, w: f32) {
     if p.outline > 0 {
         let d = (p.outline as f32 * 0.45).clamp(0.75, 2.0);
         for (ox, oy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
-            painter.text(
+            clipped.text(
                 pos2(rect.center().x + ox, y + oy),
                 Align2::CENTER_CENTER,
                 sample,
@@ -1392,7 +1403,7 @@ fn draw_subtitle_preview(ui: &mut egui::Ui, s: &AppState, w: f32) {
             );
         }
     }
-    painter.galley(text_pos, galley, INK_STRONG);
+    clipped.galley(text_pos, galley, INK_STRONG);
 }
 
 fn draw_edit_list_notice(ui: &mut egui::Ui, w: f32, active: bool) {
@@ -1611,8 +1622,18 @@ fn draw_shortcuts_list(
     }
 
     if !any_match {
-        ui.add_space(28.0);
-        caption(ui, "NO MATCHING KEYBINDS", INK_MUTED);
+        ui.add_space(48.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new("NO MATCHING KEYBINDS")
+                    .font(mono(T_CONTROL))
+                    .color(INK_MUTED),
+            );
+            ui.add_space(10.0);
+            if artcraft_secondary_btn(ui, "CLEAR FILTER", true, vec2(124.0, H_BAR_BTN)).clicked() {
+                s.player.shortcuts_search.clear();
+            }
+        });
     }
     changed
 }
@@ -1655,7 +1676,10 @@ fn draw_shortcut_row(
             pos2(slot.max.x - reset_w, slot.min.y + 2.0),
             vec2(reset_w, 28.0),
         );
-        let resp = artcraft_secondary_btn_at(ui, rr, &format!("reset_{name}"), "↺", true);
+        let resp =
+            artcraft_secondary_icon_btn_at(ui, rr, &format!("reset_{name}"), true, |p, r, fg| {
+                icons::paint_undo_redo(p, r.center(), 12.0, false, fg)
+            });
         resp.clone().artcraft_tip("RESET KEYBIND TO DEFAULT");
         if resp.clicked() {
             s.settings.preferences.bindings.remove(name);

@@ -29,7 +29,7 @@ pub(super) fn draw_drag_hover(ctx: &egui::Context, state: &AppState, screen: Rec
         DragHoverKind::Subtitle => ("SUBTITLES", "DROP TO ATTACH SUBTITLES"),
         DragHoverKind::Media => ("OPEN MEDIA", "DROP TO OPEN IN VIDE"),
     };
-    let card_w = 276.0_f32.min(screen.width() - 48.0);
+    let card_w = (screen.width() - 48.0).clamp(180.0, 276.0);
     let card_h = 68.0;
     let slide = (1.0 - a) * 6.0;
     let card = Rect::from_center_size(screen.center() + vec2(0.0, slide), vec2(card_w, card_h));
@@ -40,18 +40,26 @@ pub(super) fn draw_drag_hover(ctx: &egui::Context, state: &AppState, screen: Rec
         Stroke::new(1.0_f32, with_alpha(ACCENT, a)),
         StrokeKind::Inside,
     );
-    painter.text(
-        pos2(card.center().x, card.center().y - 11.0),
-        Align2::CENTER_CENTER,
-        eyebrow,
-        mono(T_MICRO),
+    let eyebrow_g =
+        painter.layout_no_wrap(eyebrow.to_owned(), mono(T_MICRO), with_alpha(INK_FAINT, a));
+    let title_g =
+        painter.layout_no_wrap(title.to_owned(), mono(T_CONTROL), with_alpha(INK_STRONG, a));
+    let gap = 6.0;
+    let stack_h = eyebrow_g.size().y + gap + title_g.size().y;
+    let top_y = card.center().y - stack_h * 0.5;
+    let inner_clip = card.shrink2(vec2(12.0, 4.0));
+    let clipped = painter.with_clip_rect(inner_clip);
+    clipped.galley(
+        pos2(card.center().x - eyebrow_g.size().x * 0.5, top_y),
+        eyebrow_g.clone(),
         with_alpha(INK_FAINT, a),
     );
-    painter.text(
-        pos2(card.center().x, card.center().y + 8.0),
-        Align2::CENTER_CENTER,
-        title,
-        mono(T_CONTROL),
+    clipped.galley(
+        pos2(
+            card.center().x - title_g.size().x * 0.5,
+            top_y + eyebrow_g.size().y + gap,
+        ),
+        title_g,
         with_alpha(INK_STRONG, a),
     );
 }

@@ -1,6 +1,8 @@
 mod cuts;
 mod diagnostics;
 mod exports;
+#[cfg(test)]
+pub use exports::ResultRow;
 mod player;
 mod previews;
 use crossbeam_channel::{Receiver, Sender, bounded};

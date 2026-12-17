@@ -86,7 +86,7 @@ fn draw_items(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     if ctx_row(
         ui,
         "ctx_goto",
-        "GO TO POSITION…",
+        "GO TO POSITION",
         &key(s, "Go to"),
         false,
         false,
@@ -250,7 +250,7 @@ fn draw_items(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     if ctx_row(
         ui,
         "ctx_tracks",
-        "AUDIO & SUBTITLES…",
+        "AUDIO & SUBTITLES",
         &key(s, "Tracks"),
         false,
         false,
@@ -285,7 +285,7 @@ fn draw_items(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         if ctx_row(
             ui,
             "ctx_save_frame_dir",
-            "SAVE FRAME TO FOLDER…",
+            "SAVE FRAME TO FOLDER",
             "",
             false,
             false,
@@ -300,7 +300,7 @@ fn draw_items(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     if ctx_row(
         ui,
         "ctx_open",
-        "OPEN FILE…",
+        "OPEN FILE",
         &key(s, "Open file"),
         false,
         false,
@@ -337,7 +337,7 @@ fn draw_items(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     if ctx_row(
         ui,
         "ctx_settings",
-        "SETTINGS…",
+        "SETTINGS",
         &key(s, "Settings"),
         false,
         false,
@@ -349,9 +349,9 @@ fn draw_items(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     if !s.trim_mode {
         divider(ui, w);
         let trash = if cfg!(windows) {
-            "MOVE TO RECYCLE BIN…"
+            "MOVE TO RECYCLE BIN"
         } else {
-            "MOVE TO TRASH…"
+            "MOVE TO TRASH"
         };
         if ctx_row(
             ui,
@@ -402,18 +402,13 @@ fn ctx_row(
         };
         p.rect_filled(rect, 0.0, hover_bg);
     }
-    if resp.has_focus() || active {
+    if resp.has_focus() {
+        p.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
+    } else if active {
         p.rect_stroke(
             rect,
             0.0,
-            Stroke::new(
-                1.0_f32,
-                if resp.has_focus() || active {
-                    ACCENT
-                } else {
-                    LINE_SOLID
-                },
-            ),
+            Stroke::new(1.0_f32, lerp_color(LINE_SOLID, LINE_STRONG, ht)),
             StrokeKind::Inside,
         );
     }
@@ -425,10 +420,10 @@ fn ctx_row(
         lerp_color(INK_FAINT, INK_MUTED, ht)
     };
     let hint_r = if hint.is_empty() {
-        Rect::from_min_size(rect.right_center() - vec2(8.0, 0.0), vec2(0.0, 0.0))
+        Rect::from_min_size(rect.right_center() - vec2(10.0, 0.0), vec2(0.0, 0.0))
     } else {
         p.text(
-            rect.right_center() - vec2(8.0, 0.0),
+            rect.right_center() - vec2(10.0, 0.0),
             Align2::RIGHT_CENTER,
             hint,
             mono(T_LABEL),
@@ -440,12 +435,17 @@ fn ctx_row(
     } else {
         lerp_color(INK_PRIMARY, INK_STRONG, ht)
     };
-    let clip = Rect::from_min_max(rect.min, pos2(hint_r.left() - 6.0, rect.bottom()));
-    p.with_clip_rect(clip).text(
-        rect.left_center() + vec2(10.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        mono(T_CONTROL),
+    let text_x = rect.min.x + 10.0;
+    let max_label_w = (hint_r.left() - 8.0 - text_x).max(1.0);
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_CONTROL), label_col);
+    job.wrap.max_width = max_label_w;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    p.galley(
+        pos2(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
         label_col,
     );
     resp.clicked()

@@ -256,7 +256,7 @@ pub fn apply_artcraft_theme(ctx: &egui::Context) {
 
     // Crisp monochrome tooltips matching ArtCraft
     ctx.style_mut(|style| {
-        style.interaction.tooltip_delay = 0.42;
+        style.interaction.tooltip_delay = 0.38;
         let scroll = &mut style.spacing.scroll;
         scroll.floating = true;
         scroll.bar_width = 4.0;
@@ -538,9 +538,11 @@ fn draw_audio_backdrop(ctx: &egui::Context, state: &AppState, screen: Rect) {
         .and_then(|p| p.file_stem())
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let mut next_y = info_top;
     if !stem.is_empty() {
         let max_w = (screen.width() - 80.0).max(120.0);
         let g = painter.layout(stem.to_uppercase(), mono(T_CONTROL), INK_PRIMARY, max_w);
+        next_y = info_top + g.size().y + 8.0;
         painter.galley(pos2(center.x - g.size().x * 0.5, info_top), g, INK_PRIMARY);
     }
     let mut specs = Vec::new();
@@ -567,13 +569,14 @@ fn draw_audio_backdrop(ctx: &egui::Context, state: &AppState, screen: Rect) {
         specs.push(format!("{} KB/S", bps / 1000));
     }
     if !specs.is_empty() {
-        painter.text(
-            pos2(center.x, info_top + 24.0),
-            Align2::CENTER_CENTER,
-            specs.join("  ·  "),
-            mono(T_LABEL),
-            INK_MUTED,
-        );
+        let spec_g = painter.layout_no_wrap(specs.join("  ·  "), mono(T_LABEL), INK_MUTED);
+        if next_y + spec_g.size().y <= bar_top {
+            painter.galley(
+                pos2(center.x - spec_g.size().x * 0.5, next_y),
+                spec_g,
+                INK_MUTED,
+            );
+        }
     }
 }
 
@@ -647,6 +650,9 @@ fn landing_open_bar(ui: &mut egui::Ui, rect: Rect, loading: bool) -> bool {
     let fg = if enabled { INVERT_FG } else { INK_FAINT };
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, bg);
+    if resp.has_focus() {
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
+    }
     painter.text(
         pos2(rect.min.x + LANDING_PAD, rect.center().y),
         Align2::LEFT_CENTER,
@@ -682,9 +688,9 @@ fn landing_content(
     painter.rect_filled(screen, 0.0, BG_CANVAS);
 
     let width = landing_width(screen.width());
-    let text_w = width - LANDING_PAD * 2.0 - LANDING_ICON - S_LG;
+    let err_w = width - LANDING_PAD * 2.0;
     let message =
-        error.map(|text| painter.layout(text.to_uppercase(), mono(T_CONTROL), DANGER_RED, text_w));
+        error.map(|text| painter.layout(text.to_uppercase(), mono(T_CONTROL), DANGER_RED, err_w));
     let error_h = message
         .as_ref()
         .map(|galley| galley.size().y)
@@ -706,45 +712,40 @@ fn landing_content(
         icons::paint_app_icon(&painter, icon_center, LANDING_ICON);
 
         let text_x = icon_center.x + LANDING_ICON * 0.5 + S_LG;
-        let text_block = 12.0 + 6.0 + 18.0 + 6.0 + 16.0;
-        let mut text_y = mast.center().y - text_block * 0.5;
-        painter.text(
-            pos2(text_x, text_y + 6.0),
-            Align2::LEFT_CENTER,
-            "01  /  MEDIA VIEWER",
+        let eyebrow_g =
+            painter.layout_no_wrap("01  /  MEDIA VIEWER".to_owned(), mono(T_LABEL), INK_FAINT);
+        let ver_g = painter.layout_no_wrap(
+            concat!("V", env!("CARGO_PKG_VERSION")).to_owned(),
             mono(T_LABEL),
             INK_FAINT,
         );
-        painter.text(
-            pos2(mast.max.x - LANDING_PAD, text_y + 6.0),
-            Align2::RIGHT_CENTER,
-            env!("CARGO_PKG_VERSION"),
-            mono(T_LABEL),
-            INK_FAINT,
-        );
-        text_y += 12.0 + 6.0;
-        painter.text(
-            pos2(text_x, text_y + 9.0),
-            Align2::LEFT_CENTER,
-            "VIDE",
-            mono(T_SHEET_TITLE),
-            INK_STRONG,
-        );
-        text_y += 18.0 + 6.0;
-        painter.text(
-            pos2(text_x, text_y + 8.0),
-            Align2::LEFT_CENTER,
-            "DROP A VIDEO OR AUDIO FILE ANYWHERE.",
+        let title_g = painter.layout_no_wrap("VIDE".to_owned(), mono(T_SHEET_TITLE), INK_STRONG);
+        let sub_g = painter.layout_no_wrap(
+            "DROP A VIDEO OR AUDIO FILE ANYWHERE.".to_owned(),
             mono(T_LABEL),
             INK_MUTED,
         );
+        let gap = 6.0;
+        let text_block = eyebrow_g.size().y + gap + title_g.size().y + gap + sub_g.size().y;
+        let mut text_y = mast.center().y - text_block * 0.5;
+        painter.galley(pos2(text_x, text_y), eyebrow_g.clone(), INK_FAINT);
+        painter.galley(
+            pos2(mast.max.x - LANDING_PAD - ver_g.size().x, text_y),
+            ver_g,
+            INK_FAINT,
+        );
+        text_y += eyebrow_g.size().y + gap;
+        painter.galley(pos2(text_x, text_y), title_g.clone(), INK_STRONG);
+        text_y += title_g.size().y + gap;
+        painter.galley(pos2(text_x, text_y), sub_g, INK_MUTED);
 
         let (open, _) = ui.allocate_exact_size(vec2(width, LANDING_ROW_H), Sense::hover());
         if landing_open_bar(ui, open, loading) {
             action = Some(LandingAction::Open);
         }
+        let open_line_y = open.min.y.round() - 0.5;
         painter.line_segment(
-            [open.left_top(), open.right_top()],
+            [pos2(open.min.x, open_line_y), pos2(open.max.x, open_line_y)],
             Stroke::new(1.0_f32, LINE_SOLID),
         );
 
@@ -760,8 +761,9 @@ fn landing_content(
 
         if shown > 0 {
             let (hdr, _) = ui.allocate_exact_size(vec2(width, LANDING_ROW_H), Sense::hover());
+            let hdr_line_y = hdr.min.y.round() + 0.5;
             painter.line_segment(
-                [hdr.left_top(), hdr.right_top()],
+                [pos2(hdr.min.x, hdr_line_y), pos2(hdr.max.x, hdr_line_y)],
                 Stroke::new(1.0_f32, LINE_SOLID),
             );
             painter.text(
@@ -832,20 +834,9 @@ fn landing_content(
             }
         }
 
-        // Settings & Shortcuts footer strip on the Start Screen
+        // Settings & Keybinds footer strip on the Start Screen
         let (foot, _) = ui.allocate_exact_size(vec2(width, LANDING_FOOTER_H), Sense::hover());
-        painter.line_segment(
-            [foot.left_top(), foot.right_top()],
-            Stroke::new(1.0_f32, LINE_SOLID),
-        );
         let mid_x = foot.center().x.round() + 0.5;
-        painter.line_segment(
-            [
-                pos2(mid_x, foot.top() + 1.0),
-                pos2(mid_x, foot.bottom() - 1.0),
-            ],
-            Stroke::new(1.0_f32, LINE_SOLID),
-        );
         let left_r = Rect::from_min_max(foot.min, pos2(mid_x - 0.5, foot.max.y));
         let right_r = Rect::from_min_max(pos2(mid_x + 0.5, foot.min.y), foot.max);
         let settings_lbl = if cfg!(target_os = "macos") {
@@ -890,6 +881,19 @@ fn landing_content(
                 action = Some(act);
             }
         }
+        // Paint footer hairlines AFTER hover fills so hovering never erases 1px borders.
+        let foot_top_y = foot.min.y.round() + 0.5;
+        painter.line_segment(
+            [pos2(foot.min.x, foot_top_y), pos2(foot.max.x, foot_top_y)],
+            Stroke::new(1.0_f32, LINE_SOLID),
+        );
+        painter.line_segment(
+            [
+                pos2(mid_x, foot.top() + 1.0),
+                pos2(mid_x, foot.bottom() - 1.0),
+            ],
+            Stroke::new(1.0_f32, LINE_SOLID),
+        );
     });
 
     painter.rect_stroke(
@@ -1013,7 +1017,11 @@ fn draw_top_overlay(
                     ),
                 );
             }
-            icons::paint_win_minimize(painter, min_rect.center(), icon_col);
+            icons::paint_win_minimize(
+                painter,
+                min_rect.center(),
+                lerp_color(icon_col, with_alpha(INK_STRONG, alpha), min_ht),
+            );
             if r_min.clicked() {
                 state.req_minimize = true;
             }
@@ -1040,7 +1048,7 @@ fn draw_top_overlay(
                 painter,
                 max_rect.center(),
                 state.is_maximized || state.is_fullscreen,
-                icon_col,
+                lerp_color(icon_col, with_alpha(INK_STRONG, alpha), max_ht),
             );
             if r_max.clicked() {
                 if state.is_fullscreen {
@@ -1247,7 +1255,17 @@ fn paint_artcraft_tooltip_alpha(
     let galley = painter.layout_job(job);
     let pad = vec2(9.0, 5.0);
     let size = galley.size() + pad * 2.0;
-    let rect = align.anchor_size(anchor, size);
+    let screen = painter.ctx().screen_rect().shrink(8.0);
+    let raw = align.anchor_size(anchor, size);
+    let x = raw
+        .min
+        .x
+        .clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
+    let y = raw
+        .min
+        .y
+        .clamp(screen.min.y, (screen.max.y - size.y).max(screen.min.y));
+    let rect = Rect::from_min_size(pos2(x, y), size);
     painter.rect_filled(rect, 0.0, with_alpha(BG_RAISED, alpha));
     painter.rect_stroke(
         rect,
@@ -1452,6 +1470,7 @@ fn draw_bottom_bar(
         )
         .order(Order::Middle)
         .show(ctx, |ui| {
+            let _ = ui.allocate_exact_size(bar_rect.size(), Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(
                 bar_rect,
@@ -1479,14 +1498,13 @@ fn draw_bottom_bar(
                     pos2(bar_rect.min.x, bar_rect.min.y + shift_y),
                     vec2(bar_w, PLAYBACK_BAR_H),
                 );
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| {
-                    ui.set_clip_rect(bar_rect);
-                    ui.multiply_opacity(normal_a);
-                    if normal_a < 0.5 {
-                        ui.disable();
-                    }
-                    draw_normal_bar_contents(ui, state, r, alpha);
-                });
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                child.set_clip_rect(bar_rect);
+                child.multiply_opacity(normal_a);
+                if normal_a < 0.5 {
+                    child.disable();
+                }
+                draw_normal_bar_contents(&mut child, state, r, alpha);
             }
             if trim_a > 0.01 {
                 let shift_y = (1.0 - trim_a) * -4.0;
@@ -1494,15 +1512,14 @@ fn draw_bottom_bar(
                     pos2(bar_rect.min.x, bar_rect.min.y + shift_y),
                     vec2(bar_w, 136.0),
                 );
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| {
-                    ui.set_clip_rect(bar_rect);
-                    // Fade the entire trim UI once, including buttons with their own fill and text.
-                    ui.multiply_opacity(trim_a * alpha);
-                    if trim_a < 0.5 {
-                        ui.disable();
-                    }
-                    draw_trim_bar_contents(ui, state, r);
-                });
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                child.set_clip_rect(bar_rect);
+                // Fade the entire trim UI once, including buttons with their own fill and text.
+                child.multiply_opacity(trim_a * alpha);
+                if trim_a < 0.5 {
+                    child.disable();
+                }
+                draw_trim_bar_contents(&mut child, state, r);
             }
         });
 
@@ -1672,7 +1689,7 @@ fn trim_row3_layout(inner_x0: f32, inner_x1: f32) -> TrimRow3Layout {
 
     let in_w = lerp(56.0, TRIM_IN_W);
     let out_w = lerp(62.0, TRIM_OUT_W);
-    let in_out_gap = lerp(4.0, 6.0);
+    let in_out_gap = TRIM_BTN_GAP;
     let done_w = lerp(44.0, TRIM_DONE_W);
     let export_w = lerp(56.0, TRIM_EXPORT_W);
     let speed_gap = lerp(6.0, TRIM_SPEED_GAP);
@@ -1739,7 +1756,7 @@ fn draw_speed_badge(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: 
             lerp_color(with_alpha(ACCENT, alpha), with_alpha(INVERT_FG, alpha), ht)
         } else {
             lerp_color(
-                with_alpha(INK_MUTED, alpha),
+                with_alpha(INK_PRIMARY, alpha),
                 with_alpha(INVERT_FG, alpha),
                 ht,
             )
@@ -1800,6 +1817,10 @@ fn trim_spec(
         pos2(value_x, origin.y - 10.0),
         vec2(value_g.size().x + 3.0, 20.0),
     );
+    let pre_focused = ui.memory(|m| m.has_focus(id));
+    if pre_focused {
+        painter.rect_filled(rect.expand2(vec2(4.0, 0.0)), 0.0, BG_SUNKEN);
+    }
     let label_rect = Rect::from_min_max(pos2(origin.x, rect.top()), rect.left_bottom());
     let label_resp = ui
         .interact(label_rect, id.with("label"), Sense::click())
@@ -1818,7 +1839,7 @@ fn trim_spec(
                     .font(font)
                     .frame(false)
                     .margin(0.0)
-                    .text_color(INK_PRIMARY)
+                    .text_color(if pre_focused { INK_STRONG } else { INK_PRIMARY })
                     .desired_width(rect.width())
                     .vertical_align(Align::Center)
                     .show(ui)
@@ -1852,7 +1873,7 @@ fn trim_spec(
             .mesh_bounds
             .translate(edit.galley_pos.to_vec2())
             .intersect(edit.text_clip_rect);
-        underline_text(&painter, ink, rect.bottom(), progress, 1.0);
+        underline_text(&painter, ink, ink.bottom() + 2.0, progress, 1.0);
         let tip = "CLICK TO TYPE TIMESTAMP (E.G. 01:23.500)";
         edit.response.clone().artcraft_tip(tip);
         label_resp.artcraft_tip(tip);
@@ -1905,11 +1926,12 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
     let inner_x1 = bar_rect.max.x - pad_x;
     let inner_w = inner_x1 - inner_x0;
 
-    // Row 1 (18px): Clickable inline-editable uppercase monospace filename + folder counter
-    let meta_row = Rect::from_min_size(pos2(inner_x0, bar_rect.min.y + 11.0), vec2(inner_w, 18.0));
+    // Row 1 (22px): Clickable inline-editable uppercase monospace filename + folder counter
+    // Symmetric vertical rhythm inside 108px: centers at y=22, 54, 86 (22 / 32 / 32 / 22).
+    let meta_row = Rect::from_min_size(pos2(inner_x0, bar_rect.min.y + 11.0), vec2(inner_w, 22.0));
     let right_reserved = hud::metadata(ui, state, meta_row, alpha);
-    // The delete button sits cleanly separated behind a hairline after the title.
-    let delete_slot = 36.0;
+    // The delete button sits cleanly separated behind a centered hairline after the title.
+    let delete_slot = 44.0;
     let max_title_w = (inner_w - right_reserved - delete_slot).max(80.0);
 
     let (stem, extension) = split_playback_title(&state.title_upper);
@@ -1946,7 +1968,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         let start_w = (galley.size().x + 12.0).clamp(80.0, full_w);
         let input_w = start_w + (full_w - start_w) * ta;
         let box_rect = Rect::from_min_size(
-            pos2(meta_row.min.x, meta_row.min.y - 1.0),
+            pos2(meta_row.min.x, meta_row.center().y - 10.0),
             vec2(input_w, 20.0),
         );
         painter.rect_filled(box_rect, 0.0, with_alpha(BG_SUNKEN, alpha * ta));
@@ -2046,7 +2068,13 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
             .union(galley.mesh_bounds)
             .translate(title_pos.to_vec2())
             .intersect(title_clip);
-        underline_text(&painter, title_bounds, meta_row.max.y, title_ht, alpha);
+        underline_text(
+            &painter,
+            title_bounds,
+            title_bounds.bottom() + 2.0,
+            title_ht,
+            alpha,
+        );
         artcraft_hover_tip(state, &ctx, &title_resp, "title_rename", "CLICK TO RENAME");
         if title_resp.clicked() {
             state.begin_title_edit();
@@ -2054,8 +2082,8 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
 
         draw_suffix(title_hit.right());
 
-        // Delete: safely separated from the clickable rename stem by a crisp hairline.
-        let sep_x = (title_hit.right() + ext_w + 11.0).round() + 0.5;
+        // Delete: safely separated from the clickable rename stem by a dead-centered hairline (10px each side).
+        let sep_x = (title_hit.right() + ext_w + 10.0).round() + 0.5;
         painter.line_segment(
             [
                 pos2(sep_x, meta_row.center().y - 5.0),
@@ -2064,7 +2092,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
             Stroke::new(1.0_f32, with_alpha(LINE_SOLID, alpha)),
         );
         let del_rect =
-            Rect::from_center_size(pos2(sep_x + 15.0, meta_row.center().y), vec2(20.0, 20.0));
+            Rect::from_center_size(pos2(sep_x + 18.0, meta_row.center().y), vec2(20.0, 20.0));
         let del_resp = ui
             .interact(del_rect, Id::new("osc_delete_btn"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
@@ -2099,13 +2127,13 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
             }
         }
     }
-    // Row 2 (28px): Full dynamic-width seekbar with balanced breathing room
-    let seek_strip = Rect::from_min_size(pos2(inner_x0, meta_row.max.y + 7.0), vec2(inner_w, 28.0));
+    // Row 2 (24px): Full dynamic-width seekbar dead-centered at bar_rect.center().y (y=54)
+    let seek_strip = Rect::from_min_size(pos2(inner_x0, meta_row.max.y + 9.0), vec2(inner_w, 24.0));
     draw_artcraft_seekbar(ui, state, seek_strip, alpha);
 
-    // Row 3 (28px): Transport & utility strip aligned cleanly to inner_x0..inner_x1
+    // Row 3 (28px): Transport & utility strip (center y=86, matching 22px bottom margin to top)
     let ctrl_row = Rect::from_min_size(
-        pos2(inner_x0, seek_strip.max.y + S_SM),
+        pos2(inner_x0, seek_strip.max.y + 6.0),
         vec2(inner_w, H_BAR_BTN),
     );
     let cy = ctrl_row.center().y;
@@ -2366,7 +2394,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         alpha,
         set_active,
         |p, c, col| {
-            icons::paint_gear(p, c + egui::vec2(0.0, 1.0), 16.0, col);
+            icons::paint_gear(p, c + egui::vec2(0.0, 0.5), 16.0, col);
         },
     );
     artcraft_hover_tip(state, &ctx, &set_resp, "osc_settings", "SETTINGS");
@@ -2742,8 +2770,8 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     let inner_x1 = bar_rect.max.x - pad_x;
     let inner_w = inner_x1 - inner_x0;
 
-    // Row 1 (18px): Technical mono metadata strip (mode readout removed — shown in Export Clip menu)
-    let row1 = Rect::from_min_size(pos2(inner_x0, bar_rect.min.y + 12.0), vec2(inner_w, 18.0));
+    // Exact equal 14px vertical rhythm inside 136px: 14 + 24 (row1) + 14 + 28 (track) + 14 + 28 (row3) + 14
+    let row1 = Rect::from_min_size(pos2(inner_x0, bar_rect.min.y + 14.0), vec2(inner_w, 24.0));
     let (in_str, out_str, len_str) = if state.trim_handles_placed()
         && let Some(idx) = &state.current_index
     {
@@ -2844,7 +2872,8 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     }
 
     if !indexing && let Some(err) = &state.cuts.error {
-        let clip = Rect::from_min_max(pos2(spec_x, row1.top()), pos2(specs_right, row1.bottom()));
+        let err_left = (spec_x + 12.0).min(specs_right);
+        let clip = Rect::from_min_max(pos2(err_left, row1.top()), pos2(specs_right, row1.bottom()));
         let message = if clip.width() < err.chars().count() as f32 * 6.5 {
             "INVALID"
         } else {
@@ -2885,13 +2914,13 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         }
     }
 
-    // Row 2 (36px): Precision Sunken Trim Timeline (exact inner_x0..inner_x1 edges)
+    // Row 2 (36px wrapper around the 28px visible track at y=52..80 -> exact 14px above & below track)
     let row2 = Rect::from_min_size(pos2(inner_x0, row1.max.y + 10.0), vec2(inner_w, 36.0));
     draw_artcraft_trim_timeline(ui, state, row2);
 
-    // Row 3: same center transport as playback. Marks on the left, speed + commit on the right.
+    // Row 3 (28px at y=94..122 -> exact 14px below track and 14px above bottom border)
     let ctx = ui.ctx().clone();
-    let row3 = Rect::from_min_size(pos2(inner_x0, row2.max.y + S_MD), vec2(inner_w, H_BAR_BTN));
+    let row3 = Rect::from_min_size(pos2(inner_x0, row2.max.y + 10.0), vec2(inner_w, H_BAR_BTN));
     let cy = row3.center().y;
     let layout = trim_row3_layout(inner_x0, inner_x1);
     let cx = layout.transport_cx;
@@ -2965,6 +2994,13 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     }
 
     draw_speed_badge(ui, state, speed_rect, 1.0);
+
+    // Subtle vertical architectural hairline separating Speed badge from DONE / EXPORT
+    let sep_x = ((speed_rect.max.x + done_rect.min.x) * 0.5).round() + 0.5;
+    painter.line_segment(
+        [pos2(sep_x, cy - 7.0), pos2(sep_x, cy + 7.0)],
+        Stroke::new(1.0_f32, LINE_SOLID),
+    );
 
     if artcraft_secondary_btn_at(ui, done_rect, "trim_done", "DONE", true).clicked() {
         state.toggle_trim_mode();
@@ -3393,7 +3429,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         ease_out_cubic(ctx.animate_bool_with_time(Id::new("trim_overview_vis"), zoomed, 0.135));
     if overview_a > 0.01 {
         let overview = Rect::from_min_size(
-            track_rect.left_bottom() + vec2(0., 6.),
+            track_rect.left_bottom() + vec2(0., 5.5),
             vec2(track_rect.width(), 3.),
         );
         let response = ui
@@ -3562,11 +3598,20 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         pos2(in_cx, track_rect.center().y),
         vec2(handle_w, track_rect.height()),
     );
-    let in_ht = ease_hover(ctx.animate_bool_with_time(
-        Id::new("trim_in_ht"),
-        in_resp.hovered() || in_resp.dragged(),
-        HOVER_ANIM_SECS,
-    ));
+    let in_active = in_resp.hovered() || in_resp.dragged();
+    let in_ht =
+        ease_hover(ctx.animate_bool_with_time(Id::new("trim_in_ht"), in_active, HOVER_ANIM_SECS));
+    let in_tip_show = in_active && !state.save_sheet_open && !out_resp.hovered();
+    let in_tip_raw = ctx.animate_bool_with_time(
+        Id::new("trim_in_tip_a"),
+        in_tip_show,
+        if in_tip_show { 0.055 } else { 0.095 },
+    );
+    let in_tip_a = if in_tip_show {
+        ease_out_cubic(in_tip_raw)
+    } else {
+        ease_out_quad(in_tip_raw)
+    };
     if (0.0..=1.0).contains(&raw_disp_in_f) {
         let in_col = lerp_color(INVERT_BG, INK_STRONG, in_ht);
         painter.rect_filled(in_handle, 0.0, in_col);
@@ -3577,9 +3622,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             ],
             Stroke::new(1.5_f32, INVERT_FG),
         );
-        if (in_ht > 0.02 || in_resp.hovered() || in_resp.dragged())
-            && !state.save_sheet_open
-            && !out_resp.hovered()
+        if in_tip_a > 0.01
             && let Some(us) = state.current_index.as_ref().and_then(|i| {
                 crate::state::pb_micros(i, state.trim_in_idx, state.playback_origin_us)
             })
@@ -3590,11 +3633,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
                 in_cx,
                 track_rect.min.y - 10.,
                 us as f64 / 1e6,
-                if in_resp.hovered() || in_resp.dragged() {
-                    1.
-                } else {
-                    in_ht
-                },
+                in_tip_a,
                 Some("IN"),
             );
         }
@@ -3604,11 +3643,20 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         pos2(out_cx, track_rect.center().y),
         vec2(handle_w, track_rect.height()),
     );
-    let out_ht = ease_hover(ctx.animate_bool_with_time(
-        Id::new("trim_out_ht"),
-        out_resp.hovered() || out_resp.dragged(),
-        HOVER_ANIM_SECS,
-    ));
+    let out_active = out_resp.hovered() || out_resp.dragged();
+    let out_ht =
+        ease_hover(ctx.animate_bool_with_time(Id::new("trim_out_ht"), out_active, HOVER_ANIM_SECS));
+    let out_tip_show = out_active && !state.save_sheet_open && !in_resp.hovered();
+    let out_tip_raw = ctx.animate_bool_with_time(
+        Id::new("trim_out_tip_a"),
+        out_tip_show,
+        if out_tip_show { 0.055 } else { 0.095 },
+    );
+    let out_tip_a = if out_tip_show {
+        ease_out_cubic(out_tip_raw)
+    } else {
+        ease_out_quad(out_tip_raw)
+    };
     if (0.0..=1.0).contains(&raw_disp_out_f) {
         let out_col = lerp_color(INVERT_BG, INK_STRONG, out_ht);
         painter.rect_filled(out_handle, 0.0, out_col);
@@ -3619,9 +3667,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             ],
             Stroke::new(1.5_f32, INVERT_FG),
         );
-        if (out_ht > 0.02 || out_resp.hovered() || out_resp.dragged())
-            && !state.save_sheet_open
-            && !in_resp.hovered()
+        if out_tip_a > 0.01
             && let Some(us) = state.current_index.as_ref().and_then(|i| {
                 crate::state::pb_micros(i, state.trim_out_idx, state.playback_origin_us)
             })
@@ -3632,11 +3678,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
                 out_cx,
                 track_rect.min.y - 10.,
                 us as f64 / 1e6,
-                if out_resp.hovered() || out_resp.dragged() {
-                    1.
-                } else {
-                    out_ht
-                },
+                out_tip_a,
                 Some("OUT"),
             );
         }
@@ -3756,6 +3798,11 @@ fn draw_active_popover(
             }
             // Carve SCROLL_GUTTER (10px) from the right 14px margin so scrollbars sit cleanly
             // outside all content borders without resizing menus or inner controls!
+            // Popovers starting with a bordered `page_header` get exact 14px top margin;
+            // popovers starting with a text `draw_section_header` get 12px (+2px cap inset = 14px).
+            let starts_with_box = pop_kind == ActivePopover::Ranges
+                || (state.trim_mode
+                    && matches!(pop_kind, ActivePopover::Quick | ActivePopover::Queue));
             let frame = egui::Frame::NONE
                 .fill(BG_RAISED)
                 .stroke(Stroke::new(1.0_f32, LINE_STRONG))
@@ -3763,7 +3810,7 @@ fn draw_active_popover(
                 .inner_margin(egui::Margin {
                     left: 14,
                     right: 4,
-                    top: 12,
+                    top: if starts_with_box { 14 } else { 12 },
                     bottom: 14,
                 });
             let resp = frame.show(ui, |ui| {
@@ -3824,22 +3871,18 @@ fn draw_active_popover(
                                 );
 
                                 let inner_w = grid_rect.width() - 2.0;
+                                let mid_y = (grid_rect.min.y + cell_h).round();
                                 for (r_idx, row) in rows.iter().enumerate() {
-                                    let y0 = grid_rect.min.y + 1.0 + r_idx as f32 * (cell_h - 1.0);
+                                    let y0 = if r_idx == 0 {
+                                        grid_rect.min.y + 1.0
+                                    } else {
+                                        mid_y
+                                    };
                                     let y1 = if r_idx == 1 {
                                         grid_rect.max.y - 1.0
                                     } else {
-                                        grid_rect.min.y + cell_h
+                                        mid_y
                                     };
-                                    if r_idx == 1 {
-                                        p.line_segment(
-                                            [
-                                                pos2(grid_rect.min.x + 1.0, y0),
-                                                pos2(grid_rect.max.x - 1.0, y0),
-                                            ],
-                                            Stroke::new(1.0_f32, LINE_SOLID),
-                                        );
-                                    }
                                     for (c_idx, &(rate, lbl)) in row.iter().enumerate() {
                                         let x0 = grid_rect.min.x
                                             + 1.0
@@ -3878,12 +3921,6 @@ fn draw_active_popover(
                                                 lerp_color(BG_SUNKEN, INVERT_BG, ht),
                                             );
                                         }
-                                        if c_idx > 0 {
-                                            p.line_segment(
-                                                [pos2(x0, y0), pos2(x0, y1)],
-                                                Stroke::new(1.0_f32, LINE_SOLID),
-                                            );
-                                        }
                                         p.text(
                                             cell.center(),
                                             Align2::CENTER_CENTER,
@@ -3901,21 +3938,42 @@ fn draw_active_popover(
                                         }
                                     }
                                 }
+                                // Paint internal 1px hairlines AFTER cell fills so active/hover cells never dim them.
+                                p.line_segment(
+                                    [
+                                        pos2(grid_rect.min.x + 1.0, mid_y + 0.5),
+                                        pos2(grid_rect.max.x - 1.0, mid_y + 0.5),
+                                    ],
+                                    Stroke::new(1.0_f32, LINE_SOLID),
+                                );
+                                for c_idx in 1..4 {
+                                    let vx = (grid_rect.min.x
+                                        + 1.0
+                                        + (inner_w * c_idx as f32 / 4.0).round())
+                                        + 0.5;
+                                    p.line_segment(
+                                        [
+                                            pos2(vx, grid_rect.min.y + 1.0),
+                                            pos2(vx, grid_rect.max.y - 1.0),
+                                        ],
+                                        Stroke::new(1.0_f32, LINE_SOLID),
+                                    );
+                                }
 
                                 // Fine-control stepper (-0.1 / Reset 1.0X / +0.1) matching [ / ] keys
                                 ui.add_space(S_SM);
                                 let (fine, _) =
-                                    ui.allocate_exact_size(vec2(pop_w, 26.0), Sense::hover());
+                                    ui.allocate_exact_size(vec2(pop_w, H_BAR_BTN), Sense::hover());
                                 let step_w = 56.0;
                                 let mid_w = (pop_w - step_w * 2.0 - S_XS * 2.0).max(60.0);
-                                let r_dec = Rect::from_min_size(fine.min, vec2(step_w, 26.0));
+                                let r_dec = Rect::from_min_size(fine.min, vec2(step_w, H_BAR_BTN));
                                 let r_mid = Rect::from_min_size(
                                     pos2(r_dec.max.x + S_XS, fine.min.y),
-                                    vec2(mid_w, 26.0),
+                                    vec2(mid_w, H_BAR_BTN),
                                 );
                                 let r_inc = Rect::from_min_size(
                                     pos2(r_mid.max.x + S_XS, fine.min.y),
-                                    vec2(step_w, 26.0),
+                                    vec2(step_w, H_BAR_BTN),
                                 );
                                 if artcraft_secondary_btn_at(ui, r_dec, "spd_dec", "−0.1", true)
                                     .clicked()
@@ -3924,17 +3982,43 @@ fn draw_active_popover(
                                     state.send_cmd(PlaybackCommand::SetRate(next));
                                 }
                                 let non_default = (state.snapshot.rate - 1.0).abs() > 0.01;
-                                let mid_lbl = if non_default {
-                                    format!("{}  ↺", format_rate_badge(state.snapshot.rate))
-                                } else {
-                                    "1.0X".into()
-                                };
-                                if artcraft_secondary_btn_at(
+                                let rate_txt = format_rate_badge(state.snapshot.rate);
+                                if artcraft_secondary_icon_btn_at(
                                     ui,
                                     r_mid,
                                     "spd_reset",
-                                    &mid_lbl,
                                     non_default,
+                                    |p, r, fg| {
+                                        if non_default {
+                                            let g = p.layout_no_wrap(
+                                                rate_txt.clone(),
+                                                mono(T_CONTROL),
+                                                fg,
+                                            );
+                                            let total = g.size().x + 6.0 + 11.0;
+                                            let x0 = r.center().x - total * 0.5;
+                                            p.galley(
+                                                pos2(x0, r.center().y - g.size().y * 0.5),
+                                                g.clone(),
+                                                fg,
+                                            );
+                                            icons::paint_undo_redo(
+                                                p,
+                                                pos2(x0 + g.size().x + 6.0 + 5.5, r.center().y),
+                                                11.0,
+                                                false,
+                                                fg,
+                                            );
+                                        } else {
+                                            p.text(
+                                                r.center(),
+                                                Align2::CENTER_CENTER,
+                                                "1.0X",
+                                                mono(T_CONTROL),
+                                                fg,
+                                            );
+                                        }
+                                    },
                                 )
                                 .clicked()
                                 {
@@ -4051,7 +4135,7 @@ fn draw_active_popover(
                                 {
                                     state.open_subtitle_dialog();
                                 }
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
                                         "OR DROP .SRT / .ASS / .VTT ONTO THE VIDEO",
@@ -4060,12 +4144,12 @@ fn draw_active_popover(
                                     .color(INK_FAINT),
                                 );
 
-                                ui.add_space(S_SM);
+                                ui.add_space(10.0);
                                 if artcraft_secondary_btn(
                                     ui,
                                     "SUBTITLE STYLE & LANGUAGES",
                                     true,
-                                    vec2(pop_w, 28.),
+                                    vec2(pop_w, H_BAR_BTN),
                                 )
                                 .clicked()
                                 {
@@ -4100,7 +4184,7 @@ fn draw_delete_confirm(
     let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * state.trim_anim;
     let bar_left = screen.center().x - bar_w * 0.5;
     let bottom_y = screen.max.y - (bar_h + 24.0) + slide_y;
-    let btn_w = 136.0;
+    let btn_w = ((screen.width() - 60.0) * 0.5).clamp(136.0, 166.0).floor();
     let total_w = btn_w * 2.0 + S_SM;
 
     let mut hovered = false;
@@ -4142,7 +4226,7 @@ fn draw_delete_confirm(
                     .path
                     .as_deref()
                     .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
+                    .map(|n| n.to_string_lossy().to_uppercase())
                     .unwrap_or_else(|| state.title_upper.clone());
                 let (name_r, _) = ui.allocate_exact_size(vec2(total_w, 18.0), Sense::hover());
                 forms::path_label(ui, name_r, &fname, T_CONTROL, INK_STRONG);
@@ -4198,11 +4282,11 @@ fn danger_btn_at(ui: &mut egui::Ui, rect: Rect, id_salt: &str, label: &str) -> e
         Stroke::new(1.0_f32, DANGER_RED),
         StrokeKind::Inside,
     );
-    painter.text(
+    painter.with_clip_rect(rect.shrink2(vec2(4.0, 0.0))).text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        mono(T_LABEL),
+        mono(T_CONTROL),
         lerp_color(DANGER_RED, INK_STRONG, ht),
     );
     resp
@@ -4224,9 +4308,9 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
 
     ui.add_space(S_MD);
 
-    // Standardized live metrics strip: DURATION | FRAMES | EST. SIZE
+    // Standardized live metrics strip: DURATION | FRAMES | EST. SIZE (42px: 6px top / 6px bottom)
     if let Some(plan) = &state.cached_plan {
-        let (stat_rect, _) = ui.allocate_exact_size(vec2(sheet_w, 38.0), Sense::hover());
+        let (stat_rect, _) = ui.allocate_exact_size(vec2(sheet_w, 42.0), Sense::hover());
         let p = ui.painter();
         p.rect_filled(stat_rect, 0.0, BG_SUNKEN);
         p.rect_stroke(
@@ -4258,24 +4342,25 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
         for (i, (k, v)) in cols.iter().enumerate() {
             let x0 = stat_rect.min.x + (cw * i as f32).round();
             if i > 0 {
+                let vx = x0 + 0.5;
                 p.line_segment(
                     [
-                        pos2(x0, stat_rect.min.y + 1.0),
-                        pos2(x0, stat_rect.max.y - 1.0),
+                        pos2(vx, stat_rect.min.y + 1.0),
+                        pos2(vx, stat_rect.max.y - 1.0),
                     ],
                     Stroke::new(1.0_f32, LINE_SOLID),
                 );
             }
             let cell_cx = x0 + cw * 0.5;
             p.text(
-                pos2(cell_cx, stat_rect.min.y + 11.0),
+                pos2(cell_cx, stat_rect.min.y + 12.5),
                 Align2::CENTER_CENTER,
                 *k,
                 mono(T_MICRO),
                 INK_FAINT,
             );
             p.text(
-                pos2(cell_cx, stat_rect.max.y - 11.5),
+                pos2(cell_cx, stat_rect.max.y - 12.5),
                 Align2::CENTER_CENTER,
                 v,
                 mono(T_CONTROL),
@@ -4307,7 +4392,8 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
 
     ui.add_space(14.0);
 
-    // GIF controls are 180px. Native's spec table fits inside the same body.
+    // Native, Custom, and GIF all occupy exact 180px. Use `new_child` so the 5px tab slide
+    // never expands parent layout or jitters the Destination & Footer rows below!
     const BODY_H: f32 = 180.0;
     let tab_a = state.export_tab_alpha.clamp(0.0, 1.0);
     let tab_slide = (1.0 - tab_a) * 5.0;
@@ -4316,7 +4402,9 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
         pos2(body_rect.min.x, body_rect.min.y + tab_slide),
         body_rect.size(),
     );
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(animated_body), |ui| {
+    {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(animated_body));
+        let ui = &mut child;
         ui.set_clip_rect(ui.clip_rect().intersect(body_rect));
         ui.multiply_opacity(tab_a);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -4366,10 +4454,11 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                         ("AUDIO", audio_spec),
                     ];
                     // Only the one-off Native sheet offers changes to the chosen boundaries.
+                    // 4×45 = 180px without snap; 4×36 + 8 + 28 = 180px with snap!
                     let snap = state
                         .snap_suggestion()
                         .filter(|(marks, _, _)| *marks != state.marks());
-                    let table_row_h = if snap.is_some() { 35. } else { 42. };
+                    let table_row_h = if snap.is_some() { 36. } else { 45. };
                     let table_top = ui.cursor().min;
                     draw_artcraft_spec_table(ui, sheet_w, table_row_h, &rows);
                     let method_r = Rect::from_min_size(table_top, vec2(sheet_w, table_row_h));
@@ -4486,7 +4575,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                 }
             }
         }
-    });
+    }
 
     if plan_dirty {
         state.sheet_error = None;
@@ -4617,8 +4706,64 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
             }
         });
 
+    let sheet_w = 468.0f32.min(screen.width() - 64.0);
+    let sheet_gutter = 12.0;
+    let max_h = (screen.height() - 72.).max(140.);
+    let prog_open = state.export_running && state.save_sheet_open;
+    let prog_a =
+        ease_hover(ctx.animate_bool_with_time(Id::new("export_prog_open"), prog_open, 0.14));
+    let progress_h = 42.0 * prog_a;
+    // Compute exact centered position before Area creation so Frame 1 never teleports
+    // and expanding the progress bar stays dead-centered with zero 1-frame lag!
+    let (title_h, err_line_h) = ctx.fonts(|f| {
+        let th = f
+            .layout_no_wrap("EXPORT CLIP".to_owned(), mono(T_SHEET_TITLE), INK_STRONG)
+            .size()
+            .y;
+        let eh = f
+            .layout_no_wrap("X".to_owned(), mono(T_LABEL), DANGER_RED)
+            .size()
+            .y;
+        (th, eh)
+    });
+    let metrics_h = if state.cached_plan.is_some() {
+        42.0 + S_MD
+    } else {
+        0.0
+    };
+    let err_h = if state.sheet_error.is_some() {
+        6.0 + err_line_h
+    } else {
+        0.0
+    };
+    let form_h = 12.0
+        + S_XS
+        + title_h
+        + S_MD
+        + metrics_h
+        + H_FORM_ROW
+        + 14.0
+        + 180.0
+        + 14.0
+        + 12.0
+        + 10.0
+        + H_CTA
+        + err_h;
+    let scroll_max_h = (max_h - H_CTA - S_LG - progress_h).max(20.0);
+    let outer_w = sheet_w + S_XL * 2.0 + 2.0;
+    let outer_h = form_h.min(scroll_max_h) + progress_h + S_LG + H_CTA + (S_XL - 2.0) + S_XL + 2.0;
+    let modal_y = (screen.center().y - outer_h * 0.5 - 6.0).clamp(
+        screen.min.y + 8.0,
+        (screen.max.y - outer_h - 8.0).max(screen.min.y + 8.0),
+    );
+    let modal_pos = pos2(
+        (screen.center().x - outer_w * 0.5).round(),
+        modal_y + slide_y,
+    );
+
     let modal_resp = egui::Area::new(Id::new("export_sheet_modal"))
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, -6.0 + slide_y))
+        .fixed_pos(modal_pos)
+        .constrain(false)
         .movable(false)
         .interactable(interactive)
         .order(Order::Foreground)
@@ -4627,8 +4772,6 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
             if !interactive {
                 ui.disable();
             }
-            let sheet_w = 468.0f32.min(screen.width() - 64.0);
-            let sheet_gutter = 12.0;
             let frame = egui::Frame::NONE
                 .fill(BG_RAISED)
                 .stroke(Stroke::new(1.0_f32, LINE_STRONG))
@@ -4644,16 +4787,14 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                 ui.set_width(sheet_w + sheet_gutter);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-                let max_h = (screen.height() - 72.).max(140.);
                 ui.set_max_height(max_h);
-                let progress_h = if state.export_running { 42. } else { 0. };
                 menu_scroll(
                     ui,
                     "sheet_scroll",
                     std::mem::take(&mut state.player.reset_sheet_scroll),
                 )
                 .auto_shrink([false, true])
-                .max_height(max_h - H_CTA - S_LG - progress_h)
+                .max_height(scroll_max_h)
                 .show(ui, |ui| {
                     ui.set_max_width(sheet_w);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -4661,12 +4802,6 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                 });
                 // Keep the running job and its cancel action reachable on short displays.
                 // Inline Progress Bar (smoothly expands & glides as ffmpeg reports progress)
-                let prog_open = state.export_running && state.save_sheet_open;
-                let prog_a = ease_hover(ctx.animate_bool_with_time(
-                    Id::new("export_prog_open"),
-                    prog_open,
-                    0.14,
-                ));
                 let prog_anim_id = Id::new("export_progress_anim");
                 let prog_label_id = Id::new("export_progress_label");
                 if prog_a > 0.01 {
@@ -4706,12 +4841,11 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                         pos2(prog_slot.min.x, prog_slot.min.y + prog_slide),
                         vec2(sheet_w, total_h),
                     );
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(prog_rect), |ui| {
-                        ui.set_clip_rect(ui.clip_rect().intersect(prog_slot));
-                        ui.multiply_opacity(prog_a);
-                        ui.add_space(14.0);
-                        draw_artcraft_progress(ui, sheet_w, disp_frac, &text);
-                    });
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(prog_rect));
+                    child.set_clip_rect(child.clip_rect().intersect(prog_slot));
+                    child.multiply_opacity(prog_a);
+                    child.add_space(14.0);
+                    draw_artcraft_progress(&mut child, sheet_w, disp_frac, &text);
                 } else {
                     ctx.data_mut(|d| {
                         d.remove::<f32>(prog_anim_id);
@@ -4809,53 +4943,56 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
 
     let mut dismiss = false;
     let mut reveal = false;
+    let (reveal_w, tag_galley, tag_space, body_galley, msg_w, total_w) = ctx.fonts(|f| {
+        let reveal_w = if has_reveal {
+            let rg = f.layout_no_wrap(reveal_label.to_string(), mono(T_LABEL), INK_PRIMARY);
+            (rg.size().x + 24.0).ceil()
+        } else {
+            0.0
+        };
+        let max_total_w = (screen.width() - 164.0).max(260.0);
+        let max_msg_w = (max_total_w - 2.0 - 14.0 - 14.0 - reveal_w - close_w).max(110.0);
+        let (tag_opt, body_raw) = if let Some(rest) = toast.message.strip_prefix("SAVED  ") {
+            (Some("SAVED"), rest.to_uppercase())
+        } else {
+            (None, toast.message.to_uppercase())
+        };
+        let tag_galley = tag_opt.map(|t| {
+            f.layout_no_wrap(t.to_string(), mono(T_CONTROL), with_alpha(INK_FAINT, alpha))
+        });
+        let tag_space = tag_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+
+        let mut body_txt = body_raw;
+        let body_max_w = (max_msg_w - tag_space).max(60.0);
+        let mut body_galley = f.layout_no_wrap(
+            body_txt.clone(),
+            mono(T_CONTROL),
+            with_alpha(INK_STRONG, alpha),
+        );
+        if body_galley.size().x > body_max_w {
+            while body_txt.chars().count() > 6 && body_galley.size().x > body_max_w {
+                body_txt.pop();
+                body_galley = f.layout_no_wrap(
+                    format!("{body_txt}…"),
+                    mono(T_CONTROL),
+                    with_alpha(INK_STRONG, alpha),
+                );
+            }
+        }
+        let msg_w = 14.0 + tag_space + body_galley.size().x + 14.0;
+        let total_w = (msg_w + reveal_w + close_w).ceil();
+        (reveal_w, tag_galley, tag_space, body_galley, msg_w, total_w)
+    });
+    let toast_pos = pos2(
+        (screen.center().x - total_w * 0.5).round(),
+        screen.min.y + 20.0 - slide_y,
+    );
     egui::Area::new(Id::new("vide_toast"))
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 20.0 - slide_y))
+        .fixed_pos(toast_pos)
+        .constrain(false)
         .order(Order::Tooltip)
         .show(ctx, |ui| {
             let p = ui.painter().clone();
-            let reveal_w = if has_reveal {
-                let rg = p.layout_no_wrap(reveal_label.to_string(), mono(T_LABEL), INK_PRIMARY);
-                (rg.size().x + 24.0).ceil()
-            } else {
-                0.0
-            };
-
-            let max_total_w = (screen.width() - 164.0).max(260.0);
-            let max_msg_w = (max_total_w - 2.0 - 14.0 - 16.0 - reveal_w - close_w).max(110.0);
-
-            // Split "SAVED  filename.mp4" into a subtle status tag + crisp uppercase filename
-            let (tag_opt, body_raw) = if let Some(rest) = toast.message.strip_prefix("SAVED  ") {
-                (Some("SAVED"), rest.to_uppercase())
-            } else {
-                (None, toast.message.to_uppercase())
-            };
-
-            let tag_galley = tag_opt.map(|t| {
-                p.layout_no_wrap(t.to_string(), mono(T_CONTROL), with_alpha(INK_FAINT, alpha))
-            });
-            let tag_space = tag_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
-
-            let mut body_txt = body_raw;
-            let body_max_w = (max_msg_w - tag_space).max(60.0);
-            let mut body_galley = p.layout_no_wrap(
-                body_txt.clone(),
-                mono(T_CONTROL),
-                with_alpha(INK_STRONG, alpha),
-            );
-            if body_galley.size().x > body_max_w {
-                while body_txt.chars().count() > 6 && body_galley.size().x > body_max_w {
-                    body_txt.pop();
-                    body_galley = p.layout_no_wrap(
-                        format!("{body_txt}…"),
-                        mono(T_CONTROL),
-                        with_alpha(INK_STRONG, alpha),
-                    );
-                }
-            }
-
-            let msg_w = 14.0 + tag_space + body_galley.size().x + 16.0;
-            let total_w = (msg_w + reveal_w + close_w).ceil();
             let (bar_rect, _) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
 
             // Base fill + 1px architectural outline (no thick side bar)
@@ -5097,15 +5234,28 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
     let inner_w = rect.width() - 2.0;
     let mut changed = false;
 
-    // Smooth sliding active pill background across segments!
+    // Smooth sliding active pill background snapped cleanly to segment boundaries when settled!
     let sel_idx = options
         .iter()
         .position(|(v, _)| *current == *v)
         .unwrap_or(0);
     let anim_idx =
         ctx.animate_value_with_time(Id::new((id_salt, "slide_idx")), sel_idx as f32, 0.135);
-    let slide_x0 = rect.min.x + 1.0 + inner_w * (anim_idx / count as f32);
-    let slide_x1 = rect.min.x + 1.0 + inner_w * ((anim_idx + 1.0) / count as f32);
+    let seg_edge = |i: usize| {
+        if i >= count {
+            rect.max.x - 1.0
+        } else {
+            rect.min.x + 1.0 + (inner_w * i as f32 / count as f32).round()
+        }
+    };
+    let (slide_x0, slide_x1) = if (anim_idx - sel_idx as f32).abs() < 0.001 {
+        (seg_edge(sel_idx), seg_edge(sel_idx + 1))
+    } else {
+        (
+            rect.min.x + 1.0 + inner_w * (anim_idx / count as f32),
+            rect.min.x + 1.0 + inner_w * ((anim_idx + 1.0) / count as f32),
+        )
+    };
     let slide_rect = Rect::from_min_max(
         pos2(slide_x0.max(rect.min.x + 1.0), rect.min.y + 1.0),
         pos2(slide_x1.min(rect.max.x - 1.0), rect.max.y - 1.0),
@@ -5115,12 +5265,8 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
     // First pass: hover fills beneath the sliding active indicator
     let mut responses = Vec::with_capacity(count);
     for (idx, (val, _)) in options.iter().enumerate() {
-        let x0 = rect.min.x + 1.0 + (inner_w * idx as f32 / count as f32).round();
-        let x1 = if idx + 1 == count {
-            rect.max.x - 1.0
-        } else {
-            rect.min.x + 1.0 + (inner_w * (idx + 1) as f32 / count as f32).round()
-        };
+        let x0 = seg_edge(idx);
+        let x1 = seg_edge(idx + 1);
         let seg_rect = Rect::from_min_max(pos2(x0, rect.min.y + 1.0), pos2(x1, rect.max.y - 1.0));
         let resp = ui.interact(
             seg_rect,
@@ -5151,7 +5297,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
         responses.push((seg_rect, x0, resp, selected, ht));
     }
 
-    // Paint sliding active highlight (darkens cleanly on hover for BOTH inverted white and cobalt blue!)
+    // Paint sliding active highlight (dimmed to BG_HOVER when disabled so INK_FAINT stays legible!)
     let sel_hovered = responses
         .get(sel_idx)
         .is_some_and(|(_, _, r, _, _)| enabled && r.hovered());
@@ -5160,20 +5306,23 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
         sel_hovered,
         HOVER_ANIM_SECS,
     ));
-    let final_active_fill = if invert_active {
+    let final_active_fill = if !enabled {
+        BG_HOVER
+    } else if invert_active {
         lerp_color(active_fill, INVERT_BG_HOVER, sel_ht)
     } else {
         lerp_color(ACCENT, ACCENT_HOVER, sel_ht)
     };
     painter.rect_filled(slide_rect, 0.0, final_active_fill);
 
-    // Second pass: crisp hairline dividers + labels + click handling
+    // Second pass: crisp snapped hairline dividers + labels + click handling
     for (idx, ((val, label), (seg_rect, x0, resp, selected, ht))) in
         options.iter().zip(responses).enumerate()
     {
         if idx > 0 {
+            let vx = x0.round() + 0.5;
             painter.line_segment(
-                [pos2(x0, rect.min.y + 1.0), pos2(x0, rect.max.y - 1.0)],
+                [pos2(vx, rect.min.y + 1.0), pos2(vx, rect.max.y - 1.0)],
                 Stroke::new(1.0_f32, LINE_SOLID),
             );
         }
@@ -5267,7 +5416,10 @@ fn artcraft_primary_btn_at(
         lerp_color(INVERT_BG, INVERT_BG_HOVER, ht)
     };
     painter.rect_filled(rect, 0.0, bg);
-    painter.text(
+    if resp.has_focus() {
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
+    }
+    painter.with_clip_rect(rect.shrink2(vec2(4.0, 0.0))).text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
@@ -5297,6 +5449,24 @@ fn artcraft_secondary_btn_at(
     id_salt: &str,
     label: &str,
     enabled: bool,
+) -> egui::Response {
+    artcraft_secondary_icon_btn_at(ui, rect, id_salt, enabled, |painter, r, fg| {
+        painter.with_clip_rect(r.shrink2(vec2(4.0, 0.0))).text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            mono(T_CONTROL),
+            fg,
+        );
+    })
+}
+
+fn artcraft_secondary_icon_btn_at(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id_salt: &str,
+    enabled: bool,
+    paint: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
     let resp = ui.interact(
         rect,
@@ -5334,13 +5504,7 @@ fn artcraft_secondary_btn_at(
     };
     painter.rect_filled(rect, 0.0, bg);
     painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        mono(T_CONTROL),
-        fg,
-    );
+    paint(painter, rect, fg);
     if resp.clicked() {
         note_control_click(ui.ctx());
     }
@@ -5364,8 +5528,9 @@ fn draw_artcraft_spec_table(ui: &mut egui::Ui, width: f32, row_h: f32, rows: &[(
         let y0 = rect.min.y + idx as f32 * row_h;
         let cy = y0 + row_h * 0.5;
         if idx > 0 {
+            let hy = y0.round() + 0.5;
             p.line_segment(
-                [pos2(rect.min.x + 1.0, y0), pos2(rect.max.x - 1.0, y0)],
+                [pos2(rect.min.x + 1.0, hy), pos2(rect.max.x - 1.0, hy)],
                 Stroke::new(1.0_f32, LINE_SOLID),
             );
         }
@@ -5457,7 +5622,7 @@ pub(super) fn artcraft_toggle_row(
         .layout(title.to_owned(), mono(T_CONTROL), INK_PRIMARY, text_w);
 
     let text_h = title_galley.size().y;
-    let row_h = (text_h + 14.0).max(30.0);
+    let row_h = (text_h + 12.0).max(H_FORM_ROW);
 
     let (row_rect, resp) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -5552,25 +5717,46 @@ fn artcraft_select_row(
     selected: bool,
     width: f32,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    artcraft_select_row_h(ui, id_salt, label, selected, width, 26.0)
+}
+
+fn artcraft_select_row_h(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    selected: bool,
+    width: f32,
+    height: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if resp.gained_focus() && !resp.is_pointer_button_down_on() {
         resp.scroll_to_me(None);
     }
     let ht = ease_hover(ui.ctx().animate_bool_with_time(
         Id::new(("sel_row_h", id_salt)),
-        (resp.hovered() || resp.has_focus()) && !selected,
+        resp.hovered() || resp.has_focus(),
         HOVER_ANIM_SECS,
     ));
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 0.0, INVERT_BG);
+        painter.rect_filled(rect, 0.0, lerp_color(INVERT_BG, INVERT_BG_HOVER, ht));
+        if resp.has_focus() {
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
+        }
     } else {
         painter.rect_filled(rect, 0.0, lerp_color(BG_SUNKEN, INVERT_BG, ht));
         painter.rect_stroke(
             rect,
             0.0,
-            Stroke::new(1.0_f32, lerp_color(LINE_SOLID, INVERT_BG, ht)),
+            Stroke::new(
+                1.0_f32,
+                if resp.has_focus() {
+                    ACCENT
+                } else {
+                    lerp_color(LINE_SOLID, INVERT_BG, ht)
+                },
+            ),
             StrokeKind::Inside,
         );
     }
@@ -5579,12 +5765,15 @@ fn artcraft_select_row(
     } else {
         lerp_color(INK_PRIMARY, INVERT_FG, ht)
     };
-    let clip = rect.shrink2(vec2(10.0, 0.0));
-    painter.with_clip_rect(clip).text(
-        pos2(rect.min.x + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        mono(T_CONTROL),
+    let max_text_w = (rect.width() - 20.0).max(1.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_CONTROL), fg);
+    job.wrap.max_width = max_text_w;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = painter.layout_job(job);
+    painter.galley(
+        pos2(rect.min.x + 10.0, rect.center().y - galley.size().y * 0.5),
+        galley,
         fg,
     );
     resp
@@ -5610,17 +5799,10 @@ fn artcraft_numbered_row(
     if ht > 0.01 {
         painter.rect_filled(rect, 0.0, lerp_color(BG_CANVAS, BG_HOVER, ht));
     }
-    // Paint top hairline on row #1 AFTER hover fill so hovering #1 never obscures its top border!
-    if idx == 0 {
-        let top_y = rect.min.y.round() + 0.5;
-        painter.line_segment(
-            [pos2(rect.min.x, top_y), pos2(rect.max.x, top_y)],
-            Stroke::new(1.0_f32, LINE_SOLID),
-        );
-    }
-    let bot_y = rect.max.y.round() - 0.5;
+    // Paint top hairline AFTER hover fill (footer paints its own top hairline so there is never a 2px double line).
+    let top_y = rect.min.y.round() + 0.5;
     painter.line_segment(
-        [pos2(rect.min.x, bot_y), pos2(rect.max.x, bot_y)],
+        [pos2(rect.min.x, top_y), pos2(rect.max.x, top_y)],
         Stroke::new(1.0_f32, LINE_SOLID),
     );
     painter.text(
@@ -5631,28 +5813,36 @@ fn artcraft_numbered_row(
         lerp_color(INK_FAINT, INK_STRONG, ht),
     );
     let folder_upper = folder_hint.map(|f| f.to_uppercase());
-    let folder_w = if !is_loading && let Some(folder) = folder_upper.as_deref() {
+    let folder_galley = if !is_loading && let Some(folder) = folder_upper.as_deref() {
         let max_fw = (width * 0.28).min(110.0);
-        let g = painter.layout_no_wrap(folder.to_owned(), mono(T_LABEL), INK_FAINT);
-        g.size().x.min(max_fw) + 12.0
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(folder.to_owned(), mono(T_LABEL), INK_FAINT);
+        job.wrap.max_width = max_fw;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        Some(painter.layout_job(job))
     } else {
-        0.0
+        None
     };
+    let folder_w = folder_galley.as_ref().map_or(0.0, |g| g.size().x + 12.0);
     let right_pad = if is_loading {
         LANDING_PAD + 64.0
     } else {
         LANDING_PAD + 18.0 + folder_w
     };
-    let name_clip = Rect::from_min_max(
-        pos2(rect.min.x + LANDING_PAD + 24.0, rect.min.y),
-        pos2(rect.max.x - right_pad, rect.max.y),
-    );
-    painter.with_clip_rect(name_clip).text(
-        pos2(rect.min.x + LANDING_PAD + 24.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        mono(T_CONTROL),
-        lerp_color(INK_PRIMARY, INK_STRONG, ht),
+    let name_x = rect.min.x + LANDING_PAD + 24.0;
+    let max_name_w = (rect.max.x - right_pad - name_x).max(1.0);
+    let name_col = lerp_color(INK_PRIMARY, INK_STRONG, ht);
+    let mut name_job =
+        egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_CONTROL), name_col);
+    name_job.wrap.max_width = max_name_w;
+    name_job.wrap.max_rows = 1;
+    name_job.wrap.break_anywhere = true;
+    let name_galley = painter.layout_job(name_job);
+    painter.galley(
+        pos2(name_x, rect.center().y - name_galley.size().y * 0.5),
+        name_galley,
+        name_col,
     );
     if is_loading {
         painter.text(
@@ -5663,20 +5853,9 @@ fn artcraft_numbered_row(
             INK_STRONG,
         );
     } else {
-        if let Some(folder) = folder_upper.as_deref()
-            && folder_w > 0.0
-        {
-            let fr = Rect::from_min_max(
-                pos2(rect.max.x - LANDING_PAD - 14.0 - folder_w, rect.min.y),
-                pos2(rect.max.x - LANDING_PAD - 18.0, rect.max.y),
-            );
-            painter.with_clip_rect(fr).text(
-                fr.right_center(),
-                Align2::RIGHT_CENTER,
-                folder,
-                mono(T_LABEL),
-                INK_FAINT,
-            );
+        if let Some(fg) = folder_galley {
+            let fx = rect.max.x - LANDING_PAD - 18.0 - fg.size().x;
+            painter.galley(pos2(fx, rect.center().y - fg.size().y * 0.5), fg, INK_FAINT);
         }
         painter.text(
             pos2(rect.max.x - LANDING_PAD, rect.center().y),
@@ -5700,17 +5879,20 @@ fn draw_artcraft_progress(ui: &mut egui::Ui, width: f32, fraction: f32, label: &
     let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, BG_SUNKEN);
+    let inner = rect.shrink(1.0);
+    let fill_w = (inner.width() * fraction.clamp(0.0, 1.0))
+        .max(2.0)
+        .min(inner.width());
+    painter.rect_filled(
+        Rect::from_min_size(inner.min, vec2(fill_w, inner.height())),
+        0.0,
+        ACCENT,
+    );
     painter.rect_stroke(
         rect,
         0.0,
         Stroke::new(1.0_f32, LINE_SOLID),
         StrokeKind::Inside,
-    );
-    let fill_w = (rect.width() * fraction.clamp(0.0, 1.0)).max(2.0);
-    painter.rect_filled(
-        Rect::from_min_size(rect.min, vec2(fill_w, rect.height())),
-        0.0,
-        ACCENT,
     );
 }
 
@@ -7810,6 +7992,341 @@ mod landing_tests {
         assert!(
             lo_after > 1.0,
             "dragging scrollbar thumb from left edge must move immediately without waiting for center point, got lo={lo_after}"
+        );
+    }
+
+    #[test]
+    fn full_ui_pixel_geometry_symmetry_and_glyph_integrity() {
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_owned(),
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        collect_texts(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let assert_no_missing_glyphs = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+            let mut texts = Vec::new();
+            for cs in shapes {
+                collect_texts(&cs.shape, &mut texts);
+            }
+            for (txt, _) in &texts {
+                for bad in ['\u{21B6}', '\u{21B7}', '\u{21BA}'] {
+                    assert!(
+                        !txt.contains(bad),
+                        "{label}: missing JetBrains Mono glyph {bad:?} in {txt:?}"
+                    );
+                }
+            }
+            texts
+        };
+
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let mut t = 0.0_f64;
+        let mut run = |s: &mut AppState, sc: Rect| {
+            t += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(sc),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_ui(ctx, s);
+                },
+            )
+        };
+
+        // 1. Playback bar: exact 22 / 32 / 32 / 22 center symmetry + uniform 22px Row 1 chips.
+        let mut s = trim_test_state();
+        s.trim_mode = false;
+        s.trim_anim = 0.0;
+        s.settings.loop_video = true;
+        s.snapshot.chapters = vec![
+            media_core::ChapterInfo {
+                title: "Intro".into(),
+                start_secs: 0.0,
+            },
+            media_core::ChapterInfo {
+                title: "Main".into(),
+                start_secs: 5.0,
+            },
+        ];
+        let _ = run(&mut s, screen);
+        let _ = run(&mut s, screen);
+        let bar = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new("osc_bar_rect")))
+            .unwrap();
+        let r_folder = ctx.read_response(Id::new("folder_count")).unwrap().rect;
+        let r_seek = ctx.read_response(Id::new("osc_seekbar")).unwrap().rect;
+        let r_play = ctx.read_response(Id::new("osc_play")).unwrap().rect;
+        let r_ch = ctx
+            .read_response(Id::new(("chip", "chapters_chip")))
+            .unwrap()
+            .rect;
+        let r_loop = ctx
+            .read_response(Id::new(("chip", "loop_chip")))
+            .unwrap()
+            .rect;
+        assert!((r_folder.center().y - bar.min.y - 22.0).abs() < 0.5);
+        assert!((r_seek.center().y - bar.center().y).abs() < 0.5);
+        assert!((bar.max.y - r_play.center().y - 22.0).abs() < 0.5);
+        assert!((r_ch.height() - 22.0).abs() < 0.5 && (r_ch.min.y - r_folder.min.y).abs() < 0.5);
+        assert!(
+            (r_loop.height() - 22.0).abs() < 0.5 && (r_loop.min.y - r_folder.min.y).abs() < 0.5
+        );
+
+        // 2. Trim bar: exact 14 / 24 / 14 / 28 / 14 / 28 / 14 rhythm + uniform 24px Row 1 + 4px Row 3 pairs.
+        s.trim_mode = true;
+        s.trim_anim = 1.0;
+        s.set_marks((20, 120));
+        s.cuts.viewport = Some((0.0, 150.0));
+        let _ = run(&mut s, screen);
+        let _ = run(&mut s, screen);
+        let tbar = ctx
+            .data(|d| d.get_temp::<Rect>(Id::new("osc_bar_rect")))
+            .unwrap();
+        let r_quick = ctx
+            .read_response(Id::new(("sec_btn", "quick_export")))
+            .unwrap()
+            .rect;
+        let r_dots = ctx
+            .read_response(Id::new(("sec_btn", "cut_actions")))
+            .unwrap()
+            .rect;
+        let r_zoom = ctx
+            .read_response(Id::new(("chip", "trim_zoom_chip")))
+            .unwrap()
+            .rect;
+        let r_undo = ctx.read_response(Id::new("trim_undo_btn")).unwrap().rect;
+        let r_redo = ctx.read_response(Id::new("trim_redo_btn")).unwrap().rect;
+        let r_track = ctx.read_response(Id::new("trim_track_scrub")).unwrap().rect;
+        let r_in = ctx
+            .read_response(Id::new(("sec_btn", "trim_set_in")))
+            .unwrap()
+            .rect;
+        let r_out = ctx
+            .read_response(Id::new(("sec_btn", "trim_set_out")))
+            .unwrap()
+            .rect;
+        let r_done = ctx
+            .read_response(Id::new(("sec_btn", "trim_done")))
+            .unwrap()
+            .rect;
+        let r_exp = ctx
+            .read_response(Id::new(("pri_btn", "trim_export")))
+            .unwrap()
+            .rect;
+        assert!((r_quick.min.y - tbar.min.y - 14.0).abs() < 0.5);
+        assert!((r_track.min.y - r_quick.max.y - 14.0).abs() < 0.5);
+        assert!((r_in.min.y - r_track.max.y - 14.0).abs() < 0.5);
+        assert!((tbar.max.y - r_in.max.y - 14.0).abs() < 0.5);
+        for elem in [r_dots, r_zoom, r_undo, r_redo] {
+            assert!((elem.height() - 24.0).abs() < 0.5, "elem={elem:?}");
+            assert!((elem.min.y - r_quick.min.y).abs() < 0.5, "elem={elem:?}");
+        }
+        assert!(((r_out.min.x - r_in.max.x) - (r_exp.min.x - r_done.max.x)).abs() < 0.5);
+
+        // 3. Speed & Cuts popovers + Settings Keybinds reset button: zero missing glyphs + exact sidebar symmetry.
+        s.snapshot.rate = 1.5;
+        s.active_popover = ActivePopover::Speed;
+        s.rendered_popover = ActivePopover::Speed;
+        s.popover_alpha = 1.0;
+        let out = run(&mut s, screen);
+        assert_no_missing_glyphs(&out.shapes, "Speed popover");
+
+        s.active_popover = ActivePopover::Cuts;
+        s.rendered_popover = ActivePopover::Cuts;
+        let out = run(&mut s, screen);
+        assert_no_missing_glyphs(&out.shapes, "Cuts popover");
+
+        s.active_popover = ActivePopover::Ranges;
+        s.rendered_popover = ActivePopover::Ranges;
+        s.cuts.ranges = vec![("Clip A".into(), 20, 80)];
+        s.cuts.checked = vec![true];
+        let _ = run(&mut s, screen);
+        let _ = run(&mut s, screen);
+        let r_chk = ctx
+            .read_response(Id::new(("sec_btn", "check-0")))
+            .unwrap()
+            .rect;
+        let r_rem = ctx
+            .read_response(Id::new(("sec_btn", "remove-0")))
+            .unwrap()
+            .rect;
+        assert!((r_chk.height() - 28.0).abs() < 0.5 && (r_rem.height() - 28.0).abs() < 0.5);
+        assert!((r_chk.min.y - r_rem.min.y).abs() < 0.5);
+
+        // Export Queue 3-column result actions span full width with uniform 4px gaps.
+        s.active_popover = ActivePopover::Queue;
+        s.rendered_popover = ActivePopover::Queue;
+        s.queue.results.push_back(crate::state::ResultRow {
+            path: "out.mp4".into(),
+            range: "00:00.000 – 00:02.000".into(),
+            status: "SAVED".into(),
+            retry: None,
+        });
+        let _ = run(&mut s, screen);
+        let _ = run(&mut s, screen);
+        let q_rev = ctx
+            .read_response(Id::new(("sec_btn", "job0_reveal")))
+            .unwrap()
+            .rect;
+        let q_cpy = ctx
+            .read_response(Id::new(("sec_btn", "job0_copy")))
+            .unwrap()
+            .rect;
+        let q_dis = ctx
+            .read_response(Id::new(("sec_btn", "job0_dismiss")))
+            .unwrap()
+            .rect;
+        assert!((q_cpy.min.x - q_rev.max.x - S_XS).abs() < 0.5);
+        assert!((q_dis.min.x - q_cpy.max.x - S_XS).abs() < 0.5);
+        assert!((q_rev.height() - H_BAR_BTN).abs() < 0.5);
+
+        // Settings sidebar top/bottom 12px symmetry + custom keybind reset button glyph integrity.
+        s.active_popover = ActivePopover::None;
+        s.rendered_popover = ActivePopover::None;
+        s.settings
+            .preferences
+            .bindings
+            .insert("Open file".into(), "Ctrl+Shift+O".into());
+        s.open_settings(Some(SettingsCategory::Shortcuts));
+        s.settings_alpha = 1.0;
+        s.settings_tab_alpha = 1.0;
+        let _ = run(&mut s, screen);
+        let out = run(&mut s, screen);
+        assert_no_missing_glyphs(&out.shapes, "Settings Keybinds");
+        let modal = ctx
+            .memory(|m| m.area_rect(Id::new("settings_modal")))
+            .unwrap();
+        let search_r = ctx
+            .read_response(Id::new(("field", "settings_search")))
+            .unwrap()
+            .rect;
+        let upd_r = ctx
+            .read_response(Id::new(("sec_btn", "update_check_btn")))
+            .unwrap()
+            .rect;
+        let body_top = modal.min.y + 42.0 + 1.0;
+        let body_bot = modal.max.y - 1.0;
+        // `search_r` is inset 2px inside the 28px search outer box (`r.min + (10, 2)`).
+        let top_pad = (search_r.min.y - 2.0) - body_top;
+        let bot_pad = body_bot - upd_r.max.y;
+        assert!(
+            (top_pad - bot_pad).abs() <= 1.0,
+            "sidebar top/bottom padding mismatch: top={top_pad}, bot={bot_pad}, modal={modal:?}, search_r={search_r:?}, upd_r={upd_r:?}"
+        );
+
+        // 4. Export Clip modal: ZERO vertical jitter across Native/Custom/GIF (including mid-slide!).
+        s.settings_open = false;
+        s.settings_alpha = 0.0;
+        s.open_save_sheet();
+        s.sheet_alpha = 1.0;
+        let mut footer_rects = Vec::new();
+        for mode in [
+            RequestedExportMode::Native,
+            RequestedExportMode::Custom(s.custom),
+            RequestedExportMode::Gif,
+        ] {
+            s.export_requested_mode = mode;
+            for tab_a in [0.4_f32, 1.0] {
+                s.export_tab_alpha = tab_a;
+                let _ = run(&mut s, screen);
+                let _ = run(&mut s, screen);
+                let fr = ctx
+                    .read_response(Id::new(("pri_btn", "EXPORT CLIP ↗")))
+                    .unwrap()
+                    .rect;
+                footer_rects.push((mode, tab_a, fr));
+            }
+        }
+        let base_footer = footer_rects[0].2;
+        for (mode, tab_a, fr) in &footer_rects {
+            assert!(
+                (fr.min.y - base_footer.min.y).abs() < 0.5
+                    && (fr.max.y - base_footer.max.y).abs() < 0.5,
+                "export modal footer jittered on {mode:?} tab_a={tab_a}: {fr:?} vs {base_footer:?}"
+            );
+        }
+
+        // 4b. Export Clip progress bar smoothly expands modal height instead of snapping on Frame 1.
+        s.export_running = true;
+        let mut prog_heights = Vec::new();
+        for _ in 0..6 {
+            let _ = run(&mut s, screen);
+            if let Some(mr) = ctx.memory(|m| m.area_rect(Id::new("export_sheet_modal"))) {
+                prog_heights.push(mr.height());
+            }
+        }
+        assert!(
+            prog_heights.windows(2).any(|w| w[1] > w[0] + 0.5),
+            "expected Export Clip progress bar to smoothly expand modal height, got {prog_heights:?}"
+        );
+        s.export_running = false;
+
+        // 5. Diagnostics modal: scroll hint never overlaps title at medium widths.
+        s.save_sheet_open = false;
+        s.sheet_alpha = 0.0;
+        s.active_popover = ActivePopover::Info;
+        s.rendered_popover = ActivePopover::Info;
+        s.popover_alpha = 1.0;
+        for w in [480.0_f32, 520.0, 640.0, 960.0] {
+            let sc = Rect::from_min_size(Pos2::ZERO, vec2(w, 300.0));
+            let _ = run(&mut s, sc);
+            let out = run(&mut s, sc);
+            let texts = assert_no_missing_glyphs(&out.shapes, "Diagnostics");
+            if let (Some((_, title_r)), Some((_, hint_r))) = (
+                texts.iter().find(|(k, _)| k.starts_with("MEDIA INFO")),
+                texts.iter().find(|(k, _)| k.contains("SCROLL")),
+            ) {
+                assert!(
+                    !title_r.intersects(*hint_r),
+                    "Diagnostics title {title_r:?} overlapped scroll hint {hint_r:?} at w={w}"
+                );
+            }
+        }
+
+        // 6. Delete confirmation: uppercase filename and both buttons stay cleanly inside screen.
+        s.active_popover = ActivePopover::None;
+        s.rendered_popover = ActivePopover::None;
+        s.trim_mode = false;
+        s.trim_anim = 0.0;
+        s.snapshot.path = Some("mixedCase_Clip.mp4".into());
+        s.delete_confirm_open = true;
+        s.delete_confirm_alpha = 1.0;
+        let _ = run(&mut s, screen);
+        let out = run(&mut s, screen);
+        let texts = assert_no_missing_glyphs(&out.shapes, "Delete confirm");
+        assert!(
+            texts.iter().any(|(k, _)| k == "MIXEDCASE_CLIP.MP4"),
+            "expected uppercase filename in delete confirmation"
+        );
+
+        // 7. Toast banner lands dead-centered horizontally on Frame 1 with zero teleport.
+        s.delete_confirm_open = false;
+        s.delete_confirm_alpha = 0.0;
+        s.toast = Some(crate::state::ToastNotice {
+            message: "SAVED  clip_001.mp4".into(),
+            is_error: false,
+            reveal_path: Some("clip_001.mp4".into()),
+            created_at: std::time::Instant::now() - std::time::Duration::from_millis(200),
+        });
+        let _ = run(&mut s, screen);
+        let toast_r = ctx
+            .memory(|m| m.area_rect(Id::new("vide_toast")))
+            .expect("toast rect on Frame 1");
+        assert!(
+            (toast_r.center().x - screen.center().x).abs() <= 1.0,
+            "toast not centered on Frame 1: {toast_r:?} in {screen:?}"
         );
     }
 }

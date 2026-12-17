@@ -37,39 +37,51 @@ pub(super) fn row(
         lerp_color(LINE_SOLID, LINE_STRONG, ht)
     };
     p.rect_stroke(rect, 0., Stroke::new(1.0_f32, border), StrokeKind::Inside);
-    let detail_rect = p.text(
-        rect.right_center() - vec2(8., 0.),
-        Align2::RIGHT_CENTER,
-        detail,
-        mono(T_LABEL),
-        if selected {
-            ACCENT
-        } else {
-            lerp_color(INK_MUTED, INK_STRONG, ht)
-        },
-    );
+    let detail_rect = if detail.is_empty() {
+        Rect::from_min_size(rect.right_center() - vec2(10., 0.), vec2(0., 0.))
+    } else {
+        p.text(
+            rect.right_center() - vec2(10., 0.),
+            Align2::RIGHT_CENTER,
+            detail,
+            mono(T_LABEL),
+            if selected {
+                ACCENT
+            } else {
+                lerp_color(INK_MUTED, INK_STRONG, ht)
+            },
+        )
+    };
     let upper = label.to_uppercase();
-    let clip = Rect::from_min_max(rect.min, pos2(detail_rect.left() - 6., rect.bottom()));
-    let ink = p.with_clip_rect(clip).text(
-        rect.left_center() + vec2(10., 0.),
-        Align2::LEFT_CENTER,
-        &upper,
-        mono(T_CONTROL),
-        lerp_color(INK_PRIMARY, INK_STRONG, ht),
+    let text_x = rect.min.x + 10.0;
+    let max_label_w = (detail_rect.left() - 8.0 - text_x).max(1.0);
+    let label_col = lerp_color(INK_PRIMARY, INK_STRONG, ht);
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(upper.clone(), mono(T_CONTROL), label_col);
+    job.wrap.max_width = max_label_w;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    let elided = galley.elided;
+    p.galley(
+        pos2(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        label_col,
     );
     let clicked = resp.clicked();
-    if ink.right() > clip.right() {
+    if elided {
         resp.artcraft_tip(&upper);
     }
     clicked
 }
 
 pub(super) fn delay(ui: &mut egui::Ui, s: &mut AppState, w: f32, audio: bool) {
-    let current = if audio {
+    let raw = if audio {
         s.snapshot.audio_delay
     } else {
         s.snapshot.subtitle_delay
     };
+    let current = if raw.abs() < 0.05 { 0.0 } else { raw };
     let (r, _) = ui.allocate_exact_size(vec2(w, 26.), Sense::hover());
     let what = if audio { "AUDIO" } else { "SUB" };
     ui.painter().text(
@@ -311,15 +323,15 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                 }
             }
 
-            // Compact file-action footer replacing the old Settings -> Files & Folders buttons
+            // Compact file-action footer matching H_BAR_BTN (28px) and footer_reserve (8 + 28 = 36px)
             ui.add_space(S_SM);
-            let (foot, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+            let (foot, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
             let half = (w - S_SM) * 0.5;
             if artcraft_secondary_btn_at(
                 ui,
-                Rect::from_min_size(foot.min, vec2(half, 26.0)),
+                Rect::from_min_size(foot.min, vec2(half, H_BAR_BTN)),
                 "folder_open_file",
-                "OPEN FILE…",
+                "OPEN FILE",
                 true,
             )
             .clicked()
@@ -329,7 +341,10 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             }
             if artcraft_secondary_btn_at(
                 ui,
-                Rect::from_min_size(pos2(foot.min.x + half + S_SM, foot.min.y), vec2(half, 26.0)),
+                Rect::from_min_size(
+                    pos2(foot.min.x + half + S_SM, foot.min.y),
+                    vec2(half, H_BAR_BTN),
+                ),
                 "folder_reveal",
                 "REVEAL FOLDER",
                 s.snapshot.path.is_some(),
@@ -382,8 +397,9 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                     INK_MUTED
                 },
             );
-            ui.add_space(S_MD);
-            let jump = artcraft_primary_btn(ui, "GO TO", target.is_some(), vec2(w, 28.)).clicked()
+            ui.add_space(10.0);
+            let jump = artcraft_primary_btn(ui, "GO TO", target.is_some(), vec2(w, H_BAR_BTN))
+                .clicked()
                 || resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if jump && let Some(t) = target {
                 s.click_seek_timeline(t);
@@ -391,19 +407,14 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             }
         }
         Chapters => {
-            draw_section_header(
-                ui,
-                1,
-                &format!("CHAPTERS ({})", s.snapshot.chapters.len()),
-                std::option::Option::None,
-                w,
-            );
+            let count_txt = format!("{} TOTAL", s.snapshot.chapters.len());
+            draw_section_header(ui, 1, "CHAPTERS", Some(&count_txt), w);
             ui.add_space(10.0);
-            let (nav, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+            let (nav, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
             let half = (w - S_SM) * 0.5;
             if artcraft_secondary_btn_at(
                 ui,
-                Rect::from_min_size(nav.min, vec2(half, 26.0)),
+                Rect::from_min_size(nav.min, vec2(half, H_BAR_BTN)),
                 "prev_ch_btn",
                 "← PREVIOUS",
                 true,
@@ -414,7 +425,10 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             }
             if artcraft_secondary_btn_at(
                 ui,
-                Rect::from_min_size(pos2(nav.min.x + half + S_SM, nav.min.y), vec2(half, 26.0)),
+                Rect::from_min_size(
+                    pos2(nav.min.x + half + S_SM, nav.min.y),
+                    vec2(half, H_BAR_BTN),
+                ),
                 "next_ch_btn",
                 "NEXT →",
                 true,
@@ -423,7 +437,8 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             {
                 s.chapter(true);
             }
-            ui.add_space(S_SM);
+            // Compensate for menus::row's 2px top inset so visual gap equals exact S_SM (8px).
+            ui.add_space(6.0);
             let current = s
                 .snapshot
                 .chapters
@@ -457,7 +472,7 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                 s.capture(FrameDestination::Beside);
             }
             ui.add_space(S_XS);
-            if button(ui, "SAVE PNG TO FOLDER…", w) {
+            if button(ui, "SAVE PNG TO FOLDER", w) {
                 s.capture(FrameDestination::Folder);
             }
         }
@@ -521,27 +536,39 @@ fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     }
     ui.add_space(S_XS);
     let (ur, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
-    let half = (w - S_SM) * 0.5;
-    if artcraft_secondary_btn_at(
+    let half = (w - S_XS) * 0.5;
+    if artcraft_secondary_icon_btn_at(
         ui,
         Rect::from_min_size(ur.min, vec2(half, H_BAR_BTN)),
         "cuts_undo",
-        "↶ UNDO",
         s.can_undo_trim(),
+        |p, r, fg| {
+            let g = p.layout_no_wrap("UNDO".to_owned(), mono(T_CONTROL), fg);
+            let total = 12.0 + 6.0 + g.size().x;
+            let x0 = r.center().x - total * 0.5;
+            icons::paint_undo_redo(p, pos2(x0 + 6.0, r.center().y), 12.0, false, fg);
+            p.galley(pos2(x0 + 18.0, r.center().y - g.size().y * 0.5), g, fg);
+        },
     )
     .clicked()
     {
         s.undo_trim(false);
     }
-    if artcraft_secondary_btn_at(
+    if artcraft_secondary_icon_btn_at(
         ui,
         Rect::from_min_size(
-            pos2(ur.min.x + half + S_SM, ur.min.y),
+            pos2(ur.min.x + half + S_XS, ur.min.y),
             vec2(half, H_BAR_BTN),
         ),
         "cuts_redo",
-        "↷ REDO",
         s.can_redo_trim(),
+        |p, r, fg| {
+            let g = p.layout_no_wrap("REDO".to_owned(), mono(T_CONTROL), fg);
+            let total = 12.0 + 6.0 + g.size().x;
+            let x0 = r.center().x - total * 0.5;
+            icons::paint_undo_redo(p, pos2(x0 + 6.0, r.center().y), 12.0, true, fg);
+            p.galley(pos2(x0 + 18.0, r.center().y - g.size().y * 0.5), g, fg);
+        },
     )
     .clicked()
     {
@@ -559,9 +586,9 @@ fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             s.active_popover = ActivePopover::None;
         }
     }
-    ui.add_space(S_MD);
+    ui.add_space(10.0);
     draw_hairline(ui, w);
-    ui.add_space(S_SM);
+    ui.add_space(10.0);
     if button(ui, "SETTINGS", w) {
         s.open_settings(Some(SettingsCategory::Export));
     }
@@ -582,7 +609,7 @@ fn ranges(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     {
         s.add_range()
     }
-    ui.add_space(S_SM);
+    ui.add_space(10.0);
     if s.cuts.ranges.is_empty() {
         ui.add(
             egui::Label::new(
@@ -594,17 +621,19 @@ fn ranges(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             )
             .wrap(),
         );
-        ui.add_space(S_SM);
     }
     let mut remove = None;
     for i in 0..s.cuts.ranges.len() {
+        if i > 0 {
+            ui.add_space(S_XS);
+        }
         let (name, a, b) = &s.cuts.ranges[i];
         let (a, b) = (*a, *b);
-        let (r, _) = ui.allocate_exact_size(vec2(w, 32.), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
         let checked = s.cuts.checked.get_mut(i).unwrap();
         if artcraft_secondary_btn_at(
             ui,
-            Rect::from_min_size(r.min, vec2(28., 28.)),
+            Rect::from_min_size(r.min, vec2(H_BAR_BTN, H_BAR_BTN)),
             &format!("check-{i}"),
             if *checked { "✓" } else { "" },
             true,
@@ -633,12 +662,22 @@ fn ranges(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             a + 1,
             b + 1
         );
-        let inner = Rect::from_min_size(r.min + vec2(32., 0.), vec2(w - 64., 28.));
+        let inner = Rect::from_min_size(
+            r.min + vec2(H_BAR_BTN + S_XS, 0.),
+            vec2(w - (H_BAR_BTN + S_XS) * 2.0, H_BAR_BTN),
+        );
         if ui
             .allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-                artcraft_select_row(ui, ("range", i), &label, s.marks() == (a, b), w - 64.)
-                    .artcraft_tip(&tip)
-                    .clicked()
+                artcraft_select_row_h(
+                    ui,
+                    ("range", i),
+                    &label,
+                    s.marks() == (a, b),
+                    inner.width(),
+                    H_BAR_BTN,
+                )
+                .artcraft_tip(&tip)
+                .clicked()
             })
             .inner
         {
@@ -648,7 +687,10 @@ fn ranges(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         }
         if artcraft_secondary_btn_at(
             ui,
-            Rect::from_min_size(r.right_top() - vec2(28., 0.), vec2(28., 28.)),
+            Rect::from_min_size(
+                r.right_top() - vec2(H_BAR_BTN, 0.),
+                vec2(H_BAR_BTN, H_BAR_BTN),
+            ),
             &format!("remove-{i}"),
             "X",
             true,
@@ -664,13 +706,13 @@ fn ranges(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         s.cuts.checked.remove(i);
         s.persist_cuts()
     }
-    ui.add_space(S_SM);
+    ui.add_space(10.0);
     let n = s.cuts.checked.iter().filter(|&&v| v).count();
     if artcraft_primary_btn(
         ui,
         &format!("QUICK EXPORT  /  {n} SELECTED"),
         n > 0,
-        vec2(w, 28.),
+        vec2(w, H_BAR_BTN),
     )
     .clicked()
     {
@@ -710,7 +752,7 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             .wrap(),
         );
         ui.add_space(S_XS);
-        if artcraft_secondary_btn(ui, "DISMISS", true, vec2(w, 26.)).clicked() {
+        if artcraft_secondary_btn(ui, "DISMISS", true, vec2(w, H_BAR_BTN)).clicked() {
             s.queue.error = None;
         }
         ui.add_space(S_SM);
@@ -720,7 +762,7 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     }
     let has_succeeded = s.queue.results.iter().any(|r| r.retry.is_none());
     if has_succeeded {
-        if artcraft_secondary_btn(ui, "CLEAR COMPLETED", true, vec2(w, 24.)).clicked() {
+        if artcraft_secondary_btn(ui, "CLEAR COMPLETED", true, vec2(w, H_BAR_BTN)).clicked() {
             s.queue.results.retain(|r| r.retry.is_some());
         }
         ui.add_space(S_SM);
@@ -733,8 +775,10 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             .to_string_lossy()
             .to_uppercase()
     };
+    let live_count = usize::from(s.queue.active.is_some()) + s.queue.waiting.len();
+    let result_count = s.queue.results.len();
     for (i, job) in s.queue.active.iter().chain(&s.queue.waiting).enumerate() {
-        let (line, _) = ui.allocate_exact_size(vec2(w, 28.), Sense::hover());
+        let (line, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
         let path = &job.options.output_path;
         let canceling = i == 0 && s.export_cancelling();
         let file_rect = Rect::from_min_max(line.min, line.max - vec2(100., 0.));
@@ -743,7 +787,7 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             .artcraft_tip(path.display());
         if artcraft_secondary_btn_at(
             ui,
-            Rect::from_min_size(line.right_top() - vec2(92., 0.), vec2(92., 28.)),
+            Rect::from_min_size(line.right_top() - vec2(92., 0.), vec2(92., H_BAR_BTN)),
             &format!("cancel-{}", path.display()),
             if canceling { "CANCELLING" } else { "CANCEL" },
             !canceling,
@@ -769,7 +813,9 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             };
             draw_artcraft_progress(ui, w, p.fraction, &label);
         }
-        ui.add_space(8.);
+        if i + 1 < live_count || result_count > 0 {
+            ui.add_space(8.);
+        }
     }
     if let Some(i) = cancel {
         if i == 0 && s.queue.active.is_some() {
@@ -784,7 +830,6 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     }
     let mut retry = None;
     let mut remove = None;
-    let result_count = s.queue.results.len();
     for (i, r) in s.queue.results.iter().enumerate() {
         if i > 0 || s.queue.active.is_some() || !s.queue.waiting.is_empty() {
             draw_hairline(ui, w);
@@ -812,7 +857,7 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             .wrap(),
         );
         ui.add_space(8.);
-        let (rect, _) = ui.allocate_exact_size(vec2(w, 26.), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
         let mut copy_label = "COPY FILE";
         if let Some((path, at)) = &s.queue.copied
             && *path == r.path
@@ -825,7 +870,7 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         let mut action = |id_key: &str, label: &str, x: f32, width: f32| {
             artcraft_secondary_btn_at(
                 ui,
-                Rect::from_min_size(rect.min + vec2(x, 0.), vec2(width, 26.)),
+                Rect::from_min_size(rect.min + vec2(x, 0.), vec2(width, H_BAR_BTN)),
                 &format!("job{i}_{id_key}"),
                 label,
                 true,
@@ -833,14 +878,22 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             .clicked()
         };
         if failed {
-            if action("retry", "RETRY", 0., 96.) {
+            let half = ((w - S_XS) * 0.5).floor();
+            let right_w = w - half - S_XS;
+            if action("retry", "RETRY", 0., half) {
                 retry = Some(i)
             }
+            if action("dismiss", "DISMISS", half + S_XS, right_w) {
+                remove = Some(i)
+            }
         } else {
-            if action("reveal", "REVEAL", 0., 96.) {
+            let col = ((w - S_XS * 2.0) / 3.0).floor();
+            let last_x = (col + S_XS) * 2.0;
+            let last_w = (w - last_x).max(40.0);
+            if action("reveal", "REVEAL", 0., col) {
                 show_in_folder(&r.path)
             }
-            if action("copy", copy_label, 100., 104.) {
+            if action("copy", copy_label, col + S_XS, col) {
                 if !r.path.is_file() {
                     s.queue.error = Some("THE EXPORTED FILE HAS BEEN MOVED OR REMOVED.".into());
                 } else {
@@ -851,9 +904,9 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
                     }
                 }
             }
-        }
-        if action("dismiss", "DISMISS", w - 80., 80.) {
-            remove = Some(i)
+            if action("dismiss", "DISMISS", last_x, last_w) {
+                remove = Some(i)
+            }
         }
         if i + 1 < result_count {
             ui.add_space(8.);
