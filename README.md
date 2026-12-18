@@ -82,16 +82,28 @@ vide stages each clip in its own temporary folder. It verifies the clip before p
 ## Screenshots
 
 ### Borderless playback
-![vide playing a 4K clip with the timeline and playback controls visible](docs/screenshots/playback.png)
+![vide playing a 1080p60 clip with the redesigned HUD, folder counter, camera split button, pin window, and picture-in-picture controls](docs/screenshots/playback.png)
 
 ### Frame-by-frame trimming
-![Trim handles marking an 8.27-second selection in the sample clip](docs/screenshots/trim-mode.png)
+![Trim mode with live audio waveform, IN and OUT timestamps, undo/redo controls, Quick Export, and a 6.42-second selection](docs/screenshots/trim-mode.png)
 
-### Export as video or GIF
-![Export dialog showing the 248-frame selection, estimated file size, and MP4 output settings](docs/screenshots/export-sheet.png)
+### Native export & smart render
+![Export Clip modal showing a 385-frame selection, Smart Render lossless middle copy, Snap to Lossless Keyframes, and MP4 output details](docs/screenshots/export-sheet.png)
 
-### Open a file
-![vide start screen with an Open File button and drag-and-drop instructions](docs/screenshots/main-menu.png)
+### Custom MP4 & target size export
+![Custom export tab with High, Medium, Low, and Target MB size presets plus FPS and resolution caps](docs/screenshots/export-custom.png)
+
+### Folder playlist & quick navigation
+![Searchable and sortable folder playlist popover listing clips in the current folder with shuffle and reveal controls](docs/screenshots/folder-list.png)
+
+### Settings & keybinds
+![Centered two-pane Settings modal with live search, seven numbered categories, and sliding toggles](docs/screenshots/settings.png)
+
+### Media info & diagnostics
+![Media Info and Diagnostics modal showing container, video, and audio stream metadata](docs/screenshots/media-info.png)
+
+### Start screen
+![vide v0.4.1 start screen with Open File, Settings, and Keybinds shortcuts](docs/screenshots/main-menu.png)
 
 ---
 
