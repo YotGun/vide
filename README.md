@@ -4,8 +4,6 @@
 
 # vide
 
-**A lightweight desktop media player with frame-by-frame trimming.**
-
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-2D81FF?style=flat-square)](#download)
 [![Releases](https://img.shields.io/github/v/release/YotGun/vide?style=flat-square&label=Release&color=2D81FF)](https://github.com/YotGun/vide/releases)
@@ -17,11 +15,13 @@
 
 ## Overview
 
-Open a file, move through its folder and trim a clip without leaving playback. vide uses Rust, libmpv and OpenGL for playback, with FFmpeg for indexing and export.
+This project was made because I struggled to find media players that let me trim right to the frame instead of cutting at the keyframe. I've used Microsoft's Movies & TV app for the longest time so this project will mainly have similar functionality to that.
+
+vide uses Rust, libmpv and OpenGL for playback, with FFmpeg for indexing and export.
 
 Audio files open with the vide logo and a full-size playback timeline. Supported formats include MP3, M4A, AAC, WAV, FLAC, Ogg, Opus, AIFF, ALAC and WMA. Frame stepping, trimming and export require video.
 
-**Frame accuracy and lossless video are separate properties.** You choose the first and last frames to keep. When the codec and cut points allow it, vide copies the original video without re-encoding. Other cuts may need a partial or full re-encode. See [Trimming and export](#trimming-and-export) for the trade-offs.
+Frame accuracy means not all parts of the video can be a lossless copy. We try our best by creating a lossless copy of the middle section and only reencoding the edges of the trim section. See [Trimming and export](#trimming-and-export) for the trade-offs.
 
 ---
 
@@ -44,13 +44,11 @@ Check [GitHub Releases](https://github.com/YotGun/vide/releases) for available b
 
 ## Key Features
 
-- **Playback** uses libmpv with event-driven OpenGL rendering. Scrubbing seeks to nearby keyframes, then refines the position when you stop.
-- **Find a moment** by hovering over the timeline, opening the chapter list with `C`, or jumping to a time, frame or percentage with `Ctrl+G`. Hold Space during playback for temporary 2× speed.
-- **Navigation** follows the current folder. Click the file counter or press `Ctrl+Tab` to search, sort or shuffle. Open more files in the running window, rename a file from the playback bar or move it to the Recycle Bin or Trash after confirmation.
-- **Indexing** reads supported MP4/MOV sample tables directly. Other files, including MKV and TS, use an FFprobe scan. vide caches indexes locally.
-- **Copy a frame** with the camera button. Right-click it to save a PNG beside the video or in a folder you choose. The adjacent picture-in-picture button opens the compact player.
-- **Resume** is optional. Enable **Resume playback position** in **Settings → Playback** to use saved positions.
-- **Check for updates** contacts GitHub when clicked and links to newer releases. It does not install updates.
+- **Navigation menu** to see files in current folder.
+- **Next / previous video**.
+- **Varying export quality** either in native, custom, or target file size. GIF exports are also supported.
+- **Copying / screenshotting a frame**
+- **Zero internet usage** unless you manually click check for updates.
 
 ## Trimming and export
 
