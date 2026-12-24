@@ -39,7 +39,19 @@ fn matches_ffprobe(file: &Path) -> bool {
     assert_eq!(fast.reliable, slow.reliable, "{name}");
     assert_eq!(fast.len(), slow.len(), "{name}");
     for (i, (a, b)) in fast.entries.iter().zip(&slow.entries).enumerate() {
-        assert_eq!(a, b, "{name}: frame {i}");
+        assert_eq!(
+            (a.pts, a.keyframe, a.size),
+            (b.pts, b.keyframe, b.size),
+            "{name}: frame {i}"
+        );
+        // FFmpeg 6 and older cut a length off where newer ones round it.
+        let ticks = |d: Option<i64>| d.unwrap_or(0);
+        assert!(
+            (0..=1).contains(&(ticks(a.duration) - ticks(b.duration))),
+            "{name}: frame {i} lasts {:?}, not {:?}",
+            a.duration,
+            b.duration
+        );
     }
     // ffprobe also calls it reordering when a decoder merely may reorder.
     assert!(!fast.has_reordering || slow.has_reordering, "{name}");
