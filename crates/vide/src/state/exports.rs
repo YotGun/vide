@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 
 #[derive(Clone)]
 pub struct Job {
-    pub selection: TrimSelection,
+    /// Parts of one file in source order, exported as one clip.
+    pub spans: Vec<TrimSelection>,
     pub options: ExportOptions,
     index: Arc<FrameIndex>,
     probe: Option<MediaProbeInfo>,
@@ -20,7 +21,7 @@ pub struct ResultRow {
 
 struct PreviewName {
     q: QuickExport,
-    sel: TrimSelection,
+    sel: Vec<TrimSelection>,
     jobs: usize,
     time: Instant,
     result: Result<PathBuf, String>,
@@ -52,12 +53,21 @@ impl Job {
             RequestedExportMode::Gif => "GIF".into(),
             RequestedExportMode::Custom(s) => format!("{:?}", s.preset),
         };
-        format!(
-            "{} – {}  /  {}",
-            time(self.selection.in_frame.ts),
-            time(self.selection.out_frame.ts),
-            quality.to_uppercase()
-        )
+        let what = match self.spans.as_slice() {
+            [one] => format!("{} – {}", time(one.in_frame.ts), time(one.out_frame.ts)),
+            many => {
+                let us = ffmpeg_worker::merge_spans(many)
+                    .iter()
+                    .map(|s| s.duration_us())
+                    .sum();
+                format!(
+                    "{} SEGMENTS  /  {}",
+                    many.len(),
+                    media_core::time::format_micros_hms_ms(us)
+                )
+            }
+        };
+        format!("{what}  /  {}", quality.to_uppercase())
     }
 }
 
@@ -93,15 +103,19 @@ impl Queue {
     }
 }
 
+/// `{in}` and `{out}` are the first and last kept frames.
 fn filename(
     pattern: &str,
-    selection: &TrimSelection,
+    spans: &[TrimSelection],
     origin: i64,
     ext: &str,
     number: usize,
     now: &chrono::DateTime<chrono::Local>,
 ) -> Result<String, String> {
-    let source = selection
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+        return Err("Select a segment to export".into());
+    };
+    let source = first
         .source_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -123,8 +137,8 @@ fn filename(
         rest = tail;
         match token.to_ascii_lowercase().as_str() {
             "name" => name.push_str(source),
-            "in" => name.push_str(&stamp(selection.in_frame.ts)),
-            "out" => name.push_str(&stamp(selection.out_frame.ts)),
+            "in" => name.push_str(&stamp(first.in_frame.ts)),
+            "out" => name.push_str(&stamp(last.out_frame.ts)),
             "date" => name.push_str(&now.format("%Y-%m-%d").to_string()),
             "time" => name.push_str(&now.format("%H-%M-%S").to_string()),
             "index" => {
@@ -160,6 +174,18 @@ fn filename(
     Ok(name)
 }
 
+/// One file keeps the chosen name; several get `_001`, `_002` and so on.
+pub fn numbered_paths(path: &Path, files: usize) -> Vec<PathBuf> {
+    if files < 2 {
+        return vec![path.to_owned()];
+    }
+    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let (stem, ext) = (part(path.file_stem()), part(path.extension()));
+    (1..=files)
+        .map(|n| path.with_file_name(format!("{stem}_{n:03}.{ext}")))
+        .collect()
+}
+
 impl AppState {
     pub fn quick_destination<'a>(&'a self, q: &'a QuickExport) -> Option<&'a Path> {
         if q.beside_source {
@@ -178,10 +204,10 @@ impl AppState {
     pub fn preview_path(
         &mut self,
         q: &QuickExport,
-        sel: &TrimSelection,
+        sel: &[TrimSelection],
     ) -> Result<PathBuf, String> {
         if let Some(prev) = &self.queue.preview
-            && prev.sel == *sel
+            && prev.sel == sel
             && prev.q == *q
             && prev.jobs == self.queue.count()
             && prev.time.elapsed() < Duration::from_secs(1)
@@ -191,7 +217,7 @@ impl AppState {
         let result = self.quick_path(q, sel);
         self.queue.preview = Some(PreviewName {
             q: q.clone(),
-            sel: sel.clone(),
+            sel: sel.to_vec(),
             jobs: self.queue.count(),
             time: Instant::now(),
             result: result.clone(),
@@ -199,7 +225,7 @@ impl AppState {
         result
     }
 
-    pub fn quick_path(&self, q: &QuickExport, sel: &TrimSelection) -> Result<PathBuf, String> {
+    pub fn quick_path(&self, q: &QuickExport, sel: &[TrimSelection]) -> Result<PathBuf, String> {
         let dir = self.quick_destination(q).ok_or("Select a folder")?;
         if !dir.is_dir() {
             return Err("Destination unavailable. Browse to an existing folder.".into());
@@ -208,7 +234,7 @@ impl AppState {
             "mp4".to_owned()
         } else {
             ffmpeg_worker::planner::pick_output_container(
-                &sel.source_path,
+                &sel.first().ok_or("Select a segment to export")?.source_path,
                 self.current_probe.as_ref(),
                 None,
             )
@@ -250,7 +276,28 @@ impl AppState {
         });
     }
 
-    pub fn quick_export(&mut self, batch: bool) {
+    /// One file with every segment, or a file for each. Shared by every export.
+    pub fn set_join(&mut self, join: bool) {
+        self.settings.quick.join = join;
+        self.quick_draft.join = join;
+        self.save_settings();
+        self.recompute_export_plan();
+    }
+
+    /// Length of the longest file an export would write, which a size limit has to fit.
+    pub fn longest_export_us(&self) -> i64 {
+        if self.settings.quick.join {
+            return self.export_totals().1;
+        }
+        self.export_selections()
+            .iter()
+            .map(|s| s.duration_us())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Export every included segment with the Quick Export settings: joined, or a file each.
+    pub fn quick_export(&mut self) {
         if self.is_audio_only() {
             return;
         }
@@ -258,24 +305,19 @@ impl AppState {
         if !q.custom && !self.settings.quality_first_encoding {
             self.ensure_encoders();
         }
-        let ranges = if batch {
-            self.cuts
-                .ranges
-                .iter()
-                .zip(&self.cuts.checked)
-                .filter_map(|((_, i, o), checked)| checked.then_some((*i, *o)))
-                .collect::<Vec<_>>()
-        } else {
-            vec![self.marks()]
-        };
-        for marks in ranges {
-            let Some(selection) = self.selection_for(marks) else {
-                let err = "Frame index unavailable. Wait for indexing and retry.";
-                self.queue.error = Some(err.into());
-                self.show_toast(err.to_uppercase(), true, None);
-                break;
+        let picked = self.export_selections();
+        if picked.is_empty() {
+            let err = if self.current_index.is_none() {
+                "Frame index unavailable. Wait for indexing and retry."
+            } else {
+                "Select a segment to export"
             };
-            let path = match self.quick_path(&q, &selection) {
+            self.queue.error = Some(err.into());
+            self.show_toast(err.to_uppercase(), true, None);
+            return;
+        }
+        for spans in self.export_files(picked) {
+            let path = match self.quick_path(&q, &spans) {
                 Ok(p) => p,
                 Err(e) => {
                     self.queue.error = Some(e.clone());
@@ -290,7 +332,16 @@ impl AppState {
             } else {
                 RequestedExportMode::Native
             };
-            self.enqueue(selection, opts);
+            self.enqueue(spans, opts);
+        }
+    }
+
+    /// The parts that go into each output file.
+    fn export_files(&self, picked: Vec<TrimSelection>) -> Vec<Vec<TrimSelection>> {
+        if self.settings.quick.join {
+            vec![picked]
+        } else {
+            picked.into_iter().map(|s| vec![s]).collect()
         }
     }
 
@@ -299,12 +350,13 @@ impl AppState {
             return;
         }
         self.enforce_export_output_extension();
-        let Some(selection) = self.build_trim_selection() else {
+        let files = self.export_files(self.export_selections());
+        if files.is_empty() {
             return;
-        };
+        }
+        let paths = numbered_paths(&self.export_output_path, files.len());
         if self.export_output_path.as_os_str().is_empty()
-            || self.queue.reserved(&self.export_output_path)
-            || self.export_output_path.exists()
+            || paths.iter().any(|p| self.queue.reserved(p) || p.exists())
         {
             self.sheet_error =
                 Some("Choose a new destination. This name is already in use.".into());
@@ -314,16 +366,20 @@ impl AppState {
         if !self.export_running {
             self.save_sheet_open = false
         }
-        self.enqueue(selection, self.current_export_options());
+        for (spans, path) in files.into_iter().zip(paths) {
+            let mut options = self.current_export_options();
+            options.output_path = path;
+            self.enqueue(spans, options);
+        }
     }
 
-    fn enqueue(&mut self, selection: TrimSelection, options: ExportOptions) {
+    fn enqueue(&mut self, spans: Vec<TrimSelection>, options: ExportOptions) {
         let Some(index) = self.current_index.clone() else {
             return;
         };
         self.queue.error = None;
         self.queue.waiting.push_back(Job {
-            selection,
+            spans,
             options,
             index,
             probe: self.current_probe.clone(),
@@ -358,9 +414,10 @@ impl AppState {
                 let (Some(ffmpeg), Some(ffprobe)) = (tools.ffmpeg, tools.ffprobe) else {
                     return Err("FFmpeg or ffprobe is missing".into());
                 };
-                let fp = FileFingerprint::from_path(&job.selection.source_path)
+                let source = job.spans.first().ok_or("Select a segment to export")?;
+                let fp = FileFingerprint::from_path(&source.source_path)
                     .map_err(|e| format!("Source unavailable. {e}"))?;
-                if fp != job.selection.fingerprint {
+                if fp != source.fingerprint {
                     return Err("Source changed. Reopen it and check the selection.".into());
                 }
                 if !job
@@ -371,10 +428,10 @@ impl AppState {
                 {
                     return Err("Destination folder missing. Restore it and retry.".into());
                 }
-                execute_export(
+                ffmpeg_worker::execute_export_spans(
                     &ffmpeg,
                     &ffprobe,
-                    &job.selection,
+                    &job.spans,
                     &job.index,
                     job.probe.as_ref(),
                     &job.options,
@@ -436,7 +493,7 @@ impl AppState {
             Err(msg) => (msg.clone(), Some(msg)),
         };
         self.persist.record_export_job(
-            job.selection.source_path.clone(),
+            job.spans[0].source_path.clone(),
             job.options.output_path.clone(),
             format!("{:?}", job.options.requested_mode),
             if failed { "failed" } else { "ok" },
@@ -515,7 +572,7 @@ mod tests {
         let now = chrono::Local::now();
         let name = filename(
             "{name}_{index:03}_{in}_{out}_{date}_{time}",
-            &sel,
+            std::slice::from_ref(&sel),
             0,
             "mp4",
             5,
@@ -541,13 +598,13 @@ mod tests {
             "a/b",
         ] {
             assert!(
-                filename(pattern, &sel, 0, "mp4", 1, &now).is_err(),
+                filename(pattern, std::slice::from_ref(&sel), 0, "mp4", 1, &now).is_err(),
                 "{pattern}"
             )
         }
         let mut q = s.settings.quick.clone();
         q.folder = dir.join("missing");
-        assert!(s.quick_path(&q, &sel).is_err());
+        assert!(s.quick_path(&q, std::slice::from_ref(&sel)).is_err());
         std::fs::remove_dir(dir).unwrap();
     }
 
@@ -610,14 +667,14 @@ mod tests {
         let ranges = [(2, 28), (33, 69), (72, 118)];
         for marks in ranges {
             s.set_marks(marks);
-            s.quick_export(false)
+            s.quick_export()
         }
         assert_eq!(s.queue.count(), 3);
         set_file(&mut s, &second);
         s.settings.quick.quality.preset = Preset::Low;
         s.settings.quick.quality.resolution = 120;
         s.set_marks((40, 49));
-        s.quick_export(false);
+        s.quick_export();
         lib.save_settings(&s.settings).unwrap();
         drop(lib);
         drain_queue(&mut s);
@@ -650,12 +707,12 @@ mod tests {
         s.settings = reloaded;
         set_file(&mut s, &src);
         assert_eq!(
-            s.quick_path(&s.settings.quick, &s.build_trim_selection().unwrap())
+            s.quick_path(&s.settings.quick, &s.export_selections())
                 .unwrap(),
             dir.join("Bali_clip_004.mp4")
         );
         s.set_marks((40, 80));
-        s.quick_export(false);
+        s.quick_export();
         s.cancel_export();
         drain_queue(&mut s);
         assert!(!dir.join("Bali_clip_004.mp4").exists());
@@ -665,7 +722,7 @@ mod tests {
         let original = s.settings.quick.clone();
         s.settings.quick.beside_source = false;
         s.settings.quick.folder = dir.join("not_created");
-        s.quick_export(false);
+        s.quick_export();
         assert!(
             s.queue
                 .error
@@ -677,7 +734,7 @@ mod tests {
         assert_eq!(s.queue.count(), 0);
         s.settings.quick = original;
         std::fs::remove_file(&src).unwrap();
-        s.quick_export(false);
+        s.quick_export();
         drain_queue(&mut s);
         assert!(s.queue.results[0].status.contains("Source unavailable"));
         assert_eq!(s.marks(), (40, 80));
@@ -716,7 +773,7 @@ mod tests {
         );
         set_file(&mut s, &src);
         s.set_marks((0, s.current_index.as_ref().unwrap().len() - 1));
-        s.quick_export(false);
+        s.quick_export();
         assert!(s.queue.active.is_some());
         assert!(s.export_progress.is_some());
         s.cancel_export();

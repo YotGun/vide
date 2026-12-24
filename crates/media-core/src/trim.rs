@@ -187,6 +187,9 @@ pub struct ExportOptions {
     /// frames behind an edit list. Players that ignore edit lists show those frames.
     #[serde(default)]
     pub edit_list: bool,
+    /// Let the GPU decode the source when frames have to be encoded again.
+    #[serde(default)]
+    pub hardware_decode: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +234,24 @@ pub struct StreamPlan {
     pub action: StreamAction,
 }
 
+/// One part of a joined export: where it comes from and where it lands in the output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpanPlan {
+    /// First of this span's entries in [`ExportPlan::segments`].
+    pub first_segment: usize,
+    pub segments: usize,
+    pub start_us: i64,
+    pub end_us: i64,
+    /// Presentation time of the span's first frame in the output.
+    pub out_us: i64,
+    pub frames: usize,
+    pub verify_seek_us: [(i64, i64); 2],
+    /// Half the shortest frame interval at either edge: the margin for landing on one frame.
+    pub half_frame_us: i64,
+    /// Last source frame's presentation time.
+    pub last_us: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportPlan {
     pub mode: ExportMode,
@@ -254,6 +275,12 @@ pub struct ExportPlan {
     /// (presentation order); the executor rewrites the MP4 edit list to show only those.
     #[serde(default)]
     pub edit_list: Option<(usize, usize)>,
+    /// Joined export: the kept parts in order. Empty for an export of one selection.
+    #[serde(default)]
+    pub spans: Vec<SpanPlan>,
+    /// See [`ExportOptions::hardware_decode`].
+    #[serde(default)]
+    pub hardware_decode: bool,
 }
 
 impl ExportPlan {

@@ -1,6 +1,7 @@
 mod cuts;
 mod diagnostics;
 mod exports;
+pub use cuts::Segment;
 #[cfg(test)]
 pub use exports::ResultRow;
 mod player;
@@ -8,7 +9,7 @@ mod previews;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use ffmpeg_worker::{
     ExportProgress, ExportResult, ToolPaths, default_clip_output_path, detect_hardware_encoders,
-    discover_tools, execute_export, plan_export,
+    discover_tools, plan_export,
 };
 use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportOptions, ExportPlan, FileFingerprint,
@@ -26,6 +27,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// How long the controls stay after the last reason to show them.
+pub const HUD_HOLD: Duration = Duration::from_millis(2100);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePopover {
     None,
@@ -39,7 +43,7 @@ pub enum ActivePopover {
     Info,
     Queue,
     Cuts,
-    Ranges,
+    Segments,
     ContextMenu,
 }
 
@@ -72,8 +76,8 @@ pub fn is_subtitle_path(path: &Path) -> bool {
 fn popover_nav_direction(from: ActivePopover, to: ActivePopover) -> i8 {
     use ActivePopover::*;
     match (from, to) {
-        (Cuts, Quick | Ranges | Queue) => 1,
-        (Quick | Ranges | Queue, Cuts) => -1,
+        (Cuts, Quick | Segments | Queue) => 1,
+        (Quick | Segments | Queue, Cuts) => -1,
         _ => 0,
     }
 }
@@ -268,6 +272,8 @@ pub struct AppState {
     /// The cursor left the window: the HUD hides unless something there is in use.
     pointer_outside: bool,
     pub last_pointer_activity: Instant,
+    /// Real pointer movement, which `poke_hud` is not. Fullscreen hides a pointer at rest.
+    pub last_pointer_move: Instant,
     /// Side arrows pop in ONLY when opening/switching videos OR approaching sides.
     pub arrow_reveal_until: Instant,
     left_arrow_t: f32,
@@ -525,6 +531,7 @@ impl AppState {
             last_pointer_pos: None,
             pointer_outside: false,
             last_pointer_activity: now,
+            last_pointer_move: now,
             arrow_reveal_until: now,
             left_arrow_t: 0.0,
             right_arrow_t: 0.0,
@@ -975,9 +982,7 @@ impl AppState {
         let _ = self.folder.refresh_now();
         self.sync_folder_cache();
         self.note_recent(&new_path);
-        if !self.cuts.ranges.is_empty() {
-            self.persist_cuts();
-        }
+        self.persist_cuts();
         if !reopened_after_unlock {
             self.refresh_default_output_path();
         }
@@ -1203,11 +1208,18 @@ impl AppState {
         let starting_play = self.snapshot.state != PlaybackState::Playing;
         if self.trim_mode
             && starting_play
-            && let Some((in_s, out_s)) = self.trim_bounds_secs()
+            && let kept = self.kept_secs()
+            && let Some(&(first, _)) = kept.first()
         {
+            // Go on inside a kept part, else from the next one, else from the start.
             let cur = self.display_position_secs();
-            if cur < in_s - 0.03 || cur >= out_s - 0.04 {
-                self.seek_to(in_s, SeekMode::Accurate);
+            let start = match kept.iter().find(|(_, out_s)| cur < out_s - 0.04) {
+                Some(&(in_s, _)) if cur >= in_s - 0.03 => None,
+                Some(&(in_s, _)) => Some(in_s),
+                None => Some(first),
+            };
+            if let Some(start) = start {
+                self.seek_to(start, SeekMode::Accurate);
                 if let Some(b) = &self.backend {
                     b.flush_pending_seek();
                 }
@@ -1243,7 +1255,11 @@ impl AppState {
     /// Called on OS CursorMoved — immediately restores HUD if user moved mouse after click-to-hide!
     pub fn on_pointer_moved(&mut self, logical_pos: egui::Pos2) {
         self.last_pointer_pos = Some(logical_pos);
+        self.last_pointer_move = Instant::now();
         self.pointer_outside = false;
+        // With "over the bar only", the pointer's place decides, not its movement.
+        let by_area =
+            self.settings.preferences.bar_area && !self.is_audio_only() && !self.player.compact;
         if self.ui_manually_hidden {
             let moved_enough = self
                 .hide_click_pos
@@ -1251,9 +1267,11 @@ impl AppState {
             if moved_enough {
                 self.ui_manually_hidden = false;
                 self.hide_click_pos = None;
-                self.poke_hud();
+                if !by_area {
+                    self.poke_hud();
+                }
             }
-        } else {
+        } else if !by_area {
             self.poke_hud();
         }
     }
@@ -1479,16 +1497,15 @@ impl AppState {
             .as_ref()
             .filter(|idx| !idx.is_empty())
             .map(|idx| idx.len() - 1);
+        self.cuts.segments.clear();
         let Some(last) = last else {
             self.trim_in_idx = 0;
             self.trim_out_idx = 0;
             self.trim_bounds_set = false;
             return;
         };
-        self.trim_in_idx = 0;
-        self.trim_out_idx = last;
-        self.trim_bounds_set = true;
-        self.cuts.last.get_or_insert((0, last));
+        self.place_marks(0, last);
+        self.note_first_edit();
     }
 
     pub fn toggle_trim_mode(&mut self) {
@@ -1531,48 +1548,64 @@ impl AppState {
                 return;
             }
         };
-        if is_out {
-            self.trim_out_idx = frame;
-        } else {
-            self.trim_in_idx = frame;
+        let (lo, hi) = self.mark_limits();
+        if frame < lo || frame > hi {
+            self.cuts.error = Some("Time is inside another segment".into());
+            return;
         }
-        self.trim_bounds_set = true;
+        if is_out {
+            self.place_marks(other, frame);
+        } else {
+            self.place_marks(frame, other);
+        }
         self.recompute_export_plan();
         self.send_cmd(PlaybackCommand::Pause);
         self.seek_to_frame(frame, SeekMode::Accurate);
     }
 
     pub fn set_trim_in_to_current(&mut self) {
-        let Some(idx) = &self.current_index else {
-            return;
-        };
-        if idx.is_empty() {
-            return;
-        }
-        let f = frame_at(idx, self.display_position_secs(), self.playback_origin_us)
-            .unwrap_or(self.current_frame_idx);
-        self.trim_in_idx = f.min(idx.len() - 1);
-        if self.trim_out_idx < self.trim_in_idx {
-            self.trim_out_idx = self.trim_in_idx;
-        }
-        self.trim_bounds_set = true;
-        self.recompute_export_plan();
+        self.mark_playhead(false);
     }
 
     pub fn set_trim_out_to_current(&mut self) {
-        let Some(idx) = &self.current_index else {
+        self.mark_playhead(true);
+    }
+
+    /// Put IN or OUT at the playhead. It belongs to the segment under the playhead; in removed
+    /// footage, IN moves the start of the next segment here and OUT the end of the previous one.
+    fn mark_playhead(&mut self, out: bool) {
+        self.poke_hud();
+        let Some(f) = self.playhead_frame() else {
             return;
         };
-        if idx.is_empty() {
-            return;
+        if self.cuts.several() {
+            let segments = &self.cuts.segments;
+            let owner = match self.cuts.segment_at(f) {
+                Some(s) => Some(s),
+                None if out => segments
+                    .iter()
+                    .filter(|s| s.last < f)
+                    .max_by_key(|s| s.last),
+                None => segments.iter().find(|s| s.first > f),
+            };
+            let Some(id) = owner.map(|s| s.id) else {
+                // Before or after every segment: the mark starts a new one in what is left.
+                let frames = self.current_index.as_ref().map_or(0, |i| i.len());
+                let gaps = self.cuts.gaps(frames);
+                if let Some(&(a, b)) = gaps.iter().find(|g| (g.0..=g.1).contains(&f)) {
+                    self.add_segment(if out { (a, f) } else { (f, b) });
+                    self.seek_to_frame(f, SeekMode::Accurate);
+                }
+                return;
+            };
+            self.activate(id);
         }
-        let f = frame_at(idx, self.display_position_secs(), self.playback_origin_us)
-            .unwrap_or(self.current_frame_idx);
-        self.trim_out_idx = f.min(idx.len() - 1);
-        if self.trim_in_idx > self.trim_out_idx {
-            self.trim_in_idx = self.trim_out_idx;
+        let (a, b) = self.marks();
+        if out {
+            self.place_marks(a.min(f), f);
+        } else {
+            self.place_marks(f, b.max(f));
         }
-        self.trim_bounds_set = true;
         self.recompute_export_plan();
     }
 
@@ -1583,14 +1616,14 @@ impl AppState {
         if idx.is_empty() {
             return;
         }
-        let clamped = frame_idx.min(self.trim_out_idx).min(idx.len() - 1);
+        let clamped = frame_idx.clamp(self.mark_limits().0, self.trim_out_idx);
         if clamped == self.trim_in_idx {
             return;
         }
-        self.trim_bounds_set = true;
-        self.trim_in_idx = clamped;
+        let secs = pb_secs(idx, clamped, self.playback_origin_us);
+        self.place_marks(clamped, self.trim_out_idx);
         self.plan_dirty_while_dragging = true;
-        if let Some(secs) = pb_secs(idx, clamped, self.playback_origin_us) {
+        if let Some(secs) = secs {
             self.scrub_to_adaptive(secs);
         }
         if self.last_plan_recompute.elapsed() >= Duration::from_millis(160) {
@@ -1606,14 +1639,14 @@ impl AppState {
         if idx.is_empty() {
             return;
         }
-        let clamped = frame_idx.max(self.trim_in_idx).min(idx.len() - 1);
+        let clamped = frame_idx.clamp(self.trim_in_idx, self.mark_limits().1);
         if clamped == self.trim_out_idx {
             return;
         }
-        self.trim_bounds_set = true;
-        self.trim_out_idx = clamped;
+        let secs = pb_secs(idx, clamped, self.playback_origin_us);
+        self.place_marks(self.trim_in_idx, clamped);
         self.plan_dirty_while_dragging = true;
-        if let Some(secs) = pb_secs(idx, clamped, self.playback_origin_us) {
+        if let Some(secs) = secs {
             self.scrub_to_adaptive(secs);
         }
         if self.last_plan_recompute.elapsed() >= Duration::from_millis(160) {
@@ -1775,6 +1808,7 @@ impl AppState {
             gif: self.export_gif.clone(),
             output_path: self.export_output_path.clone(),
             edit_list: self.settings.edit_list_cuts,
+            hardware_decode: self.settings.hardware_decode,
         }
     }
 
@@ -1790,24 +1824,43 @@ impl AppState {
             self.cached_plan = None;
             return;
         }
-        let Some(sel) = self.build_trim_selection() else {
-            self.cached_plan = None;
-            return;
-        };
+        let picked = self.export_selections();
         let Some(index) = self.current_index.as_ref() else {
             self.cached_plan = None;
             return;
         };
         let opts = self.current_export_options();
-        self.cached_plan = Some(plan_export(
-            &sel,
-            index,
-            self.current_probe.as_ref(),
-            &opts,
-            &self.capabilities,
-            &self.encoders,
-            self.export_hw_encoders(),
-        ));
+        let plan = |spans: &[TrimSelection]| {
+            ffmpeg_worker::plan_export_spans(
+                spans,
+                index,
+                self.current_probe.as_ref(),
+                &opts,
+                &self.capabilities,
+                &self.encoders,
+                self.export_hw_encoders(),
+                false,
+            )
+        };
+        self.cached_plan = if picked.is_empty() {
+            None
+        } else if self.settings.quick.join || picked.len() == 1 {
+            Some(plan(&picked))
+        } else {
+            // One file each: the totals, and the method of the file that needs the most work.
+            let plans: Vec<ExportPlan> = picked.chunks(1).map(plan).collect();
+            let work = |p: &&ExportPlan| match p.mode {
+                media_core::ExportMode::Copy => 0,
+                media_core::ExportMode::Smart => 1,
+                _ => 2,
+            };
+            plans.iter().max_by_key(work).cloned().map(|mut sum| {
+                sum.expected_frame_count = plans.iter().map(|p| p.expected_frame_count).sum();
+                sum.expected_duration_us = plans.iter().map(|p| p.expected_duration_us).sum();
+                sum.estimated_size_bytes = plans.iter().map(|p| p.estimated_size_bytes).sum();
+                sum
+            })
+        };
     }
 
     fn ensure_valid_trim_bounds(&mut self) {
@@ -1817,9 +1870,7 @@ impl AppState {
                 || self.trim_out_idx >= idx.len()
                 || self.trim_in_idx > self.trim_out_idx)
         {
-            self.trim_in_idx = 0;
-            self.trim_out_idx = idx.len() - 1;
-            self.trim_bounds_set = true;
+            self.reset_trim_bounds();
         }
     }
 
@@ -1942,13 +1993,18 @@ impl AppState {
             && !self.scrubbing_seek
             && !self.dragging_trim_handle
             && self.seek_display_lock.is_none()
-            && let Some((in_s, out_s)) = self.trim_bounds_secs()
+            && let kept = self.kept_secs()
+            && let Some(&(_, end)) = kept.last()
         {
-            if self.snapshot.position_secs >= out_s {
-                self.send_cmd(PlaybackCommand::Pause);
-                self.seek_to(out_s, SeekMode::Accurate);
-            } else if self.snapshot.position_secs < in_s - 0.08 {
-                self.seek_to(in_s, SeekMode::Accurate);
+            // What plays is what exports: skip removed footage, stop after the last kept part.
+            let now = self.snapshot.position_secs;
+            match kept.iter().find(|(_, out_s)| now < *out_s) {
+                None => {
+                    self.send_cmd(PlaybackCommand::Pause);
+                    self.seek_to(end, SeekMode::Accurate);
+                }
+                Some(&(in_s, _)) if now < in_s - 0.08 => self.seek_to(in_s, SeekMode::Accurate),
+                Some(_) => {}
             }
         }
 
@@ -2251,6 +2307,7 @@ impl AppState {
             || self.export_running
             || self.scrubbing_seek
             || self.dragging_trim_handle;
+        let by_area = self.settings.preferences.bar_area && !self.player.compact;
         let keep_hud_visible = if (self.ui_manually_hidden
             && !self.save_sheet_open
             && !self.settings_open
@@ -2260,9 +2317,10 @@ impl AppState {
             false
         } else {
             self.snapshot.path.is_none()
-                || self.snapshot.state != PlaybackState::Playing
+                || (self.snapshot.state != PlaybackState::Playing && !by_area)
                 || self.is_audio_only()
-                || self.trim_mode
+                || (self.trim_mode && !by_area)
+                || self.trim_time_edits.iter().any(Option::is_some)
                 || self.editing_title
                 || self.delete_confirm_open
                 || self.save_sheet_open
@@ -2272,7 +2330,7 @@ impl AppState {
                 || self.scrubbing_seek
                 || self.dragging_trim_handle
                 || pointer_over_controls
-                || self.last_pointer_activity.elapsed() < Duration::from_millis(2100)
+                || self.last_pointer_activity.elapsed() < HUD_HOLD
         };
 
         let hud_target = if keep_hud_visible { 1.0 } else { 0.0 };
@@ -2625,6 +2683,16 @@ impl AppState {
                 Some(s) => s.min(wake_in),
                 None => wake_in,
             });
+        }
+        // Paused controls stay up by default. Shown only over the bar, they still have to leave,
+        // and so does a fullscreen pointer.
+        if self.settings.preferences.bar_area {
+            let since = self.last_pointer_activity.max(self.last_pointer_move);
+            let left = HUD_HOLD.saturating_sub(since.elapsed());
+            if !left.is_zero() {
+                let d = left + Duration::from_millis(16);
+                soonest = Some(soonest.map_or(d, |s| s.min(d)));
+            }
         }
         // Keep the indexing indicator moving. Other workers wake the event loop on completion.
         if self.indexing_in_progress {

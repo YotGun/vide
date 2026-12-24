@@ -493,14 +493,16 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
     artcraft_hover_tip(s, ui.ctx(), &run, "quick_export", &quick_export_summary(s));
     if run.clicked() {
         s.active_popover = ActivePopover::None;
-        s.quick_export(false);
+        s.quick_export();
     }
 
     // Single unified active + hover rendering for the `…` Trim Tools button (no double-paint!).
-    let active = matches!(
-        s.active_popover,
-        ActivePopover::Cuts | ActivePopover::Quick | ActivePopover::Ranges | ActivePopover::Queue
-    );
+    let active = match s.active_popover {
+        ActivePopover::Cuts | ActivePopover::Quick | ActivePopover::Queue => true,
+        // With several segments their own chip lights up instead.
+        ActivePopover::Segments => !s.cuts.several(),
+        _ => false,
+    };
     let more = ui
         .interact(dots, Id::new(("sec_btn", "cut_actions")), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -535,7 +537,7 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
         ui.ctx(),
         &more,
         "cut_actions",
-        "TRIM TOOLS: RANGES, ZOOM, QUEUE",
+        "TRIM TOOLS: SEGMENTS, ZOOM, QUEUE",
     );
     if more.clicked() {
         note_control_click(ui.ctx());
@@ -549,7 +551,49 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
     }
 
     let mut used = r.right() - quick.left() + S_SM;
-    if r.width() >= 460. {
+
+    // How many segments there are; opens their list. Drops the word where IN and OUT need the room.
+    let several = s.cuts.several();
+    let chip_a = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        Id::new("segments_chip_a"),
+        several,
+        0.125,
+    ));
+    if chip_a > 0.01 {
+        let n = s.cuts.segments.len().max(2);
+        let lbl = if r.width() < 560. {
+            n.to_string()
+        } else {
+            segments::count(n)
+        };
+        let open = s.active_popover == ActivePopover::Segments;
+        let (cw, resp) = status_chip(
+            ui,
+            s,
+            pos2(r.right() - used + (1. - chip_a) * 6., y),
+            Chip {
+                id: "segments_chip",
+                label: &lbl,
+                tip: "SHOW, NAME AND EXPORT SEGMENTS",
+                accent: open,
+                chevron: true,
+                height: 24.0,
+                alpha: chip_a,
+            },
+        );
+        if several && resp.clicked() {
+            if !open {
+                s.player.trigger = Some(resp.id);
+                s.player.trigger_rect = Some(resp.rect);
+            }
+            s.menu(ActivePopover::Segments);
+        }
+        used += cw * chip_a;
+    }
+    // Room left for typing IN and OUT once something of this width is added.
+    let fits = |used: f32, w: f32| !several || r.width() - used - w >= 230.;
+
+    if r.width() >= 460. && fits(used, 68.) {
         used += queue_badge(ui, s, r.right() - used, y, 24.0, 1.);
     } else if s.queue.visible() {
         let progress = s
@@ -574,6 +618,7 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
     if let Some((lo, hi)) = s.cuts.viewport
         && let Some(idx) = &s.current_index
         && r.width() >= 520.
+        && fits(used, 96.)
     {
         let total = idx.len().saturating_sub(1).max(1) as f32;
         let zoom = (total / (hi - lo).max(1.0)).clamp(1.1, 999.0);
@@ -599,7 +644,7 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
     }
 
     // Compact Undo / Redo icon buttons on wider windows (24px tall matching Row 1, 4px gap)
-    if r.width() >= 680. && (s.can_undo_trim() || s.can_redo_trim()) {
+    if r.width() >= 680. && fits(used, 60.) && (s.can_undo_trim() || s.can_redo_trim()) {
         let redo_rect = Rect::from_center_size(pos2(r.right() - used - 12., y), vec2(24., 24.));
         let undo_rect = Rect::from_center_size(pos2(redo_rect.left() - 16., y), vec2(24., 24.));
         let can_redo = s.can_redo_trim();
@@ -694,7 +739,7 @@ pub(super) fn thumbnail(
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             with_alpha(Color32::WHITE, alpha),
         );
-        if s.previews.placeholder && image_h > 32. {
+        if s.previews.placeholder && !s.previews.close && image_h > 32. {
             let badge = Rect::from_min_size(rect.min + vec2(3., 3.), vec2(58., 16.));
             p.rect_filled(badge, 0., with_alpha(Color32::BLACK, alpha * 0.82));
             p.text(

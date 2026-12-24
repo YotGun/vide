@@ -15,6 +15,7 @@ pub const MPV_FORMAT_DOUBLE: c_int = 5;
 
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
@@ -41,7 +42,11 @@ pub const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
 pub const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
 pub const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
 pub const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
+pub const MPV_RENDER_PARAM_NEXT_FRAME_INFO: c_int = 11;
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
+pub const MPV_RENDER_FRAME_INFO_PRESENT: u64 = 1;
+pub const MPV_RENDER_FRAME_INFO_REDRAW: u64 = 2;
+pub const MPV_RENDER_FRAME_INFO_REPEAT: u64 = 4;
 
 #[repr(C)]
 pub struct mpv_event {
@@ -68,6 +73,12 @@ pub struct mpv_event_end_file {
 pub struct mpv_render_param {
     pub type_: c_int,
     pub data: *mut c_void,
+}
+
+#[repr(C)]
+pub struct mpv_render_frame_info {
+    pub flags: u64,
+    pub target_time: i64,
 }
 
 pub type MpvGetProcAddressFn =
@@ -129,6 +140,11 @@ pub struct MpvApi {
     ) -> c_int,
     pub wait_event: unsafe extern "C" fn(ctx: *mut mpv_handle, timeout: c_double) -> *mut mpv_event,
     pub wakeup: unsafe extern "C" fn(ctx: *mut mpv_handle),
+    pub set_wakeup_callback: unsafe extern "C" fn(
+        ctx: *mut mpv_handle,
+        callback: Option<MpvRenderUpdateFn>,
+        callback_ctx: *mut c_void,
+    ),
     pub render_context_create: unsafe extern "C" fn(
         res: *mut *mut mpv_render_context,
         mpv: *mut mpv_handle,
@@ -140,6 +156,8 @@ pub struct MpvApi {
         callback_ctx: *mut c_void,
     ),
     pub render_context_update: unsafe extern "C" fn(ctx: *mut mpv_render_context) -> u64,
+    pub render_context_get_info:
+        unsafe extern "C" fn(ctx: *mut mpv_render_context, param: mpv_render_param) -> c_int,
     pub render_context_render:
         unsafe extern "C" fn(ctx: *mut mpv_render_context, params: *mut mpv_render_param) -> c_int,
     pub render_context_report_swap: unsafe extern "C" fn(ctx: *mut mpv_render_context),
@@ -179,11 +197,13 @@ impl MpvApi {
                 observe_property: sym!(b"mpv_observe_property\0"),
                 wait_event: sym!(b"mpv_wait_event\0"),
                 wakeup: sym!(b"mpv_wakeup\0"),
+                set_wakeup_callback: sym!(b"mpv_set_wakeup_callback\0"),
                 render_context_create: sym!(b"mpv_render_context_create\0"),
                 render_context_set_update_callback: sym!(
                     b"mpv_render_context_set_update_callback\0"
                 ),
                 render_context_update: sym!(b"mpv_render_context_update\0"),
+                render_context_get_info: sym!(b"mpv_render_context_get_info\0"),
                 render_context_render: sym!(b"mpv_render_context_render\0"),
                 render_context_report_swap: sym!(b"mpv_render_context_report_swap\0"),
                 render_context_free: sym!(b"mpv_render_context_free\0"),

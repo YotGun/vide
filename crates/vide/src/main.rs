@@ -997,6 +997,7 @@ impl VideApp {
         let raw_input = rt.egui_state.take_egui_input(&rt.window);
         let mut ui_out = ui::UiOutput {
             pointer_over_controls: false,
+            keep_hud: false,
             pointer_in_left_edge: false,
             pointer_in_right_edge: false,
             video_clicked: false,
@@ -1034,7 +1035,7 @@ impl VideApp {
 
         self.state.update_fades(
             dt,
-            ui_out.pointer_over_controls,
+            ui_out.keep_hud,
             ui_out.pointer_in_left_edge,
             ui_out.pointer_in_right_edge,
         );
@@ -1094,6 +1095,7 @@ impl VideApp {
 
         let should_hide_cursor = self.state.is_fullscreen
             && self.state.hud_alpha < 0.02
+            && self.state.last_pointer_move.elapsed() >= state::HUD_HOLD
             && !ui_out.pointer_over_controls;
         if should_hide_cursor != self.cursor_hidden {
             rt.window.set_cursor_visible(!should_hide_cursor);

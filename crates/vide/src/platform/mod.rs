@@ -135,7 +135,10 @@ impl WindowZoom {
             media_library::DefaultVideoSize::Half => Self::Percent(0.5),
             media_library::DefaultVideoSize::Native => Self::Percent(1.0),
             media_library::DefaultVideoSize::Double => Self::Percent(2.0),
-            media_library::DefaultVideoSize::AutoFit => Self::AutoFit,
+            // `Last` never gets here: `apply_open_video_size` keeps the window's own size.
+            media_library::DefaultVideoSize::AutoFit | media_library::DefaultVideoSize::Last => {
+                Self::AutoFit
+            }
         }
     }
 }
@@ -290,7 +293,7 @@ pub fn set_window_size_centered(window: &Window, target: PhysicalSize<u32>) {
 }
 
 /// Resize the windowed app when a video opens according to the user's `default_video_size`
-/// preset (`50%`, `100%`, `200%`, or `AutoFit`), and update the aspect-ratio drag lock.
+/// preset (`50%`, `100%`, `200%`, `AutoFit` or `Last`), and update the aspect-ratio drag lock.
 pub fn apply_open_video_size(
     window: &Window,
     video_w: u32,
@@ -298,6 +301,9 @@ pub fn apply_open_video_size(
     lock: bool,
     default_size: media_library::DefaultVideoSize,
 ) {
+    if default_size == media_library::DefaultVideoSize::Last {
+        return fit_window_to_video_aspect(window, video_w, video_h, lock);
+    }
     if video_w == 0 || video_h == 0 {
         set_locked_aspect_ratio(None);
         return;

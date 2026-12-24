@@ -42,6 +42,8 @@ pub enum DefaultVideoSize {
     Double,
     #[default]
     AutoFit,
+    /// Leave the window at the size it already has.
+    Last,
 }
 
 /// Saved window placement persisted across sessions (Windows and Linux; macOS uses AppKit's
@@ -72,6 +74,8 @@ pub struct QuickExport {
     pub pattern: String,
     pub custom: bool,
     pub quality: media_core::CustomSettings,
+    /// Several segments export as one file instead of one file each.
+    pub join: bool,
 }
 
 impl Default for QuickExport {
@@ -83,6 +87,7 @@ impl Default for QuickExport {
             pattern: "{name}_clip_{index:03}".into(),
             custom: false,
             quality: Default::default(),
+            join: true,
         }
     }
 }
@@ -98,6 +103,8 @@ pub struct Preferences {
     pub boost: bool,
     pub click_pause: bool,
     pub scroll_seek: bool,
+    /// Show the controls only with the pointer on their part of the window.
+    pub bar_area: bool,
     pub subtitles: String,
     pub font_size: u32,
     pub position: u32,
@@ -117,6 +124,7 @@ impl Default for Preferences {
             boost: false,
             click_pause: false,
             scroll_seek: false,
+            bar_area: false,
             subtitles: String::new(),
             font_size: 55,
             position: 100,
@@ -128,8 +136,23 @@ impl Default for Preferences {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Cuts {
+    /// Written for versions before 0.5.0, which know named ranges only.
     pub ranges: Vec<(String, usize, usize)>,
+    pub segments: Vec<SavedSegment>,
+    /// Position of the segment that was being edited.
+    pub active: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedSegment {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub first: usize,
+    pub last: usize,
+    #[serde(default = "default_true")]
+    pub include: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

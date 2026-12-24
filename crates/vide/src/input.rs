@@ -44,6 +44,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Set OUT", "O"),
     ("Jump to IN", "Shift+I"),
     ("Jump to OUT", "Shift+O"),
+    ("Split segment", "X"),
+    ("New segment", "N"),
+    ("Previous segment", "Shift+,"),
+    ("Next segment", "Shift+."),
     ("Undo trim", "Ctrl+Z"),
     ("Redo trim", "Ctrl+Y"),
     ("Trim tools", "Ctrl+U"),
@@ -157,7 +161,7 @@ impl VideApp {
                 }
             } else if s.editing_title {
                 s.cancel_title_edit()
-            } else if s.trim_time_edits.iter().any(Option::is_some) {
+            } else if s.trim_time_edits.iter().any(Option::is_some) || s.cuts.renaming.is_some() {
             } else if s.delete_confirm_open {
                 s.cancel_delete()
             } else if s.save_sheet_open {
@@ -166,7 +170,7 @@ impl VideApp {
                 }
             } else if s.active_popover != ActivePopover::None {
                 match s.active_popover {
-                    ActivePopover::Ranges | ActivePopover::Quick if s.trim_mode => {
+                    ActivePopover::Segments | ActivePopover::Quick if s.trim_mode => {
                         s.menu(ActivePopover::Cuts)
                     }
                     ActivePopover::Queue if s.trim_mode => s.menu(ActivePopover::Cuts),
@@ -463,7 +467,9 @@ impl VideApp {
                     platform::show_in_folder(path)
                 }
             }
-            "Delete file" if !s.trim_mode => s.request_delete_current(),
+            // One key for "delete": the file while watching, the segment while trimming.
+            "Delete file" if s.trim_mode => s.remove_segment(s.cuts.active),
+            "Delete file" => s.request_delete_current(),
             "Trim" => s.toggle_trim_mode(),
             "Set IN" | "Set OUT" if !s.is_audio_only() => {
                 if !s.trim_mode {
@@ -477,6 +483,10 @@ impl VideApp {
             }
             "Jump to IN" => s.jump_mark(false),
             "Jump to OUT" => s.jump_mark(true),
+            "Split segment" if s.trim_mode => s.split_segment(),
+            "New segment" if s.trim_mode => s.fill_next_gap(),
+            "Previous segment" if s.trim_mode => s.step_segment(false),
+            "Next segment" if s.trim_mode => s.step_segment(true),
             "Undo trim" => s.undo_trim(false),
             "Redo trim" => s.undo_trim(true),
             "Trim tools" if !s.is_audio_only() => {
@@ -489,7 +499,7 @@ impl VideApp {
             "Fit selection" if s.trim_mode => s.fit_cut(),
             "Full timeline" => s.cuts.viewport = None,
             "Export clip" => s.open_save_sheet(),
-            "Quick export" => s.quick_export(false),
+            "Quick export" => s.quick_export(),
             "Queue" => {
                 s.player.trigger_rect = None;
                 s.menu(ActivePopover::Queue)

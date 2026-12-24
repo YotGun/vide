@@ -4,7 +4,10 @@
 //! Extra files (for example phone recordings) can be checked with
 //! `VIDE_MP4_INDEX_FILES=/path/a.mov:/path/b.mp4 cargo test -p media-index`.
 
-use media_index::{build_frame_index_ffprobe, mp4::index_from_header};
+use media_index::{
+    build_frame_index_ffprobe,
+    mp4::{frame_bytes, index_from_header},
+};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -62,7 +65,44 @@ fn compare(file: &Path) -> Result<bool, String> {
             fast.start_time, slow.start_time
         ));
     }
+    // Packets found through the header hold the same bytes as the ones FFmpeg reads.
+    let sums = packet_sums(file);
+    for e in fast.entries.iter().step_by(7) {
+        let ours = frame_bytes(file, e.pts).map(|b| adler32(&b));
+        if ours.is_none() || ours != sums.get(&e.pts).copied() {
+            return Err(format!("{name}: bytes of the frame at {} differ", e.pts));
+        }
+    }
     Ok(true)
+}
+
+/// FFmpeg's Adler-32, which starts from 0.
+fn adler32(bytes: &[u8]) -> u32 {
+    let (a, b) = bytes.iter().fold((0u32, 0u32), |(a, b), &x| {
+        let a = (a + u32::from(x)) % 65521;
+        (a, (b + a) % 65521)
+    });
+    b << 16 | a
+}
+
+/// Checksum of every video packet by timestamp.
+fn packet_sums(file: &Path) -> std::collections::HashMap<i64, u32> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-copyts", "-i"])
+        .arg(file)
+        .args(["-map", "0:v:0", "-c", "copy", "-copytb", "1"])
+        .args(["-avoid_negative_ts", "disabled", "-f", "framecrc", "-"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let cols: Vec<&str> = l.split(',').map(str::trim).collect();
+            let sum = u32::from_str_radix(cols.get(5)?.trim_start_matches("0x"), 16).ok()?;
+            Some((cols.get(2)?.parse().ok()?, sum))
+        })
+        .collect()
 }
 
 #[test]

@@ -126,6 +126,7 @@ impl Env {
             gif: GifSettings::default(),
             output_path: out.clone(),
             edit_list: true,
+            hardware_decode: true,
         };
         let caps = CodecCapabilityTable::default();
         let encs = EncoderProfileTable::default();
@@ -186,6 +187,7 @@ impl Env {
             gif: GifSettings::default(),
             output_path: out.clone(),
             edit_list: false,
+            hardware_decode: true,
         };
         let caps = CodecCapabilityTable::default();
         let encs = EncoderProfileTable::default();
@@ -388,6 +390,7 @@ fn verification_rejects_wrong_frames() {
         gif: GifSettings::default(),
         output_path: out.clone(),
         edit_list: false,
+        hardware_decode: true,
     };
     let shifted = plan_export(
         &sel,
@@ -699,6 +702,7 @@ fn custom_presets_enforce_budget_and_inclusive_bounds() {
             gif: Default::default(),
             output_path: env.dir.join(format!("out-{n}.mp4")),
             edit_list: false,
+            hardware_decode: true,
         };
         let run = || {
             execute_export(
@@ -776,6 +780,7 @@ fn custom_variable_rate_preserves_samples_and_rejects_impossible_limit() {
             output_path: env.dir.join(format!("sample-{fps}.mp4")),
             gif: Default::default(),
             edit_list: false,
+            hardware_decode: true,
         };
         let result = execute_export(
             &env.ffmpeg,
@@ -848,6 +853,7 @@ fn cancel_during_verification_aborts_promptly_and_never_falls_back() {
         gif: GifSettings::default(),
         output_path: out.clone(),
         edit_list: false,
+        hardware_decode: true,
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = cancel.clone();
@@ -934,6 +940,7 @@ fn cancelling_active_ffprobe_verification_kills_subprocess_mid_flight() {
         gif: GifSettings::default(),
         output_path: out.clone(),
         edit_list: true,
+        hardware_decode: true,
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = cancel.clone();

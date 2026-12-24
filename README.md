@@ -54,6 +54,8 @@ Check [GitHub Releases](https://github.com/YotGun/vide/releases) for available b
 
 Press `T` to enter Trim mode. Step with `,` and `.`, mark the first frame with `I` and the last with `O`, then press `Ctrl+E`. Both marked frames are included.
 
+**Keep several parts of a video.** Click **SPLIT** or press `X` to cut the segment in two at the playhead. Then drag the handles to shorten either side, or click the bin or press `Delete` to remove the active segment. To bring back footage, hover over an empty stretch of the timeline and click **+**, or press `N`. With two or more segments, a chip in the Trim bar opens the segments list. There you can rename, skip or delete segments and choose **JOINED** for one file or **SEPARATE FILES** for one each. Playback skips the removed parts, so what you watch is what you export.
+
 Click **IN** or **OUT** to enter seconds or a timestamp such as `01:23.500`. Press Enter to apply or Escape to cancel. vide snaps to the nearest frame and keeps the previous selection if the time is invalid.
 
 | Native export method | When vide uses it | Video quality |
@@ -63,6 +65,8 @@ Click **IN** or **OUT** to enter seconds or a timestamp such as `01:23.500`. Pre
 | Smart Render | Eligible H.264 cuts with a middle section that can be copied safely | Re-encoded edges and original middle |
 | Full encode | Other cuts, including incompatible open GOPs, or fallback after a failed copy or smart render | Re-encoded throughout |
 
+Joined exports copy the untouched video between cuts where the format allows it, re-encode only around each cut, and re-encode the sound once with a 5 ms fade at every join. They never use edit lists and leave out subtitles.
+
 **Edit lists do not remove hidden footage.** Players and editors that ignore them can expose frames outside the selection. Leave this setting off when the excluded footage must be removed.
 
 vide stages each clip in its own temporary folder. It verifies the clip before publishing it and refuses to overwrite an existing destination. For native exports with source video metadata, it compares decoded previews of the first and last frames with the selection and checks smart-render joins. A fallback to full encoding can reduce quality. The **CPU encoding** setting selects software encoding for full re-encodes. Subtitle, audio and metadata handling depends on the output format.
@@ -71,9 +75,9 @@ vide stages each clip in its own temporary folder. It verifies the clip before p
 
 **Quick Export** saves your folder, naming pattern and Native or Custom settings. Click **Quick Export** or press `Ctrl+Shift+E` to immediately queue the current selection using your saved preset (or defaults beside the source file). Configure it anytime under **… → Quick Export Settings** or **Settings → Export**, and review progress and results with `Ctrl+J`. Changes in the one-off sheet stay separate.
 
-**Trim tools** live under the **…** button beside **Quick Export**. Press `Ctrl+U` to open Quick Export settings, review the queue, fit the selection or save named ranges. The waveform appears automatically for videos with audio. IN and OUT stay set when you leave Trim. Opening another file resets them, including when you return to the previous video. **Snap for Copy** lives in the one-off **Native** export sheet.
+**Trim tools** live under the **…** button beside **Quick Export**. Press `Ctrl+U` to open Quick Export settings, review the queue, or fit the selection. Segments live in the list beside it. The waveform appears automatically for videos with audio. IN and OUT stay set when you leave Trim. Opening another file resets them, including when you return to the previous video. Two or more segments are remembered for each file. **Snap for Copy** lives in the one-off **Native** export sheet.
 
-**GIF** uses a two-pass palette with adjustable frame rate, width, colour count, dithering and looping.
+**GIF** builds a palette from the clip, with adjustable frame rate, width, colour count, dithering and looping.
 
 ---
 
@@ -151,15 +155,17 @@ Press `?` during playback for the complete reference, including remapping and co
 - **OS**: Windows 10 / 11 (x64), macOS or Linux (X11/Wayland). On macOS, install the runtime with `brew install mpv ffmpeg`; on Linux, install `libmpv-dev` (or your distro's mpv library) and `ffmpeg`. The Windows-specific steps below are only needed on Windows.
 - **Rust Toolchain**: Rust `1.88+` (Edition 2024) via [rustup](https://rustup.rs/). Building on Windows itself uses the `x86_64-pc-windows-msvc` target and Visual Studio C++ Build Tools. Windows release packages can also be cross-compiled from macOS (see [Package Releases](#5-package-releases)).
 
-### Windows runtime for 0.2.0
+### Windows runtime
 
 The installer and portable ZIP include the x64 Vulkan loader used by libmpv, FFmpeg, FFprobe and their shared libraries. vide links the Visual C++ runtime statically. No separate runtime installer is needed on standard Windows 10/11 x64 with a working OpenGL 3.2 or newer graphics driver. The release scripts verify the downloaded archives against pinned SHA-256 hashes.
+
+The libmpv and FFmpeg archives are unmodified builds by [mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake) and [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds). Those projects delete older builds, so vide keeps the exact files, their source and their build recipes in a [pre-release of this repository](https://github.com/YotGun/vide/releases/tag/windows-runtime-20261210).
 
 | Component | Build |
 |---|---|
 | [Vulkan loader](https://vulkan.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip) | LunarG 1.4.363.0, x64 `vulkan-1.dll` and `VulkanRT-License.txt`. |
-| [libmpv-2.dll](https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z) | mpv `v0.42.0-269-gafd386480` from commit `afd386480c`. Its internal playback library uses FFmpeg `N-129782-ga08586ab6`. |
-| [FFmpeg, FFprobe and shared DLLs](https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip) | Both command-line tools report `n9.1-34-g0cad0744d7-20261210`. Keep the DLLs from the same archive alongside them. |
+| [libmpv-2.dll](https://github.com/YotGun/vide/releases/download/windows-runtime-20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z) | mpv `v0.42.0-269-gafd386480` from commit `afd386480c`. Its internal playback library uses FFmpeg `N-129782-ga08586ab6`. |
+| [FFmpeg, FFprobe and shared DLLs](https://github.com/YotGun/vide/releases/download/windows-runtime-20261210/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip) | Both command-line tools report `n9.1-34-g0cad0744d7-20261210`. Keep the DLLs from the same archive alongside them. |
 
 ### 2. Clone the Repository
 
@@ -256,7 +262,7 @@ crates/
 
 vide is licensed under the **GPL-2.0-or-later** license; the full text is in [`LICENSE`](LICENSE).
 
-Windows and macOS packages include third-party notices. Linux uses system media libraries. The Windows `vide-<ver>-windows-third-party-sources.tar` contains vide, mpv and both FFmpeg source revisions. Additional statically linked dependencies are referenced through upstream build recipes. See the package notices for the three-year source offer.
+Windows and macOS packages include third-party notices. Linux uses system media libraries. The Windows `vide-<ver>-windows-third-party-sources.tar` contains vide, mpv, both FFmpeg source revisions and the two build recipes. Additional statically linked dependencies are referenced through those recipes. See the package notices for the three-year source offer.
 
 ## Known Limitations
 

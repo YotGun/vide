@@ -1,6 +1,6 @@
 use media_core::{PlaybackBackend, PlaybackCommand, PlaybackEvent, TrackKind};
 use playback_mpv::MpvBackend;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -346,7 +346,7 @@ fn preview_seeks_to_keyframe_then_exact_picture() {
         .unwrap();
     assert!(ok.success());
     let start = Instant::now();
-    let decoder = playback_mpv::PreviewDecoder::open(&mpv, &path).unwrap();
+    let decoder = playback_mpv::PreviewDecoder::open(&mpv, &path, true).unwrap();
     eprintln!("open {:?}", start.elapsed());
     // A superseded exact seek may still be decoding. Its restart must not
     // complete the next keyframe seek or report the superseded image.
@@ -382,4 +382,91 @@ fn preview_seeks_to_keyframe_then_exact_picture() {
     }
     drop(decoder);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn preview_plays_on_with_every_frame_at_its_own_position() {
+    let Some((mpv, ffmpeg)) = runtime_tools() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("vide-strip-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let run = |args: &[&str], out: &Path| {
+        let ok = Command::new(&ffmpeg)
+            .args(["-nostdin", "-y", "-v", "error"])
+            .args(args)
+            .arg(out)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    };
+    let wide = dir.join("wide.mp4");
+    let source = "testsrc2=s=640x360:r=30:d=3";
+    let encode = ["-c:v", "libx264", "-g", "45", "-bf", "3"];
+    run(
+        &[&["-f", "lavfi", "-i", source][..], &encode].concat(),
+        &wide,
+    );
+    let turned = dir.join("turned.mp4");
+    run(
+        &[
+            "-display_rotation",
+            "90",
+            "-i",
+            wide.to_str().unwrap(),
+            "-c",
+            "copy",
+        ],
+        &turned,
+    );
+    // Every third frame is missing, so the frames are not evenly spaced.
+    let uneven = dir.join("uneven.mp4");
+    let drop = ["-vf", "select='mod(n+2,3)'", "-fps_mode", "vfr"];
+    run(
+        &[&["-f", "lavfi", "-i", source][..], &drop, &encode].concat(),
+        &uneven,
+    );
+    let even: Vec<f64> = (0..90).map(|n| n as f64 / 30.).collect();
+    let gaps: Vec<f64> = (0..90)
+        .filter(|n| n % 3 != 1)
+        .map(|n| n as f64 / 30.)
+        .collect();
+    for (path, times) in [(&wide, &even), (&turned, &even), (&uneven, &gaps)] {
+        for hardware in [false, true] {
+            let decoder = playback_mpv::PreviewDecoder::open(&mpv, path, hardware).unwrap();
+            for (from, limit) in [(0, 20), (17, 30), (50, 1), (times.len() - 12, 100)] {
+                decoder.seek(times[from], true).unwrap();
+                let mut strip = Vec::new();
+                let taken = decoder
+                    .play(
+                        limit,
+                        |n| times.get(from + 1 + n).copied(),
+                        |n, image| {
+                            assert_eq!(n, strip.len());
+                            strip.push(image);
+                            true
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(taken, strip.len());
+                assert!(taken >= limit.min(times.len() - from - 1));
+                for image in strip.iter().step_by(4).chain(strip.last()) {
+                    let exact = decoder.seek(image.position, true).unwrap();
+                    assert!(
+                        exact.rgb == image.rgb,
+                        "{path:?} hardware {hardware} from {from} at {}",
+                        image.position
+                    );
+                }
+            }
+            // Positions that don't fit what was decoded must not go unnoticed.
+            decoder.seek(0., true).unwrap();
+            assert!(
+                decoder
+                    .play(10, |n| times.get(n + 2).copied(), |_, _| true)
+                    .is_err()
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

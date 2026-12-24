@@ -117,7 +117,7 @@ fn whole_file_average_bps(
     4_000_000.0
 }
 
-fn has_audio(probe: Option<&MediaProbeInfo>) -> bool {
+pub(crate) fn has_audio(probe: Option<&MediaProbeInfo>) -> bool {
     probe.is_none_or(|p| !p.audio_streams.is_empty())
 }
 
@@ -128,7 +128,11 @@ fn source_audio_bps(probe: Option<&MediaProbeInfo>) -> f64 {
         .unwrap_or(160_000) as f64
 }
 
-fn audio_bytes_for(clip_secs: f64, probe: Option<&MediaProbeInfo>, copy_audio: bool) -> f64 {
+pub(crate) fn audio_bytes_for(
+    clip_secs: f64,
+    probe: Option<&MediaProbeInfo>,
+    copy_audio: bool,
+) -> f64 {
     if !has_audio(probe) {
         return 0.0;
     }
@@ -146,7 +150,7 @@ fn audio_bytes_for(clip_secs: f64, probe: Option<&MediaProbeInfo>, copy_audio: b
 }
 
 /// Mux overhead on top of elementary video + audio bytes.
-fn muxed_size(video_bytes: f64, audio_bytes: f64) -> u64 {
+pub(crate) fn muxed_size(video_bytes: f64, audio_bytes: f64) -> u64 {
     ((video_bytes.max(0.0) + audio_bytes.max(0.0)) * 1.02 + 2048.0)
         .round()
         .max(1024.0) as u64
@@ -218,7 +222,7 @@ fn rate_label(args: &[String]) -> String {
 
 /// Smart-render video bytes: copied GOPs at their real packet size, re-encoded
 /// ends at ~the source size of those same frames (CRF 15 is near the recording).
-fn smart_video_bytes(index: &FrameIndex, segments: &[ExportSegment]) -> Option<f64> {
+pub(crate) fn smart_video_bytes(index: &FrameIndex, segments: &[ExportSegment]) -> Option<f64> {
     let mut total = 0.0;
     for seg in segments {
         let bytes = index.packet_bytes(seg.start_frame, seg.end_frame_exclusive)? as f64;
@@ -438,6 +442,8 @@ fn plan_export_inner(
             probe: probe.cloned(),
             verify_seek_us,
             edit_list: None,
+            spans: Vec::new(),
+            hardware_decode: options.hardware_decode,
         };
     }
 
@@ -524,6 +530,8 @@ fn plan_export_inner(
             probe: probe.cloned(),
             verify_seek_us,
             edit_list: None,
+            spans: Vec::new(),
+            hardware_decode: options.hardware_decode,
         }
     };
 
@@ -596,6 +604,8 @@ fn plan_export_inner(
             probe: probe.cloned(),
             verify_seek_us,
             edit_list: None,
+            spans: Vec::new(),
+            hardware_decode: options.hardware_decode,
         };
     }
 
@@ -671,6 +681,8 @@ fn plan_export_inner(
                 probe: probe.cloned(),
                 verify_seek_us,
                 edit_list: Some((in_idx - k0, out_idx + 1 - in_idx)),
+                spans: Vec::new(),
+                hardware_decode: options.hardware_decode,
             };
         }
     }
@@ -802,6 +814,8 @@ fn plan_export_inner(
                 probe: probe.cloned(),
                 verify_seek_us,
                 edit_list: None,
+                spans: Vec::new(),
+                hardware_decode: options.hardware_decode,
             };
         }
     }
@@ -931,6 +945,7 @@ mod tests {
             gif: GifSettings::default(),
             output_path: PathBuf::from("out.mp4"),
             edit_list: false,
+            hardware_decode: true,
         }
     }
 

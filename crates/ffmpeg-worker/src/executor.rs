@@ -1,9 +1,6 @@
-use crate::encoders::degrade_encoder;
-use crate::planner::{plan_export, plan_export_force_full};
-use crate::verify::{
-    verify_export_basic_cancellable, verify_export_frames_cancellable,
-    verify_shown_frame_count_cancellable,
-};
+use crate::encoders::{degrade_encoder, is_hardware_encoder};
+use crate::join::plan_export_spans;
+use crate::verify::{source_frames, verify_output};
 use crossbeam_channel::Sender;
 use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportMode, ExportOptions, ExportPlan, FrameIndex,
@@ -90,7 +87,41 @@ pub fn execute_export(
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<ExportResult, ExportError> {
-    if same_path(&selection.source_path, &options.output_path) {
+    execute_export_spans(
+        ffmpeg_path,
+        ffprobe_path,
+        std::slice::from_ref(selection),
+        index,
+        probe,
+        options,
+        capabilities,
+        encoders,
+        available_hw,
+        progress_tx,
+        cancel,
+    )
+}
+
+/// Export one or more parts of a file as one clip, in source order. Parts that touch or overlap
+/// count as one, so splitting a selection never changes what it exports.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_export_spans(
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+    spans: &[TrimSelection],
+    index: &FrameIndex,
+    probe: Option<&MediaProbeInfo>,
+    options: &ExportOptions,
+    capabilities: &CodecCapabilityTable,
+    encoders: &EncoderProfileTable,
+    available_hw: &[String],
+    progress_tx: Option<&Sender<ExportProgress>>,
+    cancel: &AtomicBool,
+) -> Result<ExportResult, ExportError> {
+    let Some(source) = spans.first().map(|s| s.source_path.as_path()) else {
+        return Err(ExportError::VerificationFailed("nothing to export".into()));
+    };
+    if same_path(source, &options.output_path) {
         return Err(ExportError::WouldOverwriteSource);
     }
 
@@ -100,21 +131,45 @@ pub fn execute_export(
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
-    let initial_plan = plan_export(
-        selection,
-        index,
-        probe,
-        options,
-        capabilities,
-        encoders,
-        available_hw,
-    );
+    let plan_spans = |full: bool| {
+        plan_export_spans(
+            spans,
+            index,
+            probe,
+            options,
+            capabilities,
+            encoders,
+            available_hw,
+            full,
+        )
+    };
+    let initial_plan = plan_spans(false);
+
+    if matches!(
+        options.requested_mode,
+        RequestedExportMode::Custom(_) | RequestedExportMode::Gif
+    ) && initial_plan.spans.len() > crate::join::MAX_DIRECT_SPANS
+    {
+        return crate::join::via_mezzanine(
+            ffmpeg_path,
+            ffprobe_path,
+            spans,
+            index,
+            probe,
+            options,
+            capabilities,
+            encoders,
+            available_hw,
+            progress_tx,
+            cancel,
+        );
+    }
 
     if let RequestedExportMode::Custom(settings) = options.requested_mode {
         return crate::custom::run(
             ffmpeg_path,
             ffprobe_path,
-            &selection.source_path,
+            source,
             &options.output_path,
             &initial_plan,
             index,
@@ -124,54 +179,45 @@ pub fn execute_export(
         );
     }
 
+    let run_full = |note: String| -> Result<ExportResult, ExportError> {
+        let mut res = run_full_resilient(
+            ffmpeg_path,
+            ffprobe_path,
+            source,
+            &options.output_path,
+            &plan_spans(true),
+            encoders,
+            progress_tx,
+            cancel,
+        )?;
+        res.fallback_note = Some(match res.fallback_note.take() {
+            Some(extra) => format!("{note}. {extra}"),
+            None => note,
+        });
+        Ok(res)
+    };
+
     // Smart render copies the middle from keyframe K1 to keyframe K2. In open-GOP H.264 the
     // keyframe flag also marks non-IDR I-frames whose neighbours reference the previous GOP;
     // copying from there gives an undecodable middle. Go straight to a full encode instead.
     if initial_plan.mode == ExportMode::Smart
-        && let Some(k) = smart_open_gop_boundary(
-            ffprobe_path,
-            &selection.source_path,
-            index,
-            &initial_plan,
-            cancel,
-        )?
+        && let Some(k) =
+            smart_open_gop_boundary(ffprobe_path, source, index, &initial_plan, cancel)?
     {
         if cancel.load(Ordering::Acquire) {
             return Err(ExportError::Cancelled);
         }
         tracing::info!("keyframe {k} is not an IDR frame (open GOP); smart render skipped");
-        let full_plan = plan_export_force_full(
-            selection,
-            index,
-            probe,
-            options,
-            capabilities,
-            encoders,
-            available_hw,
+        return run_full(
+            "Open-GOP source: a smart render can't copy from its keyframes, so the clip was fully re-encoded".into(),
         );
-        let mut res = run_full_resilient(
-            ffmpeg_path,
-            ffprobe_path,
-            &selection.source_path,
-            &options.output_path,
-            &full_plan,
-            encoders,
-            progress_tx,
-            cancel,
-        )?;
-        let note = "Open-GOP source: a smart render can't copy from its keyframes, so the clip was fully re-encoded";
-        res.fallback_note = Some(match res.fallback_note.take() {
-            Some(extra) => format!("{note}. {extra}"),
-            None => note.to_string(),
-        });
-        return Ok(res);
     }
 
     let result = if initial_plan.mode == ExportMode::Full {
         run_full_resilient(
             ffmpeg_path,
             ffprobe_path,
-            &selection.source_path,
+            source,
             &options.output_path,
             &initial_plan,
             encoders,
@@ -182,7 +228,7 @@ pub fn execute_export(
         run_plan_once(
             ffmpeg_path,
             ffprobe_path,
-            &selection.source_path,
+            source,
             &options.output_path,
             &initial_plan,
             progress_tx,
@@ -202,37 +248,10 @@ pub fn execute_export(
                     "Native {:?} failed ({first_err}); falling back to a full constant-quality encode",
                     initial_plan.mode
                 );
-                let full_plan = plan_export_force_full(
-                    selection,
-                    index,
-                    probe,
-                    options,
-                    capabilities,
-                    encoders,
-                    available_hw,
-                );
-                let mut res = run_full_resilient(
-                    ffmpeg_path,
-                    ffprobe_path,
-                    &selection.source_path,
-                    &options.output_path,
-                    &full_plan,
-                    encoders,
-                    progress_tx,
-                    cancel,
-                )?;
-                let encoder_note = res.fallback_note.take();
-                res.fallback_note = Some(match encoder_note {
-                    Some(extra) => format!(
-                        "Fell back from {:?} to a full encode ({first_err}). {extra}",
-                        initial_plan.mode
-                    ),
-                    None => format!(
-                        "Fell back from {:?} to a full encode ({first_err})",
-                        initial_plan.mode
-                    ),
-                });
-                Ok(res)
+                run_full(format!(
+                    "Fell back from {:?} to a full encode ({first_err})",
+                    initial_plan.mode
+                ))
             } else {
                 Err(first_err)
             }
@@ -261,23 +280,29 @@ fn smart_open_gop_boundary(
     if !is_h264 {
         return Ok(None);
     }
-    let Some(copy) = plan.segments.iter().find(|s| s.kind == SegmentKind::Copy) else {
-        return Ok(None);
-    };
-    let mut bounds = vec![copy.start_frame];
-    if copy.end_frame_exclusive < index.len() {
-        bounds.push(copy.end_frame_exclusive);
-    }
-    for k in bounds {
-        if h264_packet_is_idr(ffprobe, source, index, k, cancel)? == Some(false) {
-            return Ok(Some(k));
+    let mut bounds: Vec<usize> = plan
+        .segments
+        .iter()
+        .filter(|s| s.kind == SegmentKind::Copy)
+        .flat_map(|s| [s.start_frame, s.end_frame_exclusive])
+        // A copy that ends mid-GOP (a stream without reordering) has no keyframe to check there.
+        .filter(|&k| index.get(k).is_some_and(|e| e.keyframe))
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    let found = std::sync::Mutex::new(None);
+    crate::join::run_pool(&bounds, crate::join::io_workers(), |_, &k| {
+        if found.lock().unwrap().is_none()
+            && h264_packet_is_idr(ffprobe, source, index, k, cancel)? == Some(false)
+        {
+            *found.lock().unwrap() = Some(k);
         }
-    }
-    Ok(None)
+        Ok(())
+    })?;
+    Ok(found.into_inner().unwrap())
 }
 
 /// Whether the packet of frame `k` holds an IDR slice (NAL type 5), from its bytes.
-/// Reads two seconds of packets ending at the frame (seeks in MPEG-TS are inexact).
 fn h264_packet_is_idr(
     ffprobe: &Path,
     source: &Path,
@@ -295,10 +320,46 @@ fn h264_packet_is_idr(
     if tb.den == 0 {
         return Ok(None);
     }
+    let idr = |bytes: &[u8]| {
+        let types = h264_nal_types(bytes).unwrap_or_default();
+        if types.contains(&5) {
+            Some(true)
+        } else if types.contains(&1) {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    if let Some(answer) = media_index::mp4::frame_bytes(source, entry.pts)
+        .as_deref()
+        .and_then(idr)
+    {
+        return Ok(Some(answer));
+    }
     let secs = entry.pts as f64 * tb.num as f64 / tb.den as f64;
+    // Most demuxers land right on a keyframe, so one packet is enough. Where they don't (seeks in
+    // MPEG-TS are inexact), read the two seconds that end at the frame.
+    let one = format!("{:.6}%+#1", secs + 0.002);
+    let two_seconds = format!("{:.6}%{:.6}", (secs - 2.0).max(0.0), secs + 0.05);
+    for interval in [one, two_seconds] {
+        if let Some(bytes) = packet_bytes(ffprobe, source, &interval, entry.pts, cancel)? {
+            return Ok(idr(&bytes));
+        }
+    }
+    Ok(None)
+}
+
+/// The bytes of the video packet with this timestamp, if it is among the ones in `interval`.
+fn packet_bytes(
+    ffprobe: &Path,
+    source: &Path,
+    interval: &str,
+    pts: i64,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, ExportError> {
     let mut cmd = Command::new(ffprobe);
     cmd.args(["-v", "error", "-select_streams", "v:0", "-read_intervals"])
-        .arg(format!("{:.6}%{:.6}", (secs - 2.0).max(0.0), secs + 0.05))
+        .arg(interval)
         .args([
             "-show_entries",
             "packet=pts,data",
@@ -319,30 +380,13 @@ fn h264_packet_is_idr(
     let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
         return Ok(None);
     };
-    let Some(packet) = json
-        .get("packets")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find(|p| p.get("pts").and_then(|v| v.as_i64()) == Some(entry.pts))
-        })
-    else {
-        return Ok(None);
-    };
-    let Some(data) = packet.get("data").and_then(|v| v.as_str()) else {
-        return Ok(None);
-    };
-    let bytes = hexdump_bytes(data);
-    let Some(types) = h264_nal_types(&bytes) else {
-        return Ok(None);
-    };
-    if types.contains(&5) {
-        Ok(Some(true))
-    } else if types.contains(&1) {
-        Ok(Some(false))
-    } else {
-        Ok(None)
-    }
+    let packets = json.get("packets").and_then(|v| v.as_array());
+    Ok(packets
+        .into_iter()
+        .flatten()
+        .find(|p| p.get("pts").and_then(|v| v.as_i64()) == Some(pts))
+        .and_then(|p| p.get("data")?.as_str())
+        .map(hexdump_bytes))
 }
 
 /// ffprobe's `-show_data` hexdump ("00000000: 0000 0001 0910 ...  ascii") back to bytes.
@@ -462,7 +506,78 @@ fn run_full_resilient(
     })
 }
 
-fn run_plan_once(
+/// Whether the GPU decodes the source of this export. A hardware encoder shares its engine with
+/// the decoder and is the slower of the two, so there the processor decodes.
+pub(crate) fn decodes_on_gpu(plan: &ExportPlan) -> bool {
+    plan.hardware_decode
+        && match plan.mode {
+            ExportMode::Copy | ExportMode::Smart => false,
+            ExportMode::Gif => true,
+            ExportMode::Full => !is_hardware_encoder(plan.video_encoder.as_deref().unwrap_or("")),
+        }
+}
+
+/// Input options that decode on the GPU. FFmpeg decodes on the processor by itself when the GPU
+/// can't take the format; [`with_software_retry`] covers everything else.
+pub(crate) fn hwdec_args(plan: &ExportPlan) -> Vec<OsString> {
+    if !decodes_on_gpu(plan) {
+        return Vec::new();
+    }
+    ["-hwaccel", HWACCEL].map(OsString::from).to_vec()
+}
+
+/// FFmpeg's `-hwaccel` value that decodes with any vendor's driver.
+pub const HWACCEL: &str = if cfg!(windows) {
+    "d3d11va"
+} else if cfg!(target_os = "macos") {
+    "videotoolbox"
+} else {
+    "auto"
+};
+
+/// Run an export that may decode on the GPU, and again on the processor if that fails.
+pub(crate) fn with_software_retry<T>(
+    plan: &ExportPlan,
+    cancel: &AtomicBool,
+    run: impl Fn(&ExportPlan) -> Result<T, ExportError>,
+) -> Result<T, ExportError> {
+    match run(plan) {
+        Err(e @ (ExportError::FfmpegFailed { .. } | ExportError::VerificationFailed(_)))
+            if decodes_on_gpu(plan) && !cancel.load(Ordering::Acquire) =>
+        {
+            tracing::warn!("export with hardware decoding failed ({e}); decoding in software");
+            run(&ExportPlan {
+                hardware_decode: false,
+                ..plan.clone()
+            })
+        }
+        done => done,
+    }
+}
+
+pub(crate) fn run_plan_once(
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+    input: &Path,
+    dest: &Path,
+    plan: &ExportPlan,
+    progress_tx: Option<&Sender<ExportProgress>>,
+    cancel: &AtomicBool,
+) -> Result<ExportResult, ExportError> {
+    with_software_retry(plan, cancel, |plan| {
+        run_plan(
+            ffmpeg_path,
+            ffprobe_path,
+            input,
+            dest,
+            plan,
+            progress_tx,
+            cancel,
+        )
+    })
+}
+
+fn run_plan(
     ffmpeg_path: &Path,
     ffprobe_path: &Path,
     input: &Path,
@@ -477,7 +592,18 @@ fn run_plan_once(
     let work = staging_dir(dest)?;
     let tmp_out = work.path().join(format!("clip.{}", plan.container));
 
+    let joined = !plan.spans.is_empty();
     let run = |extras: bool| match plan.mode {
+        ExportMode::Smart | ExportMode::Full if joined => crate::join::run(
+            ffmpeg_path,
+            ffprobe_path,
+            input,
+            work.path(),
+            &tmp_out,
+            plan,
+            progress_tx,
+            cancel,
+        ),
         ExportMode::Copy => run_copy_export(
             ffmpeg_path,
             input,
@@ -506,24 +632,36 @@ fn run_plan_once(
             progress_tx,
             cancel,
         ),
-        ExportMode::Gif => run_gif_export(ffmpeg_path, input, &tmp_out, plan, progress_tx, cancel),
+        ExportMode::Gif => crate::gif::run(ffmpeg_path, input, &tmp_out, plan, progress_tx, cancel),
     };
 
     // Subtitle / data tracks are kept when the container accepts them. Some (e.g. proprietary
     // metadata tracks) are rejected by the muxer: retry the same mode without them rather than
     // falling back to a lossy re-encode.
-    let has_extras = plan.mode != ExportMode::Gif && !extra_stream_args(plan, 0).is_empty();
-    let mut note = None;
-    let mut run_res = run(has_extras);
-    if has_extras
-        && !cancel.load(Ordering::Acquire)
-        && matches!(run_res, Err(ExportError::FfmpegFailed { .. }))
-    {
-        let _ = std::fs::remove_file(&tmp_out);
-        tracing::warn!("export with subtitle/data tracks failed; retrying without them");
-        run_res = run(false);
-        note = Some("Subtitle or data tracks could not be kept in this container".to_string());
-    }
+    let kept_extras = plan.mode != ExportMode::Gif && !extra_stream_args(plan, 0).is_empty();
+    let has_extras = kept_extras && !joined;
+    let mut note = (kept_extras && joined)
+        .then(|| "Subtitle and data tracks are not kept when segments are joined".to_string());
+    // The source frames to compare with don't depend on the output: decode them meanwhile.
+    let (run_res, source) = std::thread::scope(|scope| {
+        let source = scope.spawn(|| source_frames(ffmpeg_path, input, plan, cancel));
+        let mut run_res = run(has_extras);
+        if has_extras
+            && !cancel.load(Ordering::Acquire)
+            && matches!(run_res, Err(ExportError::FfmpegFailed { .. }))
+        {
+            let _ = std::fs::remove_file(&tmp_out);
+            tracing::warn!("export with subtitle/data tracks failed; retrying without them");
+            run_res = run(false);
+            note = Some("Subtitle or data tracks could not be kept in this container".to_string());
+        }
+        let source = source.join().unwrap_or_else(|_| {
+            Err(ExportError::VerificationFailed(
+                "source frame worker panicked".into(),
+            ))
+        });
+        (run_res, source)
+    });
 
     if let Err(e) = run_res {
         let _ = std::fs::remove_file(&tmp_out);
@@ -556,35 +694,8 @@ fn run_plan_once(
         }
         plan.expected_frame_count
     } else {
-        let strict =
-            matches!(plan.mode, ExportMode::Copy | ExportMode::Smart) && plan.edit_list.is_none();
-        let verify_res = verify_export_basic_cancellable(
-            ffprobe_path,
-            &tmp_out,
-            plan.expected_frame_count,
-            plan.expected_duration_us,
-            strict,
-            cancel,
-        )
-        .and_then(|n| match plan.edit_list {
-            Some(_) => verify_shown_frame_count_cancellable(
-                ffprobe_path,
-                &tmp_out,
-                plan.expected_frame_count,
-                cancel,
-            ),
-            None => Ok(n),
-        })
-        .and_then(|n| {
-            verify_export_frames_cancellable(
-                ffmpeg_path,
-                ffprobe_path,
-                input,
-                &tmp_out,
-                plan,
-                cancel,
-            )
-            .map(|_| n)
+        let verify_res = source.and_then(|source| {
+            verify_output(ffmpeg_path, ffprobe_path, &tmp_out, plan, &source, cancel)
         });
         match verify_res {
             Ok(n) => n,
@@ -633,127 +744,6 @@ pub(crate) fn publish_export(
             ExportError::Io(e.error)
         }
     })
-}
-
-fn run_gif_export(
-    ffmpeg_path: &Path,
-    input: &Path,
-    tmp_out: &Path,
-    plan: &ExportPlan,
-    progress_tx: Option<&Sender<ExportProgress>>,
-    cancel: &AtomicBool,
-) -> Result<(), ExportError> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(ExportError::Cancelled);
-    }
-    let seg = &plan.segments[0];
-    let gif = &plan.gif;
-    let palette = tmp_out.with_extension("palette.png");
-    let pre = gif_preprocess(gif);
-
-    if let Some(tx) = progress_tx {
-        let _ = tx.try_send(ExportProgress {
-            fraction: 0.02,
-            speed: String::new(),
-            stage: "Building palette...".into(),
-        });
-    }
-
-    let pass1 = vec![
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-y".into(),
-        "-progress".into(),
-        "pipe:1".into(),
-        "-ss".into(),
-        input_seek_arg(plan, seg.keyframe_seek_us.min(seg.seek_us)),
-        "-i".into(),
-        safe_input_arg(input),
-        // Decode from the GOP keyframe and drop up to the IN frame (see ExportSegment).
-        "-ss".into(),
-        format_us_seconds(seg.seek_us - seg.keyframe_seek_us.min(seg.seek_us)).into(),
-        "-t".into(),
-        format_us_seconds(seg.duration_us).into(),
-        "-an".into(),
-        "-sn".into(),
-        "-vf".into(),
-        format!(
-            "{pre},palettegen=max_colors={colors}:stats_mode=diff",
-            colors = gif.max_colors.clamp(8, 256)
-        )
-        .into(),
-        palette.as_os_str().to_os_string(),
-    ];
-    let pass1_result = spawn_ffmpeg_with_progress(
-        ffmpeg_path,
-        &pass1,
-        plan.expected_duration_us.max(1),
-        0.02,
-        0.4,
-        "Building palette...",
-        progress_tx,
-        cancel,
-    );
-    if let Err(err) = pass1_result {
-        let _ = std::fs::remove_file(&palette);
-        return Err(err);
-    }
-    if cancel.load(Ordering::Acquire) {
-        let _ = std::fs::remove_file(&palette);
-        return Err(ExportError::Cancelled);
-    }
-
-    let pass2 = vec![
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-y".into(),
-        "-progress".into(),
-        "pipe:1".into(),
-        "-ss".into(),
-        input_seek_arg(plan, seg.keyframe_seek_us.min(seg.seek_us)),
-        "-i".into(),
-        safe_input_arg(input),
-        // Decode from the GOP keyframe and drop up to the IN frame (see ExportSegment).
-        "-ss".into(),
-        format_us_seconds(seg.seek_us - seg.keyframe_seek_us.min(seg.seek_us)).into(),
-        "-t".into(),
-        format_us_seconds(seg.duration_us).into(),
-        "-i".into(),
-        palette.as_os_str().to_os_string(),
-        "-an".into(),
-        "-sn".into(),
-        "-filter_complex".into(),
-        format!(
-            "[0:v]{pre}[x];[x][1:v]paletteuse=dither={dither}",
-            dither = gif.dither.ffmpeg_arg()
-        )
-        .into(),
-        "-loop".into(),
-        (if gif.loop_forever { "0" } else { "-1" }).into(),
-        "-f".into(),
-        "gif".into(),
-        tmp_out.as_os_str().to_os_string(),
-    ];
-    let pass2_result = spawn_ffmpeg_with_progress(
-        ffmpeg_path,
-        &pass2,
-        plan.expected_duration_us.max(1),
-        0.4,
-        0.96,
-        "Writing GIF...",
-        progress_tx,
-        cancel,
-    );
-    let _ = std::fs::remove_file(&palette);
-    pass2_result
-}
-
-fn gif_preprocess(gif: &media_core::GifSettings) -> String {
-    let scale = match gif.max_width {
-        Some(w) => format!(",scale='min(iw,{w})':-1:flags=lanczos"),
-        None => String::new(),
-    };
-    format!("fps={}{scale}", gif.fps.clamp(1, 50))
 }
 
 fn run_copy_export(
@@ -852,6 +842,9 @@ fn run_full_export(
         "-y".into(),
         "-progress".into(),
         "pipe:1".into(),
+    ];
+    args.extend(hwdec_args(plan));
+    args.extend([
         "-ss".into(),
         input_seek_arg(plan, seg.keyframe_seek_us.min(seg.seek_us)),
         "-i".into(),
@@ -865,7 +858,7 @@ fn run_full_export(
         "0:v:0".into(),
         "-map".into(),
         "0:a?".into(),
-    ];
+    ]);
 
     args.push("-fps_mode".into());
     args.push("passthrough".into());
@@ -933,12 +926,7 @@ fn run_smart_inner(
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
-    let enc = plan.video_encoder.as_deref().unwrap_or("libx264");
     let vinfo = plan.probe.as_ref().and_then(|p| p.video.as_ref());
-    let bsf = match vinfo.map(|v| v.codec_name.as_str()) {
-        Some("hevc") => Some("hevc_mp4toannexb"),
-        _ => Some("h264_mp4toannexb"),
-    };
 
     let total_segs = plan.segments.len().max(1) as f32;
     let seg_files: Vec<PathBuf> = (0..plan.segments.len())
@@ -970,101 +958,18 @@ fn run_smart_inner(
                     } else {
                         None
                     };
-                    match seg.kind {
-                        SegmentKind::Reencode => {
-                            let count = seg.end_frame_exclusive.saturating_sub(seg.start_frame);
-                            let mut args: Vec<OsString> = vec![
-                                "-hide_banner".into(),
-                                "-nostdin".into(),
-                                "-y".into(),
-                                "-progress".into(),
-                                "pipe:1".into(),
-                                // Encode the frames as stored, like the copied middle; the
-                                // display rotation is restored once on the final mux.
-                                "-noautorotate".into(),
-                            ];
-                            args.extend(video_seek_args(
-                                plan,
-                                input,
-                                seg.keyframe_seek_us.min(seg.seek_us),
-                                seg.seek_us,
-                            ));
-                            args.extend([
-                                OsString::from("-an"),
-                                "-sn".into(),
-                                "-map".into(),
-                                "0:v:0".into(),
-                                "-fps_mode".into(),
-                                "passthrough".into(),
-                                "-frames:v".into(),
-                                count.to_string().into(),
-                                "-c:v".into(),
-                                enc.into(),
-                            ]);
-                            for a in &plan.encoder_args {
-                                args.push(a.into());
-                            }
-                            if let Some(v) = vinfo {
-                                push_color_and_pixfmt_args(&mut args, v, true);
-                            }
-                            args.push("-f".into());
-                            args.push("mpegts".into());
-                            args.push(seg_path.as_os_str().to_os_string());
-
-                            spawn_ffmpeg_with_progress(
-                                ffmpeg_path,
-                                &args,
-                                seg.duration_us.max(1),
-                                0.05,
-                                0.75,
-                                "Smart rendering ends...",
-                                report_tx,
-                                cancel,
-                            )
-                        }
-                        SegmentKind::Copy => {
-                            let count = seg.end_frame_exclusive.saturating_sub(seg.start_frame);
-                            let mut args: Vec<OsString> = vec![
-                                "-hide_banner".into(),
-                                "-nostdin".into(),
-                                "-y".into(),
-                                "-progress".into(),
-                                "pipe:1".into(),
-                                "-ss".into(),
-                                input_seek_arg(plan, seg.seek_us + copy_seek_shift_us(plan)),
-                                "-i".into(),
-                                safe_input_arg(input),
-                                // This segment is video-only. Limit by packet count alone:
-                                // a time limit can truncate TS with a nonzero start timestamp.
-                                "-an".into(),
-                                "-sn".into(),
-                                "-map".into(),
-                                "0:v:0".into(),
-                                "-frames:v".into(),
-                                count.to_string().into(),
-                                "-c:v".into(),
-                                "copy".into(),
-                            ];
-                            if let Some(b) = bsf {
-                                args.push("-bsf:v".into());
-                                args.push(b.into());
-                            }
-                            args.push("-f".into());
-                            args.push("mpegts".into());
-                            args.push(seg_path.as_os_str().to_os_string());
-
-                            spawn_ffmpeg_with_progress(
-                                ffmpeg_path,
-                                &args,
-                                seg.duration_us.max(1),
-                                0.05,
-                                0.78,
-                                "Smart rendering...",
-                                report_tx,
-                                cancel,
-                            )
-                        }
-                    }
+                    render_segment(
+                        ffmpeg_path,
+                        input,
+                        plan,
+                        seg,
+                        &seg_path,
+                        "mpegts",
+                        cancel,
+                        &|local, speed| {
+                            report(report_tx, 0.05 + local * 0.7, speed, "Smart rendering...")
+                        },
+                    )
                 })
             })
             .collect();
@@ -1148,6 +1053,99 @@ fn run_smart_inner(
         Err(_) if cancel.load(Ordering::Acquire) => Err(ExportError::Cancelled),
         other => other,
     }
+}
+
+/// Write one video-only segment to `out`: copied packets, or an encode of the stored frames.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_segment(
+    ffmpeg_path: &Path,
+    input: &Path,
+    plan: &ExportPlan,
+    seg: &media_core::ExportSegment,
+    out: &Path,
+    format: &str,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32, &str),
+) -> Result<(), ExportError> {
+    let vinfo = plan.probe.as_ref().and_then(|p| p.video.as_ref());
+    let count = seg.end_frame_exclusive.saturating_sub(seg.start_frame);
+    let mut args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+    ];
+    match seg.kind {
+        SegmentKind::Reencode => {
+            // Encode the frames as stored, like the copied middle; the
+            // display rotation is restored once on the final mux.
+            args.push("-noautorotate".into());
+            args.extend(hwdec_args(plan));
+            args.extend(video_seek_args(
+                plan,
+                input,
+                seg.keyframe_seek_us.min(seg.seek_us),
+                seg.seek_us,
+            ));
+            let enc = plan.video_encoder.as_deref().unwrap_or("libx264");
+            args.extend([
+                OsString::from("-an"),
+                "-sn".into(),
+                "-map".into(),
+                "0:v:0".into(),
+                "-fps_mode".into(),
+                "passthrough".into(),
+                "-frames:v".into(),
+                count.to_string().into(),
+                "-c:v".into(),
+                enc.into(),
+            ]);
+            args.extend(plan.encoder_args.iter().map(OsString::from));
+            if let Some(v) = vinfo {
+                push_color_and_pixfmt_args(&mut args, v, plan.mode == ExportMode::Smart);
+                push_hdr_args(&mut args, enc, v);
+            }
+        }
+        SegmentKind::Copy => {
+            args.extend([
+                OsString::from("-ss"),
+                input_seek_arg(plan, seg.seek_us + copy_seek_shift_us(plan)),
+                "-i".into(),
+                safe_input_arg(input),
+                // This segment is video-only. Limit by packet count alone:
+                // a time limit can truncate TS with a nonzero start timestamp.
+                "-an".into(),
+                "-sn".into(),
+                "-map".into(),
+                "0:v:0".into(),
+                "-frames:v".into(),
+                count.to_string().into(),
+                "-c:v".into(),
+                "copy".into(),
+            ]);
+            if format == "mpegts" {
+                args.push("-bsf:v".into());
+                args.push(
+                    match vinfo.map(|v| v.codec_name.as_str()) {
+                        Some("hevc") => "hevc_mp4toannexb",
+                        _ => "h264_mp4toannexb",
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+    args.push("-f".into());
+    args.push(format.into());
+    args.push(out.as_os_str().to_os_string());
+    run_ffmpeg(
+        ffmpeg_path,
+        &args,
+        seg.duration_us.max(1),
+        cancel,
+        on_progress,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1325,7 +1323,7 @@ fn push_hdr_args(args: &mut Vec<OsString>, encoder: &str, v: &VideoStreamInfo) {
 /// `-ss` counts from the file's start time; `-seek_timestamp 1` was meant to take raw PTS, but
 /// FFmpeg (checked with 9.1) still trims decoded frames against start-relative time, so every
 /// re-encode of a file that starts after 0 (MPEG-TS starts at 1.4 s) began that much late.
-fn input_seek_arg(plan: &ExportPlan, raw_us: i64) -> OsString {
+pub(crate) fn input_seek_arg(plan: &ExportPlan, raw_us: i64) -> OsString {
     let origin = plan
         .probe
         .as_ref()
@@ -1497,7 +1495,7 @@ pub(crate) fn run_cmd_cancellable(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(3));
     };
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
@@ -1526,12 +1524,66 @@ pub(crate) fn spawn_ffmpeg_with_progress(
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<(), ExportError> {
+    run_ffmpeg(ffmpeg_path, args, total_us, cancel, &|local, speed| {
+        let fraction = progress_start + local * (progress_end - progress_start);
+        report(progress_tx, fraction, speed, stage);
+    })
+}
+
+pub(crate) fn report(tx: Option<&Sender<ExportProgress>>, fraction: f32, speed: &str, stage: &str) {
+    if let Some(tx) = tx {
+        let _ = tx.try_send(ExportProgress {
+            fraction,
+            speed: speed.to_string(),
+            stage: stage.to_string(),
+        });
+    }
+}
+
+/// A graphics driver can stop answering without an error, and FFmpeg then waits forever. After
+/// this long without a new frame the export goes on without the GPU.
+const GPU_STALL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Run FFmpeg to the end, reporting progress as `(fraction of total_us, speed)`.
+pub(crate) fn run_ffmpeg(
+    ffmpeg_path: &Path,
+    args: &[OsString],
+    total_us: i64,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32, &str),
+) -> Result<(), ExportError> {
+    run_ffmpeg_within(ffmpeg_path, args, total_us, GPU_STALL, cancel, on_progress)
+}
+
+fn run_ffmpeg_within(
+    ffmpeg_path: &Path,
+    args: &[OsString],
+    total_us: i64,
+    gpu_stall: std::time::Duration,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32, &str),
+) -> Result<(), ExportError> {
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
     let mut cmd = Command::new(ffmpeg_path);
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    {
+        // Software encoders use every core. Playback and other apps go first.
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        let software = |a: &OsString| {
+            a.to_str().is_some_and(|a| {
+                matches!(a, "libx264" | "libx265" | "libsvtav1" | "libvpx-vp9")
+                    || a.starts_with("libaom")
+            })
+        };
+        let priority = if args.iter().any(software) {
+            BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            0
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW | priority);
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1568,8 +1620,22 @@ pub(crate) fn spawn_ffmpeg_with_progress(
         }
     });
     let mut current_speed = String::new();
+    let uses_gpu = args
+        .iter()
+        .filter_map(|a| a.to_str())
+        .any(|a| a == "-hwaccel" || !a.contains(['/', '\\', '.']) && is_hardware_encoder(a));
+    let mut position = (0i64, 0i64);
+    let mut moved = std::time::Instant::now();
 
     loop {
+        if uses_gpu && moved.elapsed() > gpu_stall {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ExportError::FfmpegFailed {
+                code: None,
+                stderr: "the graphics driver stopped responding".into(),
+            });
+        }
         if cancel.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
@@ -1589,20 +1655,24 @@ pub(crate) fn spawn_ffmpeg_with_progress(
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         };
         let trimmed = line.trim();
+        if let Some(frame) = trimmed.strip_prefix("frame=")
+            && let Ok(frame) = frame.trim().parse()
+            && frame != position.0
+        {
+            position.0 = frame;
+            moved = std::time::Instant::now();
+        }
         if let Some(v) = trimmed.strip_prefix("speed=") {
             current_speed = v.trim().to_string();
         } else if let Some(v) = trimmed.strip_prefix("out_time_us=")
             && let Ok(out_us) = v.trim().parse::<i64>()
         {
-            let local = (out_us as f32 / total_us.max(1) as f32).clamp(0.0, 1.0);
-            let frac = progress_start + local * (progress_end - progress_start);
-            if let Some(tx) = progress_tx {
-                let _ = tx.try_send(ExportProgress {
-                    fraction: frac,
-                    speed: current_speed.clone(),
-                    stage: stage.to_string(),
-                });
+            if out_us != position.1 {
+                position.1 = out_us;
+                moved = std::time::Instant::now();
             }
+            let local = (out_us as f32 / total_us.max(1) as f32).clamp(0.0, 1.0);
+            on_progress(local, &current_speed);
         }
     }
 
@@ -1615,7 +1685,7 @@ pub(crate) fn spawn_ffmpeg_with_progress(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(3));
     };
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
@@ -1739,6 +1809,37 @@ mod tests {
         push_hdr_args(&mut args, "libx265", &sdr);
         push_hdr_args(&mut args, "hevc_videotoolbox", &v);
         assert!(args.is_empty());
+    }
+
+    #[test]
+    fn a_silent_gpu_run_is_stopped_and_a_software_run_is_left_alone() {
+        let Some(ffmpeg) = crate::discovery::discover_tools().ffmpeg else {
+            return;
+        };
+        // Two frames, `seconds` apart.
+        let run = |gpu: bool, seconds: u32| {
+            let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error"]
+                .map(OsString::from)
+                .to_vec();
+            if gpu {
+                args.extend(["-hwaccel", "none"].map(OsString::from));
+            }
+            args.extend(["-progress", "pipe:1", "-re", "-f", "lavfi", "-i"].map(OsString::from));
+            args.push(format!("color=c=black:s=64x64:r=1/{seconds}:d={}", seconds * 2).into());
+            args.extend(["-f", "null", "-"].map(OsString::from));
+            let stall = std::time::Duration::from_millis(1500);
+            let cancel = AtomicBool::new(false);
+            run_ffmpeg_within(&ffmpeg, &args, 1, stall, &cancel, &|_, _| {})
+        };
+        let started = std::time::Instant::now();
+        match run(true, 60) {
+            Err(ExportError::FfmpegFailed { code: None, stderr }) => {
+                assert!(stderr.contains("graphics driver"), "{stderr}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        run(false, 3).unwrap();
     }
 
     #[test]

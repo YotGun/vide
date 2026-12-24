@@ -285,6 +285,34 @@ pub fn paint_gear(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     paint_pixel_rects(painter, center, size, color, RECTS);
 }
 
+/// Two halves of a segment with a cut between them.
+pub fn paint_split(painter: &Painter, center: Pos2, color: Color32) {
+    const RECTS: &[(u8, u8, u8, u8)] = &[
+        // Left half
+        (1, 4, 4, 1),
+        (1, 5, 1, 6),
+        (1, 11, 4, 1),
+        // Right half
+        (11, 4, 4, 1),
+        (14, 5, 1, 6),
+        (11, 11, 4, 1),
+        // Cut
+        (7, 2, 2, 12),
+    ];
+
+    paint_pixel_rects(painter, center, 16.0, color, RECTS);
+}
+
+pub fn paint_plus(painter: &Painter, center: Pos2, color: Color32) {
+    paint_pixel_rects(
+        painter,
+        center,
+        16.0,
+        color,
+        &[(7, 4, 2, 8), (4, 7, 3, 2), (9, 7, 3, 2)],
+    );
+}
+
 /// 16x16 pixel-art trash icon.
 pub fn paint_trash(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     const RECTS: &[(u8, u8, u8, u8)] = &[

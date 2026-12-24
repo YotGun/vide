@@ -1,0 +1,904 @@
+//! Segments on the trim timeline and in their list.
+use super::*;
+use crate::state::Segment;
+
+const OPEN_SECS: f32 = 0.135;
+const CLOSE_SECS: f32 = 0.12;
+/// Narrower gaps have no room for the add plate next to the handles.
+const MIN_PLATE_GAP: f32 = 40.0;
+const ROWS_VISIBLE: f32 = 7.0;
+
+/// How a segment is painted right now. One that was removed stays here until it has faded.
+#[derive(Clone)]
+pub(super) struct Look {
+    pub seg: Segment,
+    number: usize,
+    live: bool,
+    /// Painted ends, as fractions of the whole video.
+    ends: [f32; 2],
+    /// Reach of each end towards a touching neighbour: 1 covers the half frame between them.
+    reach: [f32; 2],
+    shown: f32,
+    active: f32,
+    include: f32,
+    hover: f32,
+    seam: f32,
+    /// Growth since it appeared: its number and its row in the list.
+    row: f32,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Looks {
+    pass: u64,
+    pub list: Vec<Look>,
+    /// 0 with a single segment, which paints exactly like a plain selection.
+    several: f32,
+    plates: Vec<([usize; 2], f32)>,
+}
+
+fn key() -> Id {
+    Id::new("segment_looks")
+}
+
+pub(super) fn clear(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Looks>(key()));
+}
+
+/// Move `v` towards `to`, crossing 0..1 in `secs`. Returns whether it is still moving.
+fn step(v: &mut f32, to: f32, secs: f32, dt: f32) -> bool {
+    let d = dt / secs;
+    *v = if *v < to {
+        (*v + d).min(to)
+    } else {
+        (*v - d).max(to)
+    };
+    *v != to
+}
+
+/// The handles' own glide (`smooth_scrubber`), so an edge never leaves its handle.
+fn glide(v: &mut f32, to: f32, tau: f32, dt: f32) -> bool {
+    *v += (to - *v) * (1.0 - (-dt / tau).exp());
+    if (to - *v).abs() <= SCRUBBER_EPS {
+        *v = to;
+    }
+    *v != to
+}
+
+/// What the pointer is over on the timeline.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Hover {
+    pub segment: Option<u32>,
+    pub gap: Option<[usize; 2]>,
+}
+
+impl Looks {
+    /// Advance every running motion by one frame. Without `hover`, only when the timeline has
+    /// not already done so.
+    pub fn update(ctx: &egui::Context, s: &AppState, hover: Option<Hover>) -> Looks {
+        let mut looks = ctx.data(|d| d.get_temp::<Looks>(key())).unwrap_or_default();
+        let pass = ctx.cumulative_pass_nr();
+        if hover.is_none() && looks.pass + 1 >= pass && !looks.list.is_empty() {
+            return looks;
+        }
+        looks.pass = pass;
+        looks.advance(ctx, s, hover.unwrap_or_default());
+        ctx.data_mut(|d| d.insert_temp(key(), looks.clone()));
+        looks
+    }
+
+    fn advance(&mut self, ctx: &egui::Context, s: &AppState, hover: Hover) {
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.033);
+        let max = s
+            .current_index
+            .as_ref()
+            .map_or(1, |i| i.len().saturating_sub(1).max(1)) as f32;
+        let dragging = ctx
+            .dragged_id()
+            .is_some_and(|id| id == Id::new("trim_in_handle") || id == Id::new("trim_out_handle"));
+        let tau = if dragging {
+            SCRUBBER_TAU_DRAG
+        } else {
+            SCRUBBER_TAU_CLICK
+        };
+        let segments = &s.cuts.segments;
+        let first = self.list.is_empty();
+        let mut old = std::mem::take(&mut self.list);
+        let before: Vec<_> = old
+            .iter()
+            .map(|l| (l.seg.first, l.seg.last, l.shown, l.active))
+            .collect();
+        let mut moving = false;
+
+        for (i, seg) in segments.iter().enumerate() {
+            let several = s.cuts.several();
+            let active = seg.id == s.cuts.active;
+            let on = if seg.include || !several { 1.0 } else { 0.0 };
+            let ends = [seg.first as f32 / max, seg.last as f32 / max];
+            let touches = [
+                i > 0 && segments[i - 1].last + 1 == seg.first,
+                segments.get(i + 1).is_some_and(|n| n.first == seg.last + 1),
+            ]
+            .map(|t| if t { 1.0 } else { 0.0 });
+            let mut look = match old.iter().position(|l| l.seg.id == seg.id) {
+                Some(at) => old.remove(at),
+                None => {
+                    // The right half of a split was already on screen as part of the left.
+                    let parent = before
+                        .iter()
+                        .find(|p| p.2 > 0.0 && p.0 <= seg.first && p.1 >= seg.last);
+                    let (shown, active) = match parent {
+                        Some(p) => (p.2, p.3),
+                        None if first => (1.0, if active { 1.0 } else { 0.0 }),
+                        None => (0.0, 0.0),
+                    };
+                    let grown = if first { 1.0 } else { 0.0 };
+                    Look {
+                        seg: seg.clone(),
+                        number: i + 1,
+                        live: true,
+                        ends,
+                        reach: touches,
+                        shown,
+                        active,
+                        include: on,
+                        hover: 0.0,
+                        seam: grown * touches[0],
+                        row: grown,
+                    }
+                }
+            };
+            look.number = i + 1;
+            look.live = true;
+            if active {
+                for side in 0..2 {
+                    moving |= glide(&mut look.ends[side], ends[side], tau, dt);
+                    moving |= step(&mut look.reach[side], touches[side], OPEN_SECS, dt);
+                }
+            } else {
+                look.ends = ends;
+                look.reach = touches;
+            }
+            moving |= step(&mut look.shown, 1.0, OPEN_SECS, dt);
+            moving |= step(&mut look.row, 1.0, OPEN_SECS, dt);
+            moving |= step(&mut look.seam, touches[0], OPEN_SECS, dt);
+            moving |= step(&mut look.include, on, HOVER_ANIM_SECS, dt);
+            moving |= step(
+                &mut look.active,
+                if active { 1.0 } else { 0.0 },
+                HOVER_ANIM_SECS,
+                dt,
+            );
+            moving |= step(
+                &mut look.hover,
+                if hover.segment == Some(seg.id) {
+                    1.0
+                } else {
+                    0.0
+                },
+                HOVER_ANIM_SECS,
+                dt,
+            );
+            look.seg = seg.clone();
+            self.list.push(look);
+        }
+
+        for mut gone in old {
+            gone.live = false;
+            gone.hover = 0.0;
+            let fading = step(&mut gone.shown, 0.0, CLOSE_SECS, dt);
+            step(&mut gone.active, 0.0, HOVER_ANIM_SECS, dt);
+            step(&mut gone.seam, 0.0, OPEN_SECS, dt);
+            if step(&mut gone.row, 0.0, OPEN_SECS, dt) || fading {
+                moving = true;
+                let at = self.list.partition_point(|l| l.seg.first < gone.seg.first);
+                self.list.insert(at, gone);
+            }
+        }
+
+        let several = if s.cuts.several() { 1.0 } else { 0.0 };
+        if first {
+            self.several = several;
+        }
+        moving |= step(&mut self.several, several, OPEN_SECS, dt);
+
+        if let Some(gap) = hover.gap
+            && !self.plates.iter().any(|(g, _)| *g == gap)
+        {
+            self.plates.push((gap, 0.0));
+        }
+        self.plates.retain_mut(|(gap, a)| {
+            let open = hover.gap == Some(*gap);
+            let secs = if open { HOVER_ANIM_SECS } else { CLOSE_SECS };
+            moving |= step(a, if open { 1.0 } else { 0.0 }, secs, dt);
+            *a > 0.0 || open
+        });
+        if moving {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Opacity of the waveform at a fraction of the video. Removed footage is dimmed.
+    pub fn wave(&self, at: f32, half_frame: f32) -> f32 {
+        let kept = self
+            .list
+            .iter()
+            .filter(|l| {
+                let (a, b) = l.span(half_frame);
+                (a..=b).contains(&at)
+            })
+            .map(|l| l.shown * l.include)
+            .fold(0.0, f32::max);
+        1.0 - 0.68 * ease_out_cubic(self.several) * (1.0 - kept)
+    }
+}
+
+impl Look {
+    fn span(&self, half_frame: f32) -> (f32, f32) {
+        (
+            self.ends[0] - half_frame * self.reach[0],
+            self.ends[1] + half_frame * self.reach[1],
+        )
+    }
+}
+
+/// Fills, edges, seams and numbers, below the playhead and the handles.
+pub(super) fn paint(
+    painter: &egui::Painter,
+    track: Rect,
+    looks: &Looks,
+    half_frame: f32,
+    handle_w: f32,
+    project: impl Fn(f32) -> f32,
+) {
+    let x = |norm: f32| track.min.x + track.width() * project(norm).clamp(0.0, 1.0);
+    let several = ease_out_cubic(looks.several);
+    // Where the active segment glides over others, it paints alone; two fills would add up.
+    let top = looks
+        .list
+        .iter()
+        .filter(|l| l.live && l.shown >= 1.0 && l.active > 0.0)
+        .max_by(|a, b| a.active.total_cmp(&b.active));
+    let covered = top.map(|l| {
+        let (a, b) = l.span(half_frame);
+        (l.seg.id, x(a), x(b))
+    });
+    for l in &looks.list {
+        let (a, b) = l.span(half_frame);
+        if project(b) <= 0.0 || project(a) >= 1.0 {
+            continue;
+        }
+        let shown = ease_out_cubic(l.shown);
+        let lit = ease_hover(l.active).max(0.5 * ease_hover(l.hover));
+        let fill = with_alpha(ACCENT, (0.17 + 0.13 * lit) * shown * l.include);
+        let edge = with_alpha(
+            lerp_color(INK_FAINT, ACCENT, l.include),
+            (0.6 + 0.4 * lit) * shown,
+        );
+        let part = |x0: f32, x1: f32| {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x0, track.min.y), pos2(x1, track.max.y)),
+                0.0,
+                fill,
+            );
+            for y in [track.min.y + 1.0, track.max.y - 1.0] {
+                painter.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0_f32, edge));
+            }
+        };
+        let (x0, x1) = (x(a), x(b).max(x(a) + 2.0));
+        match covered {
+            Some((id, c0, c1)) if id != l.seg.id && c0 < x1 && c1 > x0 => {
+                if c0 > x0 {
+                    part(x0, c0);
+                }
+                if c1 < x1 {
+                    part(c1, x1);
+                }
+            }
+            _ => part(x0, x1),
+        }
+    }
+    for (i, l) in looks.list.iter().enumerate() {
+        let (a, b) = l.span(half_frame);
+        let at = project(a);
+        if l.seam > 0.0 && (0.0..=1.0).contains(&at) {
+            painter.rect_filled(
+                Rect::from_center_size(
+                    pos2(x(a), track.center().y),
+                    vec2(2.0 * ease_out_cubic(l.seam), track.height()),
+                ),
+                0.0,
+                BG_SUNKEN,
+            );
+        }
+        // The number stays in view while a zoomed segment starts left of the timeline.
+        // Its own IN handle and a touching neighbour's OUT handle both cover its first pixels.
+        let before = i.checked_sub(1).map(|i| &looks.list[i]);
+        let handle = l.active.max(before.map_or(0.0, |p| p.active * p.reach[1]));
+        let beside_handle = ease_hover(handle) * handle_w * 0.5;
+        let room = x(b) - x(a);
+        let fits = project(b) > 0.0
+            && at < 1.0
+            && room >= 26.0 + if l.active > 0.5 { handle_w } else { 0.0 };
+        let fit = painter.ctx().animate_bool_with_time(
+            Id::new(("segment_number", l.seg.id)),
+            fits && l.live,
+            HOVER_ANIM_SECS,
+        );
+        let alpha = several * ease_out_cubic(l.shown.min(l.row)) * ease_hover(fit);
+        if alpha > 0.01 {
+            let ink = if l.include > 0.5 {
+                INK_PRIMARY
+            } else {
+                INK_FAINT
+            };
+            let text =
+                painter.layout_no_wrap(l.number.to_string(), mono(T_MICRO), with_alpha(ink, alpha));
+            let plate = Rect::from_min_size(
+                pos2((x(a) + 2.0 + beside_handle).round(), track.min.y + 4.0),
+                vec2((text.size().x + 6.0).max(12.0).ceil(), 12.0),
+            );
+            painter.rect_filled(plate, 0.0, with_alpha(BG_SUNKEN, alpha));
+            painter.galley(
+                plate.center() - text.size() * 0.5,
+                text,
+                with_alpha(ink, alpha),
+            );
+        }
+    }
+}
+
+/// The visible part of a gap on screen, when it has room for the add plate.
+pub(super) fn plate_rect(
+    track: Rect,
+    gap: [usize; 2],
+    project: impl Fn(usize) -> f32,
+) -> Option<Rect> {
+    let x = |i| track.min.x + track.width() * project(i).clamp(0.0, 1.0);
+    let (a, b) = (x(gap[0]), x(gap[1]));
+    (b - a >= MIN_PLATE_GAP).then(|| {
+        Rect::from_center_size(
+            pos2(((a + b) * 0.5).round(), track.center().y),
+            vec2(16.0, 16.0),
+        )
+    })
+}
+
+/// The `+` that brings removed footage back as a new segment.
+pub(super) fn add_plates(
+    ui: &mut egui::Ui,
+    s: &mut AppState,
+    track: Rect,
+    looks: &Looks,
+    open: Option<&egui::Response>,
+    project: impl Fn(usize) -> f32 + Copy,
+) {
+    for &(gap, a) in &looks.plates {
+        let Some(rect) = plate_rect(track, gap, project) else {
+            continue;
+        };
+        let hovered = open.is_some_and(|r| r.hovered() && r.rect.center() == rect.center());
+        let t = ease_hover(ui.ctx().animate_bool_with_time(
+            Id::new(("add_plate_h", gap)),
+            hovered,
+            HOVER_ANIM_SECS,
+        ));
+        let a = ease_out_quad(a);
+        let p = ui.painter();
+        p.rect_filled(
+            rect,
+            0.0,
+            with_alpha(lerp_color(BG_SUNKEN, INVERT_BG, t), a),
+        );
+        p.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(
+                1.0_f32,
+                with_alpha(lerp_color(LINE_STRONG, INVERT_BG, t), a),
+            ),
+            StrokeKind::Inside,
+        );
+        icons::paint_plus(
+            p,
+            rect.center(),
+            with_alpha(lerp_color(INK_PRIMARY, INVERT_FG, t), a),
+        );
+    }
+    if let Some(resp) = open {
+        resp.clone().artcraft_tip("NEW SEGMENT FROM THIS FOOTAGE");
+        if resp.clicked()
+            && let Some((gap, _)) = looks
+                .plates
+                .iter()
+                .find(|(g, _)| plate_rect(track, *g, project).is_some_and(|r| r == resp.rect))
+        {
+            note_control_click(ui.ctx());
+            s.add_segment((gap[0], gap[1]));
+        }
+    }
+}
+
+/// `00:01.000 – 00:05.000`, with hours only when the video needs them.
+fn times(s: &AppState, seg: &Segment) -> String {
+    let at = |f| {
+        let idx = s.current_index.as_ref()?;
+        crate::state::pb_micros(idx, f, s.playback_origin_us)
+    };
+    match (at(seg.first), at(seg.last)) {
+        (Some(a), Some(b)) => {
+            let (a, b) = (format_micros_hms_ms(a), format_micros_hms_ms(b));
+            match (a.strip_prefix("00:"), b.strip_prefix("00:")) {
+                (Some(a), Some(b)) => format!("{a} – {b}"),
+                _ => format!("{a} – {b}"),
+            }
+        }
+        _ => format!("#{} – #{}", seg.first + 1, seg.last + 1),
+    }
+}
+
+pub(super) fn count(n: usize) -> String {
+    format!("{n} SEGMENT{}", if n == 1 { "" } else { "S" })
+}
+
+pub(super) fn list(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
+    let (_, us, files) = s.export_totals();
+    let title = format!(
+        "{}  ·  {}",
+        count(s.cuts.segments.len()),
+        format_micros_hms_ms(us)
+    );
+    menus::page_header(ui, s, &title, w, ActivePopover::Cuts);
+
+    let looks = Looks::update(ui.ctx(), s, None);
+    let pitch = H_BAR_BTN + S_XS;
+    menu_scroll(ui, "segment_rows", false)
+        .auto_shrink([false, true])
+        .max_height(pitch * ROWS_VISIBLE)
+        .show(ui, |ui| {
+            ui.set_max_width(w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            for look in &looks.list {
+                row(ui, s, look, w, pitch);
+            }
+        });
+
+    ui.add_space(S_XS);
+    let (r, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
+    let half = (w - S_XS) * 0.5;
+    let split = Rect::from_min_size(r.min, vec2(half, H_BAR_BTN));
+    let add = Rect::from_min_size(pos2(r.max.x - half, r.min.y), vec2(half, H_BAR_BTN));
+    if labelled(
+        ui,
+        split,
+        "list_split",
+        "SPLIT HERE",
+        s.can_split(),
+        icons::paint_split,
+    )
+    .artcraft_tip("CUT THE SEGMENT IN TWO AT THE PLAYHEAD")
+    .clicked()
+    {
+        s.split_segment();
+    }
+    let gap = s.next_gap().is_some();
+    if labelled(ui, add, "list_add", "NEW SEGMENT", gap, icons::paint_plus)
+        .artcraft_tip(if gap {
+            "KEEP ANOTHER PART OF THE VIDEO"
+        } else {
+            "NOTHING IS REMOVED YET. TRIM FIRST."
+        })
+        .clicked()
+    {
+        s.fill_next_gap();
+    }
+
+    ui.add_space(10.0);
+    draw_hairline(ui, w);
+    ui.add_space(10.0);
+    join_strip(ui, s, "segments_join");
+    ui.add_space(10.0);
+    let label = format!(
+        "QUICK EXPORT  /  {files} FILE{}",
+        if files == 1 { "" } else { "S" }
+    );
+    if artcraft_primary_btn(ui, &label, files > 0, vec2(w, H_BAR_BTN)).clicked() {
+        s.active_popover = ActivePopover::None;
+        s.quick_export();
+    }
+    ui.add_space(S_XS);
+    if artcraft_secondary_btn(ui, "START OVER", s.can_start_over(), vec2(w, H_BAR_BTN))
+        .artcraft_tip("ONE SEGMENT OVER THE WHOLE VIDEO")
+        .clicked()
+    {
+        s.start_over();
+    }
+}
+
+/// One file with every segment, or a file for each.
+pub(super) fn join_strip(ui: &mut egui::Ui, s: &mut AppState, id: &str) {
+    let mut join = s.settings.quick.join;
+    let several = s.cuts.included().count() > 1;
+    if artcraft_segmented_strip(
+        ui,
+        id,
+        &[(true, "JOINED"), (false, "SEPARATE FILES")],
+        &mut join,
+        several && !s.export_running,
+        true,
+    ) {
+        s.set_join(join);
+    }
+}
+
+fn labelled(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: &str,
+    label: &str,
+    enabled: bool,
+    icon: fn(&egui::Painter, Pos2, Color32),
+) -> egui::Response {
+    artcraft_secondary_icon_btn_at(ui, rect, id, enabled, |p, r, fg| {
+        let g = p.layout_no_wrap(label.to_owned(), mono(T_CONTROL), fg);
+        let x0 = r.center().x - (16.0 + 6.0 + g.size().x) * 0.5;
+        icon(p, pos2(x0 + 8.0, r.center().y), fg);
+        p.galley(pos2(x0 + 22.0, r.center().y - g.size().y * 0.5), g, fg);
+    })
+}
+
+fn row(ui: &mut egui::Ui, s: &mut AppState, look: &Look, w: f32, pitch: f32) {
+    let grown = ease_out_cubic(look.row);
+    let (slot, _) = ui.allocate_exact_size(vec2(w, pitch * grown), Sense::hover());
+    let r = Rect::from_min_size(slot.min, vec2(w, H_BAR_BTN));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("segment_row", look.seg.id))
+            .max_rect(r),
+    );
+    let ui = &mut child;
+    ui.set_clip_rect(ui.clip_rect().intersect(slot));
+    ui.multiply_opacity(grown);
+    if !look.live {
+        ui.disable();
+    }
+    let seg = &look.seg;
+    let several = s.cuts.several();
+    let active = look.live && seg.id == s.cuts.active;
+
+    // Follow the segment picked on the timeline.
+    let seen = Id::new("segment_row_seen");
+    if active && ui.data(|d| d.get_temp::<u32>(seen)) != Some(seg.id) {
+        ui.data_mut(|d| d.insert_temp(seen, seg.id));
+        ui.scroll_to_rect(r, None);
+    }
+
+    let on = seg.include || !several;
+    let check = artcraft_secondary_btn_at(
+        ui,
+        Rect::from_min_size(r.min, vec2(H_BAR_BTN, H_BAR_BTN)),
+        &format!("segment-on-{}", seg.id),
+        if on { "✓" } else { "" },
+        several,
+    )
+    .artcraft_tip(if on {
+        "PLAYS AND EXPORTS"
+    } else {
+        "SKIPPED IN PLAYBACK AND EXPORT"
+    });
+    if check.clicked() {
+        s.include_segment(seg.id, !seg.include);
+    }
+
+    let number = format!("SEGMENT {}", look.number);
+    let name = seg.name.as_deref().unwrap_or(&number).to_uppercase();
+    let inner = Rect::from_min_size(r.min + vec2(pitch, 0.0), vec2(w - pitch * 2.0, H_BAR_BTN));
+    let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    let focus = Id::new("segment_name_focus");
+    if s.cuts
+        .renaming
+        .as_ref()
+        .is_some_and(|(id, _)| *id == seg.id)
+    {
+        rename(&mut slot, s, &number, inner.width(), focus);
+    } else {
+        let at = times(s, seg);
+        let resp = artcraft_detail_row_h(
+            &mut slot,
+            ("segment", seg.id),
+            &name,
+            &at,
+            active,
+            inner.width(),
+            H_BAR_BTN,
+        )
+        .artcraft_tip(if active {
+            "CLICK TO RENAME".to_owned()
+        } else {
+            format!("EDIT  ·  {} FRAMES", seg.last - seg.first + 1)
+        });
+        if resp.clicked() {
+            if active {
+                s.cuts.renaming = Some((seg.id, seg.name.clone().unwrap_or_default()));
+                slot.data_mut(|d| d.insert_temp(focus, true));
+            } else {
+                s.go_to_segment(seg.id);
+            }
+        }
+    }
+
+    let gone = artcraft_secondary_btn_at(
+        ui,
+        Rect::from_min_size(
+            r.right_top() - vec2(H_BAR_BTN, 0.0),
+            vec2(H_BAR_BTN, H_BAR_BTN),
+        ),
+        &format!("segment-delete-{}", seg.id),
+        "X",
+        several,
+    )
+    .artcraft_tip(if several {
+        "DELETE SEGMENT"
+    } else {
+        "THE ONLY SEGMENT CANNOT BE DELETED"
+    });
+    if gone.clicked() {
+        s.remove_segment(seg.id);
+    }
+}
+
+/// The name edits in place: Enter or a click elsewhere keeps it, Escape does not.
+fn rename(ui: &mut egui::Ui, s: &mut AppState, hint: &str, w: f32, focus: Id) {
+    let Some((_, text)) = &mut s.cuts.renaming else {
+        return;
+    };
+    // Same ink position as the row's label, so only the box changes.
+    let (r, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, BG_SUNKEN);
+    ui.painter()
+        .rect_stroke(r, 0.0, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
+    let resp = ui.put(
+        r.shrink2(vec2(10.0, 2.0)),
+        egui::TextEdit::singleline(text)
+            .id(Id::new("segment_name"))
+            .font(mono(T_CONTROL))
+            .hint_text(
+                egui::RichText::new(hint)
+                    .font(mono(T_CONTROL))
+                    .color(INK_FAINT),
+            )
+            .text_color(INK_STRONG)
+            .frame(false)
+            .margin(0.0)
+            .vertical_align(Align::Center)
+            .desired_width(w - 20.0),
+    );
+    if ui.data_mut(|d| d.remove_temp::<bool>(focus)).is_some() {
+        resp.request_focus();
+        if let Some(mut edit) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+            use egui::text::{CCursor, CCursorRange};
+            edit.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(0),
+                CCursor::new(text.chars().count()),
+            )));
+            edit.store(ui.ctx(), resp.id);
+        }
+    } else if resp.lost_focus() {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            s.cuts.renaming = None;
+        } else {
+            s.finish_segment_name();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::landing_tests::trim_test_state;
+    use super::*;
+
+    struct Rig {
+        ctx: egui::Context,
+        s: AppState,
+        t: f64,
+        screen: Rect,
+    }
+
+    impl Rig {
+        fn new(w: f32) -> Self {
+            let ctx = egui::Context::default();
+            apply_artcraft_theme(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, 540.0));
+            let mut rig = Self {
+                ctx,
+                s: trim_test_state(),
+                t: 0.0,
+                screen,
+            };
+            rig.settle();
+            rig
+        }
+
+        /// Draw one frame; whether anything asked for another one right away.
+        fn frame(&mut self, events: Vec<egui::Event>) -> bool {
+            self.t += 1.0 / 60.0;
+            let out = self.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(self.screen),
+                    time: Some(self.t),
+                    predicted_dt: 1.0 / 60.0,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_ui(ctx, &mut self.s);
+                },
+            );
+            self.s.seek_display_lock = None;
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .is_zero()
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..90 {
+                if !self.frame(vec![]) {
+                    return;
+                }
+            }
+            panic!("still animating after 1.5 s");
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+        }
+
+        fn rect(&self, id: Id) -> Rect {
+            self.ctx.read_response(id).expect("on screen").rect
+        }
+
+        fn button(&self, id: &str) -> Rect {
+            self.rect(Id::new(("sec_btn", id)))
+        }
+
+        fn track_x(&self, frame: usize) -> Pos2 {
+            let r = self.rect(Id::new("trim_track_scrub"));
+            pos2(r.min.x + r.width() * frame as f32 / 299.0, r.center().y)
+        }
+
+        fn parts(&self) -> Vec<(usize, usize)> {
+            self.s
+                .cuts
+                .segments
+                .iter()
+                .map(|s| (s.first, s.last))
+                .collect()
+        }
+    }
+
+    /// Everything segments can do, with the mouse alone.
+    #[test]
+    fn every_action_has_a_button() {
+        for w in [480.0, 540.0, 960.0] {
+            let mut r = Rig::new(w);
+            r.s.set_marks((60, 240));
+            r.settle();
+            // One segment: delete is off.
+            r.click(r.button("trim_delete").center());
+            assert_eq!(r.parts(), [(60, 240)]);
+
+            r.click(r.track_x(150));
+            r.s.snapshot.position_secs = 5.0;
+            r.settle();
+            r.click(r.button("trim_split").center());
+            assert_eq!(r.parts(), [(60, 149), (150, 240)], "{w}");
+            r.settle();
+
+            // Pick the first segment on the timeline, then delete it.
+            r.click(r.track_x(100));
+            assert_eq!(r.s.marks(), (60, 149));
+            r.settle();
+            r.click(r.button("trim_delete").center());
+            assert_eq!(r.parts(), [(150, 240)], "{w}");
+            r.settle();
+
+            // The plate in the removed footage brings it back.
+            let gap = r.track_x(74);
+            r.frame(vec![egui::Event::PointerMoved(gap)]);
+            r.frame(vec![]);
+            r.click(r.rect(Id::new("trim_add_segment")).center());
+            assert_eq!(r.parts(), [(0, 149), (150, 240)], "{w}");
+            r.settle();
+
+            // The rest from the list, opened by its chip.
+            r.click(r.rect(Id::new(("chip", "segments_chip"))).center());
+            assert_eq!(r.s.active_popover, ActivePopover::Segments);
+            r.s.rendered_popover = ActivePopover::Segments;
+            r.s.popover_alpha = 1.0;
+            r.settle();
+            r.click(r.button("list_add").center());
+            assert_eq!(r.s.cuts.segments.len(), 3);
+            r.settle();
+            let last = r.s.cuts.segments[2].id;
+            r.click(r.button(&format!("segment-delete-{last}")).center());
+            assert_eq!(r.parts(), [(0, 149), (150, 240)]);
+            r.settle();
+            let first = r.s.cuts.segments[0].id;
+            r.click(r.button(&format!("segment-on-{first}")).center());
+            assert!(!r.s.cuts.segments[0].include);
+            r.settle();
+        }
+    }
+
+    #[test]
+    fn interrupted_motion_settles_and_leaves_nothing_behind() {
+        let mut r = Rig::new(960.0);
+        r.s.snapshot.position_secs = 5.0;
+        r.s.split_segment();
+        r.frame(vec![]);
+        r.frame(vec![]);
+        let looks = |r: &Rig| {
+            r.ctx
+                .data(|d| d.get_temp::<Looks>(key()))
+                .expect("timeline drawn")
+        };
+        assert_eq!(looks(&r).list.len(), 2);
+        assert!(looks(&r).list.iter().all(|l| l.shown == 1.0), "no blink");
+        r.s.remove_segment(r.s.cuts.active);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        let dying = looks(&r).list.iter().find(|l| !l.live).unwrap().shown;
+        assert!((0.1..1.0).contains(&dying));
+        // Undo halfway: it comes back from where it is.
+        r.s.undo_trim(false);
+        r.frame(vec![]);
+        let l = looks(&r);
+        assert!(l.list.iter().all(|l| l.live) && l.list[1].shown > dying);
+        r.settle();
+        r.s.start_over();
+        r.settle();
+        let l = looks(&r);
+        assert_eq!(l.list.len(), 1);
+        assert_eq!((l.several, l.list[0].ends), (0.0, [0.0, 1.0]));
+        assert_eq!(l.wave(0.5, 0.0), 1.0);
+    }
+
+    #[test]
+    fn controls_over_the_bar_only_ignore_movement_elsewhere() {
+        let mut r = Rig::new(960.0);
+        r.s.settings.preferences.bar_area = true;
+        r.s.snapshot.state = PlaybackState::ReadyPaused;
+        let over = |r: &mut Rig, pos: Pos2| {
+            r.s.last_pointer_activity = std::time::Instant::now() - crate::state::HUD_HOLD;
+            r.s.on_pointer_moved(pos);
+            let mut out = None;
+            for _ in 0..40 {
+                let _ = r.ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(r.screen),
+                        events: vec![egui::Event::PointerMoved(pos)],
+                        ..Default::default()
+                    },
+                    |ctx| out = Some(draw_ui(ctx, &mut r.s)),
+                );
+                r.s.update_fades(0.016, out.as_ref().unwrap().keep_hud, false, false);
+            }
+            r.s.hud_alpha
+        };
+        // Paused and in Trim, both of which hold the bar in the default mode.
+        assert_eq!(over(&mut r, pos2(480.0, 200.0)), 0.0);
+        assert_eq!(over(&mut r, pos2(480.0, 539.0)), 1.0, "bottom edge");
+        assert_eq!(over(&mut r, pos2(900.0, 10.0)), 0.0, "window buttons");
+        assert_eq!(over(&mut r, pos2(480.0, 470.0)), 1.0, "bar");
+        r.s.settings.preferences.bar_area = false;
+        assert_eq!(over(&mut r, pos2(480.0, 200.0)), 1.0);
+    }
+}

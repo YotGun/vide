@@ -1,3 +1,4 @@
+pub mod mkv;
 pub mod mp4;
 use media_core::{
     AudioStreamInfo, DataStreamInfo, FrameEntry, FrameIndex, Hdr10Metadata, MediaProbeInfo,
@@ -73,7 +74,7 @@ fn run_cmd_cancellable(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(3));
     };
     if cancel.load(Ordering::Acquire) {
         return Err(IndexError::Cancelled);
@@ -171,14 +172,17 @@ fn parse_size_field(value: &str) -> u32 {
 
 /// Build the frame index of the first video stream.
 ///
-/// MP4/MOV files are read from their header in milliseconds (see `mp4`); everything else,
-/// and any MP4 the header reader doesn't fully understand, goes through ffprobe.
+/// MP4/MOV files are read from their header in milliseconds (see `mp4`) and Matroska/WebM
+/// from their block headers (see `mkv`). Everything else, and any file those don't fully
+/// understand, goes through ffprobe.
 pub fn build_frame_index(
     ffprobe_path: &Path,
     input: &Path,
     cancel: &AtomicBool,
 ) -> Result<FrameIndex, IndexError> {
-    if let Some(idx) = mp4::index_from_header(input) {
+    if let Some(idx) =
+        mp4::index_from_header(input).or_else(|| mkv::index_from_blocks(input, cancel))
+    {
         return Ok(idx);
     }
     build_frame_index_ffprobe(ffprobe_path, input, cancel)
@@ -311,6 +315,38 @@ pub fn probe_media_cancellable(
     input: &Path,
     cancel: &AtomicBool,
 ) -> Result<MediaProbeInfo, IndexError> {
+    probe_with_counts(ffprobe_path, input, cancel).map(|(info, _)| info)
+}
+
+/// What the container says about its main video stream on top of [`MediaProbeInfo`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoCounts {
+    pub duration_us: Option<i64>,
+    pub frames: Option<usize>,
+}
+
+/// Seconds, or Matroska's `HH:MM:SS.fraction`.
+fn parse_duration_secs(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if let Ok(v) = s.parse::<f64>() {
+        return Some(v);
+    }
+    let mut parts = s.split(':');
+    let (h, m, sec) = (parts.next()?, parts.next()?, parts.next()?);
+    Some(
+        h.parse::<f64>().ok()? * 3600.0
+            + m.parse::<f64>().ok()? * 60.0
+            + sec.parse::<f64>().ok()?,
+    )
+}
+
+/// [`probe_media_cancellable`] and the video stream's own length and frame count, from one
+/// ffprobe run.
+pub fn probe_with_counts(
+    ffprobe_path: &Path,
+    input: &Path,
+    cancel: &AtomicBool,
+) -> Result<(MediaProbeInfo, VideoCounts), IndexError> {
     let mut cmd = Command::new(ffprobe_path);
     configure_cmd(&mut cmd);
     cmd.args([
@@ -366,6 +402,7 @@ pub fn probe_media_cancellable(
     let mut subtitle_streams = Vec::new();
     let mut data_streams = Vec::new();
     let mut is_vfr = false;
+    let mut counts = VideoCounts::default();
 
     let mut streams = vec![];
     for s in raw.streams.unwrap_or_default() {
@@ -427,6 +464,20 @@ pub fn probe_media_cancellable(
                 if attached {
                     continue;
                 }
+                let tag = s.tags.as_ref().and_then(|t| t.duration.as_deref());
+                counts = VideoCounts {
+                    duration_us: [s.duration.as_deref(), tag]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(parse_duration_secs)
+                        .find(|s| s.is_finite() && *s > 0.0)
+                        .map(|secs| (secs * 1_000_000.0).round() as i64),
+                    frames: s
+                        .nb_frames
+                        .as_deref()
+                        .and_then(|n| n.parse().ok())
+                        .filter(|&n| n > 0),
+                };
                 let avg_fr = s
                     .avg_frame_rate
                     .as_deref()
@@ -530,7 +581,7 @@ pub fn probe_media_cancellable(
         }
     }
 
-    Ok(MediaProbeInfo {
+    let info = MediaProbeInfo {
         streams,
         format_name,
         duration_us,
@@ -541,7 +592,8 @@ pub fn probe_media_cancellable(
         subtitle_streams,
         data_streams,
         is_vfr,
-    })
+    };
+    Ok((info, counts))
 }
 
 /// Count video packets in a file (used for Section 6.7 post-export verification).
@@ -549,7 +601,8 @@ pub fn count_video_packets(ffprobe_path: &Path, input: &Path) -> Result<usize, I
     count_video_packets_cancellable(ffprobe_path, input, &AtomicBool::new(false))
 }
 
-/// Count video packets in a file, killing `ffprobe` promptly if `cancel` is set.
+/// Count the frames a player shows, killing `ffprobe` promptly if `cancel` is set: every video
+/// packet except the ones an edit list hides. Nothing is decoded.
 pub fn count_video_packets_cancellable(
     ffprobe_path: &Path,
     input: &Path,
@@ -566,7 +619,7 @@ pub fn count_video_packets_cancellable(
         "-select_streams",
         "v:0",
         "-show_entries",
-        "packet=pts",
+        "packet=flags",
         "-of",
         "csv=p=0",
         "-i",
@@ -590,7 +643,10 @@ pub fn count_video_packets_cancellable(
             if n == 0 {
                 break;
             }
-            if !line.iter().all(|b| b.is_ascii_whitespace()) {
+            // The flags come first; side data may follow on the same line or on its own.
+            let first = String::from_utf8_lossy(&line);
+            let flags = first.split(',').next().unwrap_or("").trim();
+            if is_packet_flags(flags) && !flags.contains('D') {
                 count += 1;
             }
             line.clear();
@@ -622,7 +678,7 @@ pub fn count_video_packets_cancellable(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(3));
     };
     if cancel.load(Ordering::Acquire) {
         return Err(IndexError::Cancelled);
@@ -675,6 +731,8 @@ struct RawStream {
     r_frame_rate: Option<String>,
     time_base: Option<String>,
     start_pts: Option<i64>,
+    duration: Option<String>,
+    nb_frames: Option<String>,
     bit_rate: Option<String>,
     sample_rate: Option<String>,
     channels: Option<u32>,
@@ -696,6 +754,8 @@ struct RawTags {
     language: Option<String>,
     title: Option<String>,
     rotate: Option<String>,
+    #[serde(rename = "DURATION")]
+    duration: Option<String>,
 }
 
 #[derive(Deserialize, Default)]

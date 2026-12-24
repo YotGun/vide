@@ -17,21 +17,35 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 /// - `h264_amf@qvbr` / `h264_amf@cqp` — which AMD rate control survived the probe
 /// - `h264_nvenc@legacy` — the driver rejects the p1–p7 presets and needs `medium`/`fast`
 pub fn detect_hardware_encoders(ffmpeg_path: &Path, table: &EncoderProfileTable) -> Vec<String> {
-    let mut tested = Vec::new();
-    let mut working = Vec::new();
-
-    for cfg in table.codecs.values() {
-        for enc in &cfg.hardware_priority {
-            if tested.iter().any(|seen: &String| seen == enc) {
-                continue;
-            }
-            tested.push(enc.clone());
-            if let Some(tagged) = probe_encoder(ffmpeg_path, enc) {
-                working.push(tagged);
-            }
+    let mut names: Vec<&str> = Vec::new();
+    for enc in table.codecs.values().flat_map(|c| &c.hardware_priority) {
+        if !names.contains(&enc.as_str()) {
+            names.push(enc);
         }
     }
-    working
+    // Vendors at the same time, but one encoder each: some drivers allow only
+    // two sessions and would fail a third.
+    let vendor = |name: &str| name.rsplit('_').next().unwrap_or_default().to_owned();
+    let vendors: std::collections::BTreeSet<String> = names.iter().map(|n| vendor(n)).collect();
+    let mut working: Vec<(usize, String)> = std::thread::scope(|scope| {
+        let probes: Vec<_> = vendors
+            .iter()
+            .map(|v| {
+                let names = names.iter().enumerate().filter(|(_, n)| vendor(n) == *v);
+                scope.spawn(move || {
+                    names
+                        .filter_map(|(i, n)| Some((i, probe_encoder(ffmpeg_path, n)?)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        probes
+            .into_iter()
+            .flat_map(|p| p.join().unwrap_or_default())
+            .collect()
+    });
+    working.sort_unstable();
+    working.into_iter().map(|(_, name)| name).collect()
 }
 
 fn probe_encoder(ffmpeg_path: &Path, encoder: &str) -> Option<String> {

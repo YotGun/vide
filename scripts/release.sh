@@ -33,14 +33,18 @@ log() { printf '\033[1;36m==> %s\033[0m\n' "$*"; }
 # ---------------------------------------------------------------- licensing
 # Pinned Windows runtime builds. Bump these together with their SHA-256 (GitHub shows it on the
 # release asset). Never point at a moving "latest" asset: we must be able to name, and hand out,
-# the exact source of every binary we ship.
-WIN_MPV_URL="https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
+# the exact source of every binary we ship. FFmpeg and libmpv come from a pre-release in our own
+# repo, because upstream deletes old builds. To bump one, publish a new windows-runtime-<date>
+# pre-release holding the unmodified upstream archives, their sources and their build recipes.
+WIN_MPV_URL="https://github.com/YotGun/vide/releases/download/windows-runtime-20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
 WIN_MPV_SHA256="9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
 WIN_MPV_COMMIT="afd386480c"                # mpv-player/mpv commit of that build
 WIN_MPV_FFMPEG_COMMIT="a08586ab6"  # FFmpeg embedded in libmpv
-WIN_FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-10-15-30/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip"
+WIN_FFMPEG_URL="https://github.com/YotGun/vide/releases/download/windows-runtime-20261210/ffmpeg-n9.1-34-g0cad0744d7-win64-gpl-shared-9.1.zip"
 WIN_FFMPEG_SHA256="27eb5461e1ac4375b491de664a405882d1fb60186f4ed74f21cb180847379780"
 WIN_FFMPEG_COMMIT="0cad0744d7"             # FFmpeg/FFmpeg commit of that build (n9.1-34)
+WIN_MPV_RECIPE_COMMIT="75033c1e5b"     # shinchiro/mpv-winbuild-cmake commit that built libmpv
+WIN_FFMPEG_RECIPE_COMMIT="572b5a81cf"  # FFmpeg-Builds/FFmpeg-Builds commit that built FFmpeg
 WIN_VULKAN_URL="https://vulkan.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip"
 WIN_VULKAN_SHA256="a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a"
 
@@ -86,14 +90,15 @@ EOF
   - vulkan-1.dll: LunarG Vulkan Loader 1.4.363.0 (x64), see VulkanRT-License.txt.
     (binary: $WIN_VULKAN_URL, sha256 $WIN_VULKAN_SHA256)
   - libmpv-2.dll: mpv commit $WIN_MPV_COMMIT (https://github.com/mpv-player/mpv/commit/$WIN_MPV_COMMIT),
-    GPL-2.0-or-later, built by https://github.com/shinchiro/mpv-winbuild-cmake
+    GPL-2.0-or-later, built by https://github.com/shinchiro/mpv-winbuild-cmake (recipe $WIN_MPV_RECIPE_COMMIT)
     (binary: $WIN_MPV_URL, sha256 $WIN_MPV_SHA256)
     Includes FFmpeg N-129782-g$WIN_MPV_FFMPEG_COMMIT for playback.
   - ffmpeg.exe, ffprobe.exe and av*/sw*.dll: FFmpeg n9.1 commit $WIN_FFMPEG_COMMIT
     (https://github.com/FFmpeg/FFmpeg/commit/$WIN_FFMPEG_COMMIT), GPL build,
-    built by https://github.com/BtbN/FFmpeg-Builds (binary: $WIN_FFMPEG_URL, sha256 $WIN_FFMPEG_SHA256)
+    built by https://github.com/FFmpeg-Builds/FFmpeg-Builds (recipe $WIN_FFMPEG_RECIPE_COMMIT)
+    (binary: $WIN_FFMPEG_URL, sha256 $WIN_FFMPEG_SHA256)
   - The libraries statically linked into those builds are listed in the build recipes above;
-    the mpv and FFmpeg source archives are published with this release.
+    the mpv and FFmpeg source archives and both recipes are published with this release.
 EOF
         ;;
       linux)
@@ -138,6 +143,8 @@ collect_sources() { # $1 = macos | windows
       curl -fsSL -o "$out/mpv-$WIN_MPV_COMMIT.tar.gz" "https://github.com/mpv-player/mpv/archive/$WIN_MPV_COMMIT.tar.gz"
       curl -fsSL -o "$out/ffmpeg-$WIN_FFMPEG_COMMIT.tar.gz" "https://github.com/FFmpeg/FFmpeg/archive/$WIN_FFMPEG_COMMIT.tar.gz"
       curl -fsSL -o "$out/ffmpeg-$WIN_MPV_FFMPEG_COMMIT.tar.gz" "https://github.com/FFmpeg/FFmpeg/archive/$WIN_MPV_FFMPEG_COMMIT.tar.gz"
+      curl -fsSL -o "$out/mpv-winbuild-cmake-$WIN_MPV_RECIPE_COMMIT.tar.gz" "https://github.com/shinchiro/mpv-winbuild-cmake/archive/$WIN_MPV_RECIPE_COMMIT.tar.gz"
+      curl -fsSL -o "$out/FFmpeg-Builds-$WIN_FFMPEG_RECIPE_COMMIT.tar.gz" "https://github.com/FFmpeg-Builds/FFmpeg-Builds/archive/$WIN_FFMPEG_RECIPE_COMMIT.tar.gz"
       ;;
   esac
   tar -C "$STAGE" -cf "$DIST/vide-$VERSION-$1-third-party-sources.tar" "sources-$1"
@@ -287,14 +294,14 @@ fetch_windows_runtime() {
     fi
   done
   if [ ! -f "$rt/libmpv-2.dll" ]; then
-    log "Windows: downloading pinned libmpv (shinchiro/mpv-winbuild-cmake)"
+    log "Windows: downloading pinned libmpv (built by shinchiro/mpv-winbuild-cmake)"
     fetch_pinned "$WIN_MPV_URL" "$CACHE/mpv-dev.7z" "$WIN_MPV_SHA256"
     7zz e -y -o"$rt" "$CACHE/mpv-dev.7z" libmpv-2.dll >/dev/null
   fi
   if [ ! -f "$rt/ffmpeg.exe" ] || [ ! -f "$rt/ffprobe.exe" ]; then
     # Shared build: ffmpeg.exe and ffprobe.exe share one set of DLLs (about half the size of two
     # static executables).
-    log "Windows: downloading pinned FFmpeg n9.1 (BtbN/FFmpeg-Builds, shared)"
+    log "Windows: downloading pinned FFmpeg n9.1 (built by FFmpeg-Builds, shared)"
     fetch_pinned "$WIN_FFMPEG_URL" "$CACHE/ffmpeg-win64.zip" "$WIN_FFMPEG_SHA256"
     7zz e -y -o"$rt" "$CACHE/ffmpeg-win64.zip" '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe' '*/bin/*.dll' >/dev/null
   fi

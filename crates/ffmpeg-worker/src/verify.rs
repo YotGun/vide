@@ -1,11 +1,12 @@
-use crate::executor::{ExportError, run_cmd_cancellable};
-use media_core::{ExportMode, ExportPlan, FrameIndex};
+use crate::executor::{ExportError, decodes_on_gpu, run_cmd_cancellable};
+use media_core::{ExportMode, ExportPlan, FrameIndex, SegmentKind, VideoStreamInfo};
 use media_index::{
     IndexError, count_video_packets, count_video_packets_cancellable, probe_media_cancellable,
-    safe_input_arg,
+    probe_with_counts, safe_input_arg,
 };
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
@@ -55,6 +56,7 @@ pub fn verify_export_basic(
         strict_frame_count,
         &AtomicBool::new(false),
     )
+    .map(|(count, _)| count)
     .map_err(unwrap_verify_msg)
 }
 
@@ -65,20 +67,19 @@ pub(crate) fn verify_export_basic_cancellable(
     expected_duration_us: i64,
     strict_frame_count: bool,
     cancel: &AtomicBool,
-) -> Result<usize, ExportError> {
+) -> Result<(usize, VideoStreamInfo), ExportError> {
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
-    let probe = probe_media_cancellable(ffprobe_path, output, cancel)
-        .map_err(|e| map_index_err(e, None))?;
-    if probe.video.is_none() {
+    let (probe, counts) =
+        probe_with_counts(ffprobe_path, output, cancel).map_err(|e| map_index_err(e, None))?;
+    let Some(video) = probe.video else {
         return Err(ExportError::VerificationFailed(
             "exported file has no video stream".into(),
         ));
-    }
+    };
     // The video stream's own duration: subtitle cues or audio padding can extend the container's.
-    if let Some(dur) = probe_video_duration_us(ffprobe_path, output, cancel)?.or(probe.duration_us)
-    {
+    if let Some(dur) = counts.duration_us.or(probe.duration_us) {
         // Allow up to 200ms tolerance for container muxer/audio-frame rounding
         let diff = (dur - expected_duration_us).abs();
         if diff > 200_000 {
@@ -88,7 +89,7 @@ pub(crate) fn verify_export_basic_cancellable(
         }
     }
     let count = if strict_frame_count {
-        let fast_count = match probe_header_nb_frames(ffprobe_path, output, cancel)? {
+        let fast_count = match counts.frames {
             Some(n) => n,
             None => count_video_packets_cancellable(ffprobe_path, output, cancel)
                 .map_err(|e| map_index_err(e, Some("could not count exported packets")))?,
@@ -100,94 +101,9 @@ pub(crate) fn verify_export_basic_cancellable(
         }
         fast_count
     } else {
-        probe_header_nb_frames(ffprobe_path, output, cancel)?.unwrap_or(expected_frames)
+        counts.frames.unwrap_or(expected_frames)
     };
-    Ok(count)
-}
-
-fn probe_video_duration_us(
-    ffprobe_path: &Path,
-    output: &Path,
-    cancel: &AtomicBool,
-) -> Result<Option<i64>, ExportError> {
-    let mut cmd = Command::new(ffprobe_path);
-    cmd.args([
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=duration:stream_tags=DURATION",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        "-i",
-    ])
-    .arg(safe_input_arg(output))
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    let out = match run_cmd_cancellable(&mut cmd, cancel) {
-        Ok(out) => out,
-        Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
-        Err(_) => return Ok(None),
-    };
-    // `stream=duration` (MP4/TS) or Matroska's `DURATION` tag ("00:00:02.067000000").
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(parse_duration_secs)
-        .find(|s| s.is_finite() && *s > 0.0)
-        .map(|secs| (secs * 1_000_000.0).round() as i64))
-}
-
-fn parse_duration_secs(s: &str) -> Option<f64> {
-    let s = s.trim();
-    if let Ok(v) = s.parse::<f64>() {
-        return Some(v);
-    }
-    let mut parts = s.split(':');
-    let (h, m, sec) = (parts.next()?, parts.next()?, parts.next()?);
-    Some(
-        h.parse::<f64>().ok()? * 3600.0
-            + m.parse::<f64>().ok()? * 60.0
-            + sec.parse::<f64>().ok()?,
-    )
-}
-
-/// Instant header-only `nb_frames` lookup (~20 ms, zero full-file packet scan).
-fn probe_header_nb_frames(
-    ffprobe_path: &Path,
-    output: &Path,
-    cancel: &AtomicBool,
-) -> Result<Option<usize>, ExportError> {
-    let mut cmd = Command::new(ffprobe_path);
-    cmd.args([
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=nb_frames",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        "-i",
-    ])
-    .arg(safe_input_arg(output))
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    let out = match run_cmd_cancellable(&mut cmd, cancel) {
-        Ok(out) => out,
-        Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
-        Err(_) => return Ok(None),
-    };
-    if !out.status.success() {
-        return Ok(None);
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|&n| n > 0))
+    Ok((count, video))
 }
 
 /// Small RGB thumbnail size used to compare exported frames with source frames.
@@ -199,7 +115,7 @@ const CMP_H: u32 = 180;
 /// Decodes the first and last exported frames and the source frames at the plan's in/out points
 /// and compares them. Stream copies must match bit-exactly; re-encodes must match closely. For
 /// copies and smart renders the stored size and display rotation must equal the source's, which
-/// catches streams that mix orientations. Costs four single-frame decodes.
+/// catches streams that mix orientations. Every joined part is checked the same way.
 pub fn verify_export_frames(
     ffmpeg_path: &Path,
     ffprobe_path: &Path,
@@ -207,127 +123,345 @@ pub fn verify_export_frames(
     output: &Path,
     plan: &ExportPlan,
 ) -> Result<(), String> {
-    verify_export_frames_cancellable(
-        ffmpeg_path,
-        ffprobe_path,
-        source,
-        output,
-        plan,
-        &AtomicBool::new(false),
-    )
-    .map_err(unwrap_verify_msg)
+    let cancel = &AtomicBool::new(false);
+    source_frames(ffmpeg_path, source, plan, cancel)
+        .and_then(|src| verify_output(ffmpeg_path, ffprobe_path, output, plan, &src, cancel))
+        .map(|_| ())
+        .map_err(unwrap_verify_msg)
 }
 
-pub(crate) fn verify_export_frames_cancellable(
+/// Frames before the first copied packet of a smart render, when it starts with an encoded head.
+fn head_frames(plan: &ExportPlan) -> Option<usize> {
+    if plan.mode != ExportMode::Smart || !plan.spans.is_empty() {
+        return None;
+    }
+    let head = plan.segments.first()?;
+    let copy = first_copy(&plan.segments)?;
+    (copy.start_frame > head.start_frame).then(|| copy.start_frame - head.start_frame)
+}
+
+fn first_copy(segments: &[media_core::ExportSegment]) -> Option<&media_core::ExportSegment> {
+    segments.iter().find(|s| s.kind == SegmentKind::Copy)
+}
+
+/// The source frames [`verify_output`] compares with: the first and last frame of every part,
+/// then the frame where a smart render starts copying. They don't depend on the output, so the
+/// caller can decode them while it is being written.
+pub(crate) fn source_frames(
     ffmpeg_path: &Path,
-    ffprobe_path: &Path,
     source: &Path,
-    output: &Path,
     plan: &ExportPlan,
     cancel: &AtomicBool,
-) -> Result<(), ExportError> {
+) -> Result<Vec<Vec<u8>>, ExportError> {
+    let gif = plan.mode == ExportMode::Gif;
+    if gif && !decodes_on_gpu(plan) || plan.probe.as_ref().is_none_or(|p| p.video.is_none()) {
+        return Ok(Vec::new());
+    }
+    let mut points: Vec<(i64, i64)> = if plan.spans.is_empty() {
+        plan.verify_seek_us.to_vec()
+    } else {
+        plan.spans.iter().flat_map(|s| s.verify_seek_us).collect()
+    };
+    if head_frames(plan).is_some()
+        && let Some(copy) = first_copy(&plan.segments)
+    {
+        points.push((copy.keyframe_seek_us, 0));
+    }
+    if gif {
+        // The last picture of a GIF is rarely the last frame.
+        points.truncate(1);
+    }
+    let frames = Mutex::new(vec![Vec::new(); points.len()]);
+    crate::join::run_pool(
+        &points,
+        crate::join::io_workers(),
+        |i, &(keyframe, offset)| {
+            let frame = decode_source_frame(ffmpeg_path, source, plan, keyframe, offset, cancel)?;
+            frames.lock().unwrap()[i] = frame;
+            Ok(())
+        },
+    )?;
+    Ok(frames.into_inner().unwrap())
+}
+
+enum Check {
+    /// Duration, frame count, stored size and rotation from the header.
+    Header,
+    /// Frames left after the edit list.
+    Shown,
+    /// One decoded frame size everywhere.
+    Sizes,
+    /// First frame, and through the start of the copied packets.
+    Head,
+    Last,
+    /// First or last frame of a joined part.
+    PartEnd(usize, usize),
+    /// A joined part decodes across the point where its copied packets start.
+    PartClean(usize),
+}
+
+/// Check a finished export against its plan. The checks don't depend on each other, so they run
+/// side by side. Returns the number of frames.
+pub(crate) fn verify_output(
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+    output: &Path,
+    plan: &ExportPlan,
+    source: &[Vec<u8>],
+    cancel: &AtomicBool,
+) -> Result<usize, ExportError> {
     if cancel.load(Ordering::Acquire) {
         return Err(ExportError::Cancelled);
     }
     if plan.mode == ExportMode::Gif {
-        return Ok(());
+        if let Some(first) = source.first() {
+            let shown = decode_output_frame(ffmpeg_path, output, false, cancel)?;
+            looks_like("first", first, &shown)?;
+        }
+        return Ok(plan.expected_frame_count);
     }
-    let Some(src_v) = plan.probe.as_ref().and_then(|p| p.video.as_ref()) else {
-        return Ok(());
+    let joined = !plan.spans.is_empty();
+    let copied = matches!(plan.mode, ExportMode::Copy | ExportMode::Smart);
+    let src_v = plan.probe.as_ref().and_then(|p| p.video.as_ref());
+    let mut checks = vec![Check::Header];
+    if plan.edit_list.is_some() {
+        checks.push(Check::Shown);
+    }
+    let ts_origin = if src_v.is_some() {
+        if copied {
+            checks.push(Check::Sizes);
+        }
+        if joined {
+            for i in 0..plan.spans.len() {
+                checks.extend([Check::PartEnd(i, 0), Check::PartEnd(i, 1)]);
+                checks.push(Check::PartClean(i));
+            }
+            joined_ts_origin(ffprobe_path, output, plan, cancel)?
+        } else {
+            checks.extend([Check::Head, Check::Last]);
+            None
+        }
+    } else {
+        None
     };
 
-    if matches!(plan.mode, ExportMode::Copy | ExportMode::Smart) {
-        let out = probe_media_cancellable(ffprobe_path, output, cancel)
-            .map_err(|e| map_index_err(e, None))?;
-        let out_v = out.video.ok_or_else(|| {
-            ExportError::VerificationFailed("exported file has no video stream".into())
-        })?;
-        if (out_v.width, out_v.height) != (src_v.width, src_v.height) {
-            return Err(ExportError::VerificationFailed(format!(
-                "stored frame size changed: {}x{} -> {}x{}",
-                src_v.width, src_v.height, out_v.width, out_v.height
-            )));
-        }
-        if out_v.rotation.rem_euclid(360) != src_v.rotation.rem_euclid(360) {
-            return Err(ExportError::VerificationFailed(format!(
-                "display rotation changed: {} -> {}",
-                src_v.rotation, out_v.rotation
-            )));
-        }
-        // Every decoded frame must have one size (a spliced stream must not mix orientations).
-        let sizes =
-            distinct_decoded_sizes(ffprobe_path, output, plan, cancel)?.ok_or_else(|| {
-                ExportError::VerificationFailed("could not verify decoded frame dimensions".into())
-            })?;
-        if sizes > 1 {
-            return Err(ExportError::VerificationFailed(
-                "exported stream mixes frame sizes".into(),
-            ));
-        }
-    }
-
-    let source_frame = |keyframe_us, offset_us| {
-        decode_source_frame(ffmpeg_path, source, plan, keyframe_us, offset_us, cancel)
-    };
-    let [(in_kf, in_off), (out_kf, out_off)] = plan.verify_seek_us;
-    let src_first = source_frame(in_kf, in_off)?;
-    let src_last = source_frame(out_kf, out_off)?;
-    let out_first = decode_output_frame(ffmpeg_path, output, false, cancel)?;
-    let out_last = decode_output_frame(ffmpeg_path, output, true, cancel)?;
-
-    let exact = plan.mode == ExportMode::Copy;
-    for (label, a, b) in [
-        ("first", &src_first, &out_first),
-        ("last", &src_last, &out_last),
-    ] {
+    let count = Mutex::new(plan.expected_frame_count);
+    let compare = |what: &dyn Fn() -> String, a: &[u8], b: &[u8]| {
         let sim = normalized_similarity(a, b);
-        let ok = if exact { a == b } else { sim >= 0.97 };
-        if !ok {
-            return Err(ExportError::VerificationFailed(format!(
-                "{label} exported frame does not match the selected source frame (similarity {sim:.4})"
-            )));
+        let ok = if plan.mode == ExportMode::Copy {
+            a == b
+        } else {
+            sim >= 0.97
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(ExportError::VerificationFailed(format!(
+                "{} does not match the source (similarity {sim:.4})",
+                what()
+            )))
         }
-    }
+    };
+    crate::join::run_pool(
+        &checks,
+        crate::join::io_workers(),
+        |_, check| match *check {
+            Check::Header => {
+                let strict = joined || copied && plan.edit_list.is_none();
+                let (n, out_v) = verify_export_basic_cancellable(
+                    ffprobe_path,
+                    output,
+                    plan.expected_frame_count,
+                    plan.expected_duration_us,
+                    strict,
+                    cancel,
+                )?;
+                if plan.edit_list.is_none() {
+                    *count.lock().unwrap() = n;
+                }
+                match src_v {
+                    Some(src_v) if copied => same_geometry(src_v, &out_v),
+                    _ => Ok(()),
+                }
+            }
+            Check::Shown => verify_shown_frame_count_cancellable(
+                ffprobe_path,
+                output,
+                plan.expected_frame_count,
+                cancel,
+            )
+            .map(|_| ()),
+            Check::Sizes => {
+                // Every decoded frame must have one size (a spliced stream must not mix orientations).
+                match distinct_decoded_sizes(ffprobe_path, output, plan, cancel)? {
+                    Some(1) => Ok(()),
+                    Some(_) => Err(ExportError::VerificationFailed(
+                        "exported stream mixes frame sizes".into(),
+                    )),
+                    None => Err(ExportError::VerificationFailed(
+                        "could not verify decoded frame dimensions".into(),
+                    )),
+                }
+            }
+            Check::Head => match head_frames(plan) {
+                None => {
+                    let first = decode_output_frame(ffmpeg_path, output, false, cancel)?;
+                    compare(&|| "first exported frame".into(), &source[0], &first)
+                }
+                // The decoder must get through the head and the first frames of the copied middle
+                // without errors: a splice it can't decode drops frames there while the packet count
+                // still matches. A copy that starts on a frame its decoder can't start from shows up
+                // in the first copied frame.
+                Some(join) => {
+                    let frames = (join + 90).min(plan.expected_frame_count);
+                    let [first, copied] = decode_head(ffmpeg_path, output, join, frames, cancel)?;
+                    compare(&|| "first exported frame".into(), &source[0], &first)?;
+                    compare(
+                        &|| "first copied frame of the smart render".into(),
+                        &source[2],
+                        &copied,
+                    )
+                }
+            },
+            Check::Last => {
+                let last = decode_output_frame(ffmpeg_path, output, true, cancel)?;
+                compare(&|| "last exported frame".into(), &source[1], &last)
+            }
+            Check::PartEnd(i, end) => {
+                let us = crate::join::output_seeks_us(&plan.spans[i])[end];
+                let frame = joined_frame(ffmpeg_path, output, us, ts_origin, cancel)?;
+                let what = || {
+                    let label = ["first", "last"][end];
+                    format!("{label} frame of segment {}", i + 1)
+                };
+                compare(&what, &source[i * 2 + end], &frame)
+            }
+            Check::PartClean(i) => {
+                // Where the packets of this part were joined, every frame must decode cleanly.
+                // (MPEG-TS can't be cut there exactly; its parts were checked before the mux.)
+                let span = &plan.spans[i];
+                let segments =
+                    &plan.segments[span.first_segment..span.first_segment + span.segments];
+                match first_copy(segments) {
+                    Some(copy) if ts_origin.is_none() => {
+                        let head = copy.start_frame - segments[0].start_frame;
+                        decode_without_errors(
+                            ffmpeg_path,
+                            output,
+                            crate::join::output_seeks_us(span)[0],
+                            (head + 90).min(span.frames),
+                            cancel,
+                        )
+                    }
+                    _ => Ok(()),
+                }
+            }
+        },
+    )?;
+    Ok(count.into_inner().unwrap())
+}
 
-    // Smart render: the first copied frame, where the copied middle joins the re-encoded
-    // head. A copy that starts on a frame its decoder can't start from shows up here.
-    if plan.mode == ExportMode::Smart
-        && let (Some(head), Some(copy)) = (
-            plan.segments.first(),
-            plan.segments
-                .iter()
-                .find(|s| s.kind == media_core::SegmentKind::Copy),
+/// A frame that was scaled, compressed hard or reduced to 256 colours still resembles its source.
+/// A picture the GPU decoded wrongly doesn't.
+fn looks_like(label: &str, source: &[u8], output: &[u8]) -> Result<(), ExportError> {
+    let sim = normalized_similarity(source, output);
+    if sim >= 0.9 {
+        return Ok(());
+    }
+    Err(ExportError::VerificationFailed(format!(
+        "{label} frame does not look like the source (similarity {sim:.4})"
+    )))
+}
+
+/// Check that a compressed export starts and ends on the pictures of `source`.
+pub(crate) fn verify_resemblance(
+    ffmpeg_path: &Path,
+    output: &Path,
+    source: &[Vec<u8>],
+    cancel: &AtomicBool,
+) -> Result<(), ExportError> {
+    let (Some(first), Some(last)) = (source.first(), source.last()) else {
+        return Ok(());
+    };
+    let ends = [("first", first, false), ("last", last, true)];
+    crate::join::run_pool(&ends, ends.len(), |_, &(label, frame, last)| {
+        looks_like(
+            label,
+            frame,
+            &decode_output_frame(ffmpeg_path, output, last, cancel)?,
         )
-        && copy.start_frame > head.start_frame
-    {
-        // The decoder must get through the head and the first frames of the copied middle
-        // without errors: a splice it can't decode drops frames there while the packet count
-        // still matches.
-        let join = copy.start_frame - head.start_frame;
-        decode_without_errors(
-            ffmpeg_path,
-            output,
-            (join + 90).min(plan.expected_frame_count),
-            cancel,
-        )?;
-        let src_join = source_frame(copy.keyframe_seek_us, 0)?;
-        let out_join = decode_output_frame_n(
-            ffmpeg_path,
-            output,
-            copy.start_frame - head.start_frame,
-            cancel,
-        )?;
-        let sim = normalized_similarity(&src_join, &out_join);
-        if sim < 0.97 {
-            return Err(ExportError::VerificationFailed(format!(
-                "first copied frame of the smart render does not match the source (similarity {sim:.4})"
-            )));
-        }
+    })
+}
+
+/// Copied packets keep the source's stored size, so the output must too, with the same rotation.
+fn same_geometry(src_v: &VideoStreamInfo, out_v: &VideoStreamInfo) -> Result<(), ExportError> {
+    if (out_v.width, out_v.height) != (src_v.width, src_v.height) {
+        return Err(ExportError::VerificationFailed(format!(
+            "stored frame size changed: {}x{} -> {}x{}",
+            src_v.width, src_v.height, out_v.width, out_v.height
+        )));
+    }
+    if out_v.rotation.rem_euclid(360) != src_v.rotation.rem_euclid(360) {
+        return Err(ExportError::VerificationFailed(format!(
+            "display rotation changed: {} -> {}",
+            src_v.rotation, out_v.rotation
+        )));
     }
     Ok(())
 }
 
-/// Frames a player shows (after edit lists), counted by decoding the whole video stream.
+/// MPEG-TS lands anywhere when it seeks, and decoding only starts at the next keyframe. Start
+/// this far before a frame there and pick it by its own timestamp.
+const TS_PREROLL_US: i64 = 12_000_000;
+
+/// Where the video of a joined MPEG-TS output starts. Other containers seek by output time.
+fn joined_ts_origin(
+    ffprobe_path: &Path,
+    output: &Path,
+    plan: &ExportPlan,
+    cancel: &AtomicBool,
+) -> Result<Option<i64>, ExportError> {
+    if plan.container != "ts" {
+        return Ok(None);
+    }
+    let video = probe_media_cancellable(ffprobe_path, output, cancel)
+        .map_err(|e| map_index_err(e, None))?
+        .video;
+    Ok(video.and_then(|v| {
+        let ts = media_core::MediaTimestamp::new(v.start_time?, v.time_base);
+        Some(ts.to_micros())
+    }))
+}
+
+/// The frame a joined output shows at `us`.
+fn joined_frame(
+    ffmpeg_path: &Path,
+    output: &Path,
+    us: i64,
+    ts_origin: Option<i64>,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, ExportError> {
+    let secs = crate::executor::format_us_seconds;
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
+    if let Some(origin) = ts_origin {
+        cmd.args(["-copyts", "-ss"])
+            .arg(secs(us - TS_PREROLL_US))
+            .arg("-i")
+            .arg(safe_input_arg(output))
+            .arg("-ss")
+            .arg(secs(origin + us));
+    } else {
+        cmd.arg("-ss")
+            .arg(secs(us))
+            .arg("-i")
+            .arg(safe_input_arg(output));
+    }
+    run_thumb(cmd, "joined frame", cancel)
+}
+
+/// Frames a player shows (after edit lists). The demuxer marks the packets an edit list hides, so
+/// this reads the file without decoding it.
 pub fn verify_shown_frame_count(
     ffprobe_path: &Path,
     output: &Path,
@@ -337,34 +471,14 @@ pub fn verify_shown_frame_count(
         .map_err(unwrap_verify_msg)
 }
 
-pub(crate) fn verify_shown_frame_count_cancellable(
+fn verify_shown_frame_count_cancellable(
     ffprobe_path: &Path,
     output: &Path,
     expected: usize,
     cancel: &AtomicBool,
 ) -> Result<usize, ExportError> {
-    let mut cmd = Command::new(ffprobe_path);
-    cmd.args([
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-count_frames",
-        "-show_entries",
-    ])
-    .args(["stream=nb_read_frames", "-of", "csv=p=0", "-i"])
-    .arg(safe_input_arg(output))
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-    let out = run_cmd_cancellable(&mut cmd, cancel).map_err(map_cmd_err)?;
-    let shown: usize = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .trim_end_matches(',')
-        .parse()
-        .map_err(|_| {
-            ExportError::VerificationFailed("could not count the exported frames".to_string())
-        })?;
+    let shown = count_video_packets_cancellable(ffprobe_path, output, cancel)
+        .map_err(|e| map_index_err(e, Some("could not count the exported frames")))?;
     if shown != expected {
         return Err(ExportError::VerificationFailed(format!(
             "frame count mismatch: expected {expected}, got {shown}"
@@ -373,15 +487,21 @@ pub(crate) fn verify_shown_frame_count_cancellable(
     Ok(shown)
 }
 
-/// Decode the first `frames` frames of `output`; any decoder error fails.
-fn decode_without_errors(
+/// Decode `frames` frames of `output` from `start_us`; any decoder error fails.
+pub(crate) fn decode_without_errors(
     ffmpeg_path: &Path,
     output: &Path,
+    start_us: i64,
     frames: usize,
     cancel: &AtomicBool,
 ) -> Result<(), ExportError> {
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+    cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
+    if start_us > 0 {
+        cmd.arg("-ss")
+            .arg(crate::executor::format_us_seconds(start_us));
+    }
+    cmd.arg("-i")
         .arg(safe_input_arg(output))
         .args([
             "-map",
@@ -399,6 +519,11 @@ fn decode_without_errors(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let out = run_cmd_cancellable(&mut cmd, cancel).map_err(map_cmd_err)?;
+    clean_decode(&out)
+}
+
+/// Fail on any decoder error in the log of a finished FFmpeg run.
+fn clean_decode(out: &std::process::Output) -> Result<(), ExportError> {
     let stderr = String::from_utf8_lossy(&out.stderr);
     // Decoder messages carry the codec's log prefix ("[h264 @ 0x...]").
     let decoder_error = stderr.lines().find(|l| {
@@ -413,25 +538,39 @@ fn decode_without_errors(
     Ok(())
 }
 
-/// Exported frame number `n` (presentation order, from 0).
-fn decode_output_frame_n(
+/// Decode the first `frames` frames of `output`, failing on any decoder error, and return frame 0
+/// and frame `join`.
+fn decode_head(
     ffmpeg_path: &Path,
     output: &Path,
-    n: usize,
+    join: usize,
+    frames: usize,
     cancel: &AtomicBool,
-) -> Result<Vec<u8>, ExportError> {
+) -> Result<[Vec<u8>; 2], ExportError> {
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
         .arg(safe_input_arg(output))
         .args([
+            "-filter_complex",
+            &format!(
+                "[0:v:0]split[a][b];[a]scale=16:16:flags=fast_bilinear[all];\
+                 [b]select=eq(n\\,0)+eq(n\\,{join}),scale={CMP_W}:{CMP_H}:flags=area[two]"
+            ),
             "-map",
-            "0:v:0",
-            "-vf",
-            &format!("select=eq(n\\,{n}),scale={CMP_W}:{CMP_H}:flags=area"),
+            "[all]",
+            "-frames:v",
+            &frames.to_string(),
             "-fps_mode",
             "passthrough",
+            "-f",
+            "null",
+            "-",
+            "-map",
+            "[two]",
             "-frames:v",
-            "1",
+            "2",
+            "-fps_mode",
+            "passthrough",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -442,14 +581,17 @@ fn decode_output_frame_n(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let out = run_cmd_cancellable(&mut cmd, cancel).map_err(map_cmd_err)?;
+    clean_decode(&out)?;
     let want = (CMP_W * CMP_H * 3) as usize;
-    if !out.status.success() || out.stdout.len() < want {
+    if out.stdout.len() != want * 2 {
         return Err(ExportError::VerificationFailed(format!(
-            "could not decode exported frame {n}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "could not decode exported frame {join}"
         )));
     }
-    Ok(out.stdout[..want].to_vec())
+    let copied = out.stdout[want..].to_vec();
+    let mut first = out.stdout;
+    first.truncate(want);
+    Ok([first, copied])
 }
 
 fn rgb_thumb_args() -> [String; 10] {
@@ -494,6 +636,7 @@ fn decode_source_frame(
 ) -> Result<Vec<u8>, ExportError> {
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
+    cmd.args(["-threads", threads_for(offset_us)]);
     cmd.args(crate::executor::video_seek_args(
         plan,
         source,
@@ -503,38 +646,53 @@ fn decode_source_frame(
     run_thumb(cmd, "source frame", cancel)
 }
 
-/// First exported frame, or the last one (decoding only the final seconds).
+/// A frame close to its keyframe comes no sooner with a thread per core, and these runs share the
+/// machine with the export. One deep inside its GOP does.
+fn threads_for(offset_us: i64) -> &'static str {
+    if offset_us < 300_000 { "2" } else { "0" }
+}
+
+/// First exported frame, or the last one (decoding only the end of the file).
 fn decode_output_frame(
     ffmpeg_path: &Path,
     output: &Path,
     last: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, ExportError> {
-    let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
-    if last {
-        cmd.args(["-sseof", "-3"]);
+    let command = || {
+        let mut cmd = Command::new(ffmpeg_path);
+        cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
+        cmd
+    };
+    if !last {
+        let mut cmd = command();
+        cmd.args(["-threads", "2", "-i"])
+            .arg(safe_input_arg(output));
+        return run_thumb(cmd, "first exported frame", cancel);
     }
-    cmd.arg("-i").arg(safe_input_arg(output));
-    if last {
-        // Keep every frame of the tail; keep the final frame from stdout.
+    let want = (CMP_W * CMP_H * 3) as usize;
+    let mut log = String::new();
+    // The final frame is nearly always within half a second of the end. Look further back when
+    // the last frame is held for longer or the audio runs on past it.
+    for tail in ["-0.5", "-3"] {
+        let mut cmd = command();
+        cmd.args(["-sseof", tail, "-i"]).arg(safe_input_arg(output));
+        // Keep every frame of the tail, then the final one from stdout.
         let mut args = rgb_thumb_args().to_vec();
         args.retain(|a| a != "-frames:v" && a != "1");
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let out = run_cmd_cancellable(&mut cmd, cancel).map_err(map_cmd_err)?;
-        let want = (CMP_W * CMP_H * 3) as usize;
-        if !out.status.success() || out.stdout.len() < want {
-            return Err(ExportError::VerificationFailed(format!(
-                "could not decode last exported frame: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
+        let mut out = run_cmd_cancellable(&mut cmd, cancel).map_err(map_cmd_err)?;
+        if out.status.success() && out.stdout.len() >= want {
+            return Ok(out.stdout.split_off(out.stdout.len() - want));
         }
-        return Ok(out.stdout[out.stdout.len() - want..].to_vec());
+        log = String::from_utf8_lossy(&out.stderr).trim().to_string();
     }
-    run_thumb(cmd, "first exported frame", cancel)
+    Err(ExportError::VerificationFailed(format!(
+        "could not decode last exported frame: {log}"
+    )))
 }
 
 /// Build `-read_intervals` covering every segment boundary plus the tail for long clips.
@@ -543,11 +701,13 @@ fn decoded_size_intervals(plan: &ExportPlan) -> Option<String> {
     if plan.expected_frame_count <= 300 {
         return None;
     }
-    let first_start = plan.segments.first().map(|s| s.start_us).unwrap_or(0);
     let mut intervals = vec!["%+#2".to_string()];
     let mut last_sec = 0.0_f64;
-    for seg in plan.segments.iter().skip(1) {
-        let offset_s = ((seg.start_us - first_start).max(0) as f64) / 1_000_000.0;
+    // Kept parts follow each other in the output whatever was between them in the source.
+    let mut out_us = 0;
+    for pair in plan.segments.windows(2) {
+        out_us += pair[0].end_us - pair[0].start_us;
+        let offset_s = (out_us.max(0) as f64) / 1_000_000.0;
         if offset_s > last_sec + 0.05 {
             intervals.push(format!("{offset_s:.3}%+#2"));
             last_sec = offset_s;
@@ -649,6 +809,8 @@ fn decoded_size_intervals_samples_long_clips_at_segment_boundaries() {
         probe: None,
         verify_seek_us: [(0, 0), (0, 0)],
         edit_list: None,
+        spans: Vec::new(),
+        hardware_decode: false,
     };
     assert_eq!(decoded_size_intervals(&plan), None);
     plan.expected_frame_count = 600;
@@ -684,6 +846,8 @@ fn verification_helpers_abort_immediately_when_cancelled() {
         probe: None,
         verify_seek_us: [(0, 0), (0, 0)],
         edit_list: None,
+        spans: Vec::new(),
+        hardware_decode: false,
     };
     assert!(matches!(
         verify_export_basic_cancellable(dummy, dummy, 10, 1_000_000, true, &cancel),
@@ -694,7 +858,7 @@ fn verification_helpers_abort_immediately_when_cancelled() {
         Err(ExportError::Cancelled)
     ));
     assert!(matches!(
-        verify_export_frames_cancellable(dummy, dummy, dummy, dummy, &plan, &cancel),
+        verify_output(dummy, dummy, dummy, &plan, &[], &cancel),
         Err(ExportError::Cancelled)
     ));
 }

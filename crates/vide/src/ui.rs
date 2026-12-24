@@ -4,6 +4,7 @@ mod forms;
 mod hud;
 mod menus;
 mod osd;
+mod segments;
 mod settings;
 use crate::icons;
 use crate::platform::show_in_folder;
@@ -84,6 +85,9 @@ const TRIM_IN_W: f32 = 66.0;
 const TRIM_OUT_W: f32 = 72.0;
 const TRIM_DONE_W: f32 = 48.0;
 const TRIM_EXPORT_W: f32 = 64.0;
+const TRIM_SPLIT_W: f32 = 56.0;
+/// Room for every Trim control at full size.
+const TRIM_FULL_ROW_W: f32 = 566.0;
 const TRIM_BTN_GAP: f32 = 4.0;
 const TRIM_SPEED_GAP: f32 = 10.0;
 
@@ -149,6 +153,7 @@ fn clear_timeline_scrubber_anims(ctx: &egui::Context) {
         d.remove::<f32>(Id::new("trim_view_lo_anim"));
         d.remove::<f32>(Id::new("trim_view_hi_anim"));
     });
+    segments::clear(ctx);
 }
 
 fn clear_hud_scrubber_anims(ctx: &egui::Context) {
@@ -160,6 +165,8 @@ fn clear_hud_scrubber_anims(ctx: &egui::Context) {
 
 pub struct UiOutput {
     pub pointer_over_controls: bool,
+    /// The pointer is where the bar should stay up, or come up.
+    pub keep_hud: bool,
     pub pointer_in_left_edge: bool,
     pub pointer_in_right_edge: bool,
     pub video_clicked: bool,
@@ -308,6 +315,7 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
 
     let mut out = UiOutput {
         pointer_over_controls: false,
+        keep_hud: false,
         pointer_in_left_edge: in_left_edge,
         pointer_in_right_edge: in_right_edge,
         video_clicked: false,
@@ -504,6 +512,16 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
         } else if resp.drag_started() && !out.pointer_over_controls && !state.is_fullscreen {
             out.start_window_drag = true;
         }
+    }
+
+    out.keep_hud = out.pointer_over_controls;
+    if video_active && state.settings.preferences.bar_area {
+        // The docked bar and the strip below it, so the window's bottom edge always finds it. The
+        // window buttons come up alone.
+        let zone = docked_bar(screen, state.trim_anim).expand(6.0);
+        let zone = Rect::from_min_max(zone.min, pos2(zone.max.x, screen.max.y));
+        out.keep_hud = (out.pointer_over_controls && !top_hovered)
+            || (pointer_pos.is_some_and(|p| zone.contains(p)) && !state.player.compact);
     }
 
     if !state.previews.requested {
@@ -1301,6 +1319,9 @@ fn artcraft_hover_tip(
             "trim_set_out" => "Set OUT",
             "trim_step_b" => "Previous frame",
             "trim_step_f" => "Next frame",
+            "trim_split" => "Split segment",
+            "trim_add" => "New segment",
+            "trim_delete" => "Delete file",
             "trim_export" => "Export clip",
             "trim_undo_btn" => "Undo trim",
             "trim_redo_btn" => "Redo trim",
@@ -1419,6 +1440,17 @@ fn paint_hover_tip(ctx: &egui::Context, resp: &egui::Response, hint: impl FnOnce
     painter.galley(rect.min + pad, galley, with_alpha(INK_PRIMARY, a));
 }
 
+/// Where the bar rests once fully shown.
+fn docked_bar(screen: Rect, trim_anim: f32) -> Rect {
+    let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
+    let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
+    let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * trim_anim;
+    Rect::from_min_size(
+        pos2(screen.center().x - bar_w * 0.5, screen.max.y - bar_h - S_LG),
+        vec2(bar_w, bar_h),
+    )
+}
+
 /// Dynamic-width ArtCraft bottom control bar: smoothly morphs height & cross-fades between Playback and Trim.
 fn draw_bottom_bar(
     ctx: &egui::Context,
@@ -1428,22 +1460,13 @@ fn draw_bottom_bar(
 ) -> bool {
     let alpha = state.hud_alpha * (1.0 - state.pip_alpha * 1.6).clamp(0.0, 1.0);
     let trim_anim = state.trim_anim;
-    let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
-    let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
-    let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * trim_anim;
-    let bottom_margin = S_LG;
 
     // Same 8px travel as the previous/next arrows, aimed down as the bar fades.
     // Hover uses the docked rect so the sliding bar cannot catch the cursor in
     // the bottom margin and bounce back up.
     let slide = (1.0 - alpha) * 8.0;
-    let rest_rect = Rect::from_min_size(
-        pos2(
-            screen.center().x - bar_w * 0.5,
-            screen.max.y - bar_h - bottom_margin,
-        ),
-        vec2(bar_w, bar_h),
-    );
+    let rest_rect = docked_bar(screen, trim_anim);
+    let bar_w = rest_rect.width();
     let bar_rect = rest_rect.translate(vec2(0.0, slide));
     let is_hovered = !state.save_sheet_open
         && !state.settings_open
@@ -1672,7 +1695,12 @@ fn playback_row3_layout(
 struct TrimRow3Layout {
     in_w: f32,
     out_w: f32,
-    in_out_gap: f32,
+    /// IN and OUT without "SET".
+    short_marks: bool,
+    split: Rect,
+    /// Leaves first when space runs out; the timeline and the list also add segments.
+    add: Option<Rect>,
+    delete: Rect,
     transport_cx: f32,
     step_dx: f32,
     speed_x: f32,
@@ -1680,25 +1708,45 @@ struct TrimRow3Layout {
     export_w: f32,
 }
 
-/// Responsive layout for Trim bar row 3: keeps exact full dimensions at `inner_w >= 460 px`,
-/// and smoothly compacts button widths + clamps transport center so nothing overlaps at 480 px.
-fn trim_row3_layout(inner_x0: f32, inner_x1: f32) -> TrimRow3Layout {
+/// Responsive layout for Trim bar row 3: exact full dimensions at `inner_w >= 566 px`, then an
+/// icon for SPLIT, then shorter marks, so nothing overlaps in a 480 px window. `y` is its top.
+fn trim_row3_layout(inner_x0: f32, inner_x1: f32, y: f32) -> TrimRow3Layout {
     let inner_w = (inner_x1 - inner_x0).max(0.0);
-    let t = ((inner_w - 410.0) / 50.0).clamp(0.0, 1.0);
+    let split_label = inner_w >= TRIM_FULL_ROW_W;
+    let short_marks = inner_w < TRIM_FULL_ROW_W - TRIM_SPLIT_W + H_BAR_BTN;
+    let with_add = inner_w >= 444.0;
+    // Everything that can give way does so at one pace, from the narrowest row that has all.
+    let t = if short_marks {
+        ((inner_w - 444.0) / 60.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let lerp = |a: f32, b: f32| a + (b - a) * t;
 
-    let in_w = lerp(56.0, TRIM_IN_W);
-    let out_w = lerp(62.0, TRIM_OUT_W);
-    let in_out_gap = TRIM_BTN_GAP;
+    let (in_w, out_w) = if short_marks {
+        (lerp(36.0, 46.0), lerp(42.0, 52.0))
+    } else {
+        (TRIM_IN_W, TRIM_OUT_W)
+    };
     let done_w = lerp(44.0, TRIM_DONE_W);
     let export_w = lerp(56.0, TRIM_EXPORT_W);
-    let speed_gap = lerp(6.0, TRIM_SPEED_GAP);
-    let step_dx = lerp(34.0, 39.0);
+    let group_gap = lerp(6.0, TRIM_SPEED_GAP);
+    let step_dx = lerp(33.0, 39.0);
 
-    let speed_x = inner_x1 - (export_w + TRIM_BTN_GAP + done_w + speed_gap + SPEED_BADGE_W);
-    let left_end = inner_x0 + in_w + in_out_gap + out_w;
+    let mut x = inner_x0 + in_w + TRIM_BTN_GAP + out_w + group_gap;
+    let mut slot = |w: f32| {
+        let r = Rect::from_min_size(pos2(x, y), vec2(w, H_BAR_BTN));
+        x += w + TRIM_BTN_GAP;
+        r
+    };
+    let split = slot(if split_label { TRIM_SPLIT_W } else { H_BAR_BTN });
+    let add = with_add.then(|| slot(H_BAR_BTN));
+    let delete = slot(H_BAR_BTN);
+
+    let speed_x = inner_x1 - (export_w + TRIM_BTN_GAP + done_w + group_gap + SPEED_BADGE_W);
+    let left_end = delete.max.x;
     let half = step_dx + H_BAR_BTN * 0.5;
-    let gap = 8.0_f32;
+    let gap = lerp(6.0, 8.0);
     let min_cx = left_end + gap + half;
     let max_cx = speed_x - gap - half;
     let transport_cx = if min_cx <= max_cx {
@@ -1710,7 +1758,10 @@ fn trim_row3_layout(inner_x0: f32, inner_x1: f32) -> TrimRow3Layout {
     TrimRow3Layout {
         in_w,
         out_w,
-        in_out_gap,
+        short_marks,
+        split,
+        add,
+        delete,
         transport_cx,
         step_dx,
         speed_x,
@@ -1721,7 +1772,7 @@ fn trim_row3_layout(inner_x0: f32, inner_x1: f32) -> TrimRow3Layout {
 
 /// EXPORT, DONE, hairline, then the same badge, packed from the trim bar's right edge.
 fn trim_speed_badge_x(inner_x0: f32, inner_x1: f32) -> f32 {
-    trim_row3_layout(inner_x0, inner_x1).speed_x
+    trim_row3_layout(inner_x0, inner_x1, 0.0).speed_x
 }
 
 fn draw_speed_badge(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: f32) {
@@ -2763,6 +2814,27 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
 }
 
 /// ArtCraft FilmCraft-inspired inline Trim bar with precision ruler ticks & inverted white Export CTA.
+/// The segment's length in seconds and frames, and what all of them add up to.
+fn duration_tip(state: &AppState) -> String {
+    let line = |frames: usize, us: i64| {
+        format!(
+            "{:.2} S, {frames} FRAME{}",
+            us as f64 / 1e6,
+            if frames == 1 { "" } else { "S" }
+        )
+    };
+    let own = state
+        .build_trim_selection()
+        .map(|s| line(s.frame_count(), s.duration_us()))
+        .unwrap_or_default();
+    if state.cuts.several() {
+        let (frames, us, _) = state.export_totals();
+        format!("{own}  ·  TOTAL {}", line(frames, us))
+    } else {
+        own
+    }
+}
+
 fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rect) {
     let painter = ui.painter().clone();
     let pad_x = 18.0;
@@ -2782,30 +2854,20 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
             .exclusive_end(state.trim_out_idx)
             .map(|t| t.to_micros() - origin)
             .unwrap_or(out_us);
-        let dur_s = (excl_us - in_us).max(0) as f64 / 1_000_000.0;
         (
             format_micros_hms_ms(in_us),
             format_micros_hms_ms(out_us),
-            if state.trim_in_idx == state.trim_out_idx {
-                "1 FRAME".into()
-            } else {
-                format!("{dur_s:.2}S")
-            },
+            format_micros_hms_ms((excl_us - in_us).max(0)),
         )
     } else if let Some((in_s, out_s)) = state.trim_bounds_secs() {
-        let dur_s = (out_s - in_s).max(0.0);
         (
             format_micros_hms_ms((in_s * 1_000_000.0).round() as i64),
             format_micros_hms_ms((out_s * 1_000_000.0).round() as i64),
-            format!("{dur_s:.2}S"),
+            format_micros_hms_ms(((out_s - in_s).max(0.0) * 1_000_000.0).round() as i64),
         )
     } else if state.snapshot.duration_secs > 0.05 {
-        let dur_s = state.snapshot.duration_secs;
-        (
-            format_micros_hms_ms(0),
-            format_micros_hms_ms((dur_s * 1_000_000.0).round() as i64),
-            format!("{dur_s:.2}S"),
-        )
+        let end = format_micros_hms_ms((state.snapshot.duration_secs * 1_000_000.0).round() as i64);
+        (format_micros_hms_ms(0), end.clone(), end)
     } else {
         ("—".into(), "—".into(), "—".into())
     };
@@ -2840,7 +2902,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     .enumerate()
     {
         if spec_x >= specs_right
-            || (i == 2 && (specs_right - spec_x < 110. || state.cuts.error.is_some()))
+            || (i == 2 && (specs_right - spec_x < 126. || state.cuts.error.is_some()))
         {
             break;
         }
@@ -2861,6 +2923,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
             && state.trim_handles_placed()
             && !state.save_sheet_open)
             .then_some(i);
+        let x0 = spec_x;
         spec_x += trim_spec(
             ui,
             state,
@@ -2869,6 +2932,13 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
             value,
             field,
         );
+        if i == 2 && state.trim_handles_placed() {
+            let hit = Rect::from_min_max(pos2(x0, row1.top()), pos2(spec_x, row1.bottom()));
+            let resp = ui.interact(hit, Id::new("trim_dur"), Sense::hover());
+            if resp.hovered() {
+                resp.artcraft_tip(duration_tip(state));
+            }
+        }
     }
 
     if !indexing && let Some(err) = &state.cuts.error {
@@ -2922,14 +2992,14 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     let ctx = ui.ctx().clone();
     let row3 = Rect::from_min_size(pos2(inner_x0, row2.max.y + 10.0), vec2(inner_w, H_BAR_BTN));
     let cy = row3.center().y;
-    let layout = trim_row3_layout(inner_x0, inner_x1);
+    let layout = trim_row3_layout(inner_x0, inner_x1, row3.min.y);
     let cx = layout.transport_cx;
     let marks_ready = state.current_index.is_some();
     let is_playing = state.snapshot.state == PlaybackState::Playing;
 
     let in_rect = Rect::from_min_size(row3.min, vec2(layout.in_w, H_BAR_BTN));
     let out_rect = Rect::from_min_size(
-        pos2(in_rect.max.x + layout.in_out_gap, row3.min.y),
+        pos2(in_rect.max.x + TRIM_BTN_GAP, row3.min.y),
         vec2(layout.out_w, H_BAR_BTN),
     );
     let play_rect = Rect::from_center_size(pos2(cx, cy), vec2(34.0, H_BAR_BTN));
@@ -2950,15 +3020,68 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         vec2(SPEED_BADGE_W, H_BAR_BTN),
     );
 
-    let in_resp = artcraft_secondary_btn_at(ui, in_rect, "trim_set_in", "SET IN", marks_ready);
+    let (in_label, out_label) = if layout.short_marks {
+        ("IN", "OUT")
+    } else {
+        ("SET IN", "SET OUT")
+    };
+    let in_resp = artcraft_secondary_btn_at(ui, in_rect, "trim_set_in", in_label, marks_ready);
     artcraft_hover_tip(state, &ctx, &in_resp, "trim_set_in", "SET TRIM START");
     if in_resp.clicked() {
         state.set_trim_in_to_current();
     }
-    let out_resp = artcraft_secondary_btn_at(ui, out_rect, "trim_set_out", "SET OUT", marks_ready);
+    let out_resp = artcraft_secondary_btn_at(ui, out_rect, "trim_set_out", out_label, marks_ready);
     artcraft_hover_tip(state, &ctx, &out_resp, "trim_set_out", "SET TRIM END");
     if out_resp.clicked() {
         state.set_trim_out_to_current();
+    }
+
+    // Segment tools, behind the same hairline as the group on the right.
+    let group_x = ((out_rect.max.x + layout.split.min.x) * 0.5).round() + 0.5;
+    painter.line_segment(
+        [pos2(group_x, cy - 7.0), pos2(group_x, cy + 7.0)],
+        Stroke::new(1.0_f32, LINE_SOLID),
+    );
+    let can_split = marks_ready && state.can_split();
+    let split = if layout.split.width() > H_BAR_BTN {
+        artcraft_secondary_btn_at(ui, layout.split, "trim_split", "SPLIT", can_split)
+    } else {
+        artcraft_secondary_icon_btn_at(ui, layout.split, "trim_split", can_split, |p, r, fg| {
+            icons::paint_split(p, r.center(), fg)
+        })
+    };
+    artcraft_hover_tip(state, &ctx, &split, "trim_split", "SPLIT AT THE PLAYHEAD");
+    if split.clicked() {
+        state.split_segment();
+    }
+    if let Some(rect) = layout.add {
+        let can_add = marks_ready && state.next_gap().is_some();
+        let add = artcraft_secondary_icon_btn_at(ui, rect, "trim_add", can_add, |p, r, fg| {
+            icons::paint_plus(p, r.center(), fg)
+        });
+        let tip = if can_add {
+            "NEW SEGMENT"
+        } else {
+            "NEW SEGMENT: TRIM FIRST, THEN ADD FROM WHAT IS LEFT"
+        };
+        artcraft_hover_tip(state, &ctx, &add, "trim_add", tip);
+        if add.clicked() {
+            state.fill_next_gap();
+        }
+    }
+    let can_delete = marks_ready && state.can_remove_segment();
+    let delete =
+        artcraft_secondary_icon_btn_at(ui, layout.delete, "trim_delete", can_delete, |p, r, fg| {
+            icons::paint_trash(p, r.center(), 15.0, fg)
+        });
+    let tip = if can_delete {
+        "DELETE SELECTED SEGMENT"
+    } else {
+        "DELETE SEGMENT: NEEDS TWO OR MORE"
+    };
+    artcraft_hover_tip(state, &ctx, &delete, "trim_delete", tip);
+    if delete.clicked() {
+        state.remove_segment(state.cuts.active);
     }
 
     let back_resp = flat_icon_btn(ui, back_rect, "trim_step_b", 1.0, false, |p, c, col| {
@@ -3153,6 +3276,42 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         )
         .on_hover_cursor(CursorIcon::ResizeHorizontal);
 
+    // The segment or removed footage under the pointer. A gap offers its `+` above the track.
+    let pointed = ctx
+        .input(|i| i.pointer.hover_pos())
+        .filter(|p| {
+            track_rect.contains(*p)
+                && ctx.layer_id_at(*p) == Some(ui.layer_id())
+                && !in_resp.hovered()
+                && !out_resp.hovered()
+                && !state.dragging_trim_handle
+                && state.trim_handles_placed()
+        })
+        .map(|p| {
+            let f = ((p.x - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
+            ((view_start + f * span).round() as usize).min(total_frames.saturating_sub(1))
+        });
+    let mut hover = segments::Hover::default();
+    let mut add_resp = None;
+    if let Some(frame) = pointed {
+        hover.segment = state.cuts.segment_at(frame).map(|s| s.id);
+        hover.gap = state
+            .cuts
+            .gaps(total_frames)
+            .into_iter()
+            .map(|(a, b)| [a, b])
+            .find(|g| hover.segment.is_none() && (g[0]..=g[1]).contains(&frame));
+        if let Some(rect) = hover
+            .gap
+            .and_then(|gap| segments::plate_rect(track_rect, gap, project))
+        {
+            add_resp = Some(
+                ui.interact(rect, Id::new("trim_add_segment"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand),
+            );
+        }
+    }
+
     let handle_claimed = in_resp.drag_started()
         || in_resp.dragged()
         || in_resp.drag_stopped()
@@ -3272,14 +3431,19 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     let seek_trim_at = |state: &mut AppState, px: f32, is_drag: bool| {
         let f = ((px - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
         if total_frames > 0 {
-            // Clamp strictly inside [trim_in_idx, trim_out_idx] so clicking left/right of trim snaps to IN/OUT!
-            let raw_idx = (view_start + f * span).round() as usize;
-            let (lo, hi) = if state.trim_handles_placed() {
-                (state.trim_in_idx, state.trim_out_idx)
-            } else {
-                (0, total_frames.saturating_sub(1))
-            };
-            let idx = raw_idx.clamp(lo, hi);
+            // Only kept footage plays: a click in a segment picks it, one in removed footage
+            // snaps to the nearest edge.
+            let raw_idx = ((view_start + f * span).round() as usize).min(total_frames - 1);
+            let mut idx = raw_idx;
+            if state.trim_handles_placed()
+                && let Some((id, frame)) = state.cuts.nearest(raw_idx)
+            {
+                idx = frame;
+                if !is_drag && id != state.cuts.active {
+                    state.activate(id);
+                    state.recompute_export_plan();
+                }
+            }
             if is_drag {
                 state.seek_to_frame(idx, SeekMode::Keyframe);
             } else if let Some(secs) = state
@@ -3327,6 +3491,15 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             if state.dragging_trim_handle {
                 let target = state.scrub_preview_secs;
                 state.end_scrub(Some(target));
+                // Scrubbing may have crossed into another segment.
+                if let Some((id, _)) = state
+                    .playhead_frame()
+                    .and_then(|frame| state.cuts.nearest(frame))
+                    && id != state.cuts.active
+                {
+                    state.activate(id);
+                    state.recompute_export_plan();
+                }
             }
         } else if track_resp.clicked()
             && let Some(p) = track_resp.interact_pointer_pos()
@@ -3404,8 +3577,8 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     let disp_in_f = raw_disp_in_f.clamp(0.0, 1.0);
     let disp_out_f = raw_disp_out_f.clamp(disp_in_f, 1.0);
 
-    let in_x = track_rect.min.x + track_rect.width() * disp_in_f;
-    let out_x = track_rect.min.x + track_rect.width() * disp_out_f;
+    let looks = segments::Looks::update(&ctx, state, Some(hover));
+    let half_frame = 0.5 / max_idx;
 
     if !state.previews.peaks.is_empty() {
         let bins = &state.previews.peaks;
@@ -3420,7 +3593,10 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
                     pos2(x, track_rect.center().y - h),
                     pos2(x, track_rect.center().y + h),
                 ],
-                Stroke::new(1.0_f32, INK_MUTED),
+                Stroke::new(
+                    1.0_f32,
+                    with_alpha(INK_MUTED, looks.wave(fraction, half_frame)),
+                ),
             );
         }
     }
@@ -3503,47 +3679,24 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             }
         }
     }
-    // Subtle muted top-edge brackets for Saved Ranges so users see all saved cuts spatially.
-    if total_frames > 1 && !state.cuts.ranges.is_empty() {
-        for &(_, ra, rb) in &state.cuts.ranges {
-            let fa = project(ra).clamp(0.0, 1.0);
-            let fb = project(rb).clamp(0.0, 1.0);
-            if fb <= 0.0 || fa >= 1.0 {
-                continue;
-            }
-            let x0 = track_rect.min.x + track_rect.width() * fa;
-            let x1 = (track_rect.min.x + track_rect.width() * fb).max(x0 + 2.0);
-            painter.rect_filled(
-                Rect::from_min_max(
-                    pos2(x0, track_rect.min.y + 1.0),
-                    pos2(x1, track_rect.min.y + 3.0),
-                ),
-                0.0,
-                with_alpha(INK_MUTED, 0.72),
+    // Kept footage in the violet of the app icon, the active segment brightest. Until the index
+    // arrives, the whole clip.
+    if looks.list.is_empty() {
+        painter.rect_filled(track_rect, 0.0, with_alpha(ACCENT, 0.30));
+        for y in [track_rect.min.y + 1.0, track_rect.max.y - 1.0] {
+            painter.line_segment(
+                [pos2(track_rect.min.x, y), pos2(track_rect.max.x, y)],
+                Stroke::new(2.0_f32, ACCENT),
             );
         }
-    }
-
-    // Purple selection, the same violet as the app icon.
-    if raw_disp_out_f > 0.0 && raw_disp_in_f < 1.0 {
-        let sel_rect = Rect::from_min_max(
-            pos2(in_x, track_rect.min.y),
-            pos2(out_x.max(in_x + 2.0), track_rect.max.y),
-        );
-        painter.rect_filled(sel_rect, 0.0, with_alpha(ACCENT, 0.30));
-        painter.line_segment(
-            [
-                pos2(in_x, track_rect.min.y + 1.0),
-                pos2(out_x, track_rect.min.y + 1.0),
-            ],
-            Stroke::new(2.0_f32, ACCENT),
-        );
-        painter.line_segment(
-            [
-                pos2(in_x, track_rect.max.y - 1.0),
-                pos2(out_x, track_rect.max.y - 1.0),
-            ],
-            Stroke::new(2.0_f32, ACCENT),
+    } else {
+        segments::paint(
+            painter,
+            track_rect,
+            &looks,
+            half_frame,
+            handle_w,
+            project_norm,
         );
     }
 
@@ -3598,7 +3751,10 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         pos2(in_cx, track_rect.center().y),
         vec2(handle_w, track_rect.height()),
     );
-    let in_active = in_resp.hovered() || in_resp.dragged();
+    // A handle gliding past the pointer to another segment is not being pointed at.
+    let settled =
+        |shown: f32, to: f32| (shown - to).abs() * max_idx / span * track_rect.width() < handle_w;
+    let in_active = in_resp.dragged() || in_resp.hovered() && settled(disp_in_norm, in_norm);
     let in_ht =
         ease_hover(ctx.animate_bool_with_time(Id::new("trim_in_ht"), in_active, HOVER_ANIM_SECS));
     let in_tip_show = in_active && !state.save_sheet_open && !out_resp.hovered();
@@ -3643,7 +3799,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         pos2(out_cx, track_rect.center().y),
         vec2(handle_w, track_rect.height()),
     );
-    let out_active = out_resp.hovered() || out_resp.dragged();
+    let out_active = out_resp.dragged() || out_resp.hovered() && settled(disp_out_norm, out_norm);
     let out_ht =
         ease_hover(ctx.animate_bool_with_time(Id::new("trim_out_ht"), out_active, HOVER_ANIM_SECS));
     let out_tip_show = out_active && !state.save_sheet_open && !in_resp.hovered();
@@ -3683,18 +3839,28 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             );
         }
     }
+    segments::add_plates(ui, state, track_rect, &looks, add_resp.as_ref(), project);
     if track_resp.hovered()
         && !in_resp.hovered()
         && !out_resp.hovered()
         && !state.dragging_trim_handle
+        && add_resp.as_ref().is_none_or(|r| !r.hovered())
     {
         artcraft_hover_tip(
             state,
             &ctx,
             &track_resp,
             "trim_track_help",
-            "DRAG HANDLES TO TRIM  ·  CTRL+SCROLL TO ZOOM  ·  SHIFT+SCROLL TO PAN",
+            if state.cuts.several() {
+                "CLICK A SEGMENT TO EDIT IT  ·  CTRL+SCROLL TO ZOOM  ·  SHIFT+SCROLL TO PAN"
+            } else {
+                "DRAG HANDLES TO TRIM  ·  CTRL+SCROLL TO ZOOM  ·  SHIFT+SCROLL TO PAN"
+            },
         );
+    }
+    // A name left open when the list goes away is kept.
+    if state.cuts.renaming.is_some() && state.active_popover != ActivePopover::Segments {
+        state.finish_segment_name();
     }
 }
 
@@ -3735,7 +3901,7 @@ fn draw_active_popover(
                 448.
             }
         }
-        ActivePopover::Folder | ActivePopover::Queue | ActivePopover::Ranges => 360.,
+        ActivePopover::Folder | ActivePopover::Queue | ActivePopover::Segments => 360.,
         _ => 324.,
     };
     let pop_w = f32::min(pop_w, screen.width() - 2. * POPOVER_SCREEN_MARGIN - 30.);
@@ -3800,7 +3966,7 @@ fn draw_active_popover(
             // outside all content borders without resizing menus or inner controls!
             // Popovers starting with a bordered `page_header` get exact 14px top margin;
             // popovers starting with a text `draw_section_header` get 12px (+2px cap inset = 14px).
-            let starts_with_box = pop_kind == ActivePopover::Ranges
+            let starts_with_box = pop_kind == ActivePopover::Segments
                 || (state.trim_mode
                     && matches!(pop_kind, ActivePopover::Quick | ActivePopover::Queue));
             let frame = egui::Frame::NONE
@@ -4293,18 +4459,40 @@ fn danger_btn_at(ui: &mut egui::Ui, rect: Rect, id_salt: &str, label: &str) -> e
 }
 
 /// Native / GIF export sheet. Body height is fixed so switching modes does not jump.
+fn export_title(state: &AppState) -> String {
+    match state.cuts.included().count() {
+        0 | 1 => "EXPORT CLIP".into(),
+        n => format!("EXPORT {n} SEGMENTS"),
+    }
+}
+
 fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
     ui.set_width(sheet_w);
     // Editorial Header
     draw_section_header(ui, 1, "EXPORT", None, sheet_w);
     ui.add_space(S_XS);
-    ui.label(
-        egui::RichText::new("EXPORT CLIP")
-            .size(T_SHEET_TITLE)
-            .family(FontFamily::Monospace)
-            .strong()
-            .color(INK_STRONG),
-    );
+    let several = state.cuts.included().count() > 1;
+    let title = egui::RichText::new(export_title(state))
+        .size(T_SHEET_TITLE)
+        .family(FontFamily::Monospace)
+        .strong()
+        .color(INK_STRONG);
+    if several {
+        // One file or many belongs to the title, and keeps the sheet inside a 540 px window.
+        let (row, _) = ui.allocate_exact_size(vec2(sheet_w, H_FORM_ROW), Sense::hover());
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| ui.label(title),
+        );
+        let strip = Rect::from_min_max(pos2(row.max.x - 236.0, row.min.y), row.max);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip), |ui| {
+            segments::join_strip(ui, state, "export_join_seg")
+        });
+    } else {
+        ui.label(title);
+    }
 
     ui.add_space(S_MD);
 
@@ -4321,10 +4509,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
         );
 
         let cols = [
-            (
-                "DURATION",
-                format!("{:.2}S", plan.expected_duration_us as f64 / 1_000_000.0),
-            ),
+            ("DURATION", format_micros_hms_ms(plan.expected_duration_us)),
             ("FRAMES", format!("{}", plan.expected_frame_count)),
             match state.export_requested_mode {
                 RequestedExportMode::Custom(c) if c.limit().is_some() => (
@@ -4332,7 +4517,13 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                     if c.target_kb == 0 {
                         "—".into()
                     } else {
-                        format!("≤ {} MB", c.target_kb as f64 / 1000.)
+                        let each = if state.settings.quick.join || state.cuts.included().count() < 2
+                        {
+                            ""
+                        } else {
+                            " EACH"
+                        };
+                        format!("≤ {} MB{each}", c.target_kb as f64 / 1000.)
                     },
                 ),
                 _ => ("EST. SIZE", plan.formatted_estimated_size().to_uppercase()),
@@ -4434,6 +4625,9 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                             {
                                 format!("OPUS {}", NATIVE_AUDIO_BITRATE.to_uppercase())
                             }
+                            Some(StreamAction::Reencode { .. }) => {
+                                format!("AAC {}", NATIVE_AUDIO_BITRATE.to_uppercase())
+                            }
                             _ => "NONE".to_string(),
                         },
                         None => "NONE".to_string(),
@@ -4457,7 +4651,11 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                     // 4×45 = 180px without snap; 4×36 + 8 + 28 = 180px with snap!
                     let snap = state
                         .snap_suggestion()
-                        .filter(|(marks, _, _)| *marks != state.marks());
+                        .filter(|(marks, _, _)| *marks != state.marks())
+                        // Moving one segment does not make a joined clip lossless.
+                        .filter(|_| {
+                            !state.settings.quick.join || state.cuts.included().count() < 2
+                        });
                     let table_row_h = if snap.is_some() { 36. } else { 45. };
                     let table_top = ui.cursor().min;
                     draw_artcraft_spec_table(ui, sheet_w, table_row_h, &rows);
@@ -4490,10 +4688,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                 if state.export_running {
                     ui.disable()
                 }
-                let dur = state
-                    .cached_plan
-                    .as_ref()
-                    .map_or(0, |p| p.expected_duration_us);
+                let dur = state.longest_export_us();
                 if forms::quality(
                     ui,
                     sheet_w,
@@ -4731,6 +4926,11 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     } else {
         0.0
     };
+    let title_h = if state.cuts.included().count() > 1 {
+        H_FORM_ROW
+    } else {
+        title_h
+    };
     let err_h = if state.sheet_error.is_some() {
         6.0 + err_line_h
     } else {
@@ -4880,11 +5080,11 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                         } else {
                             let valid = interactive
                                 && !state.export_output_path.as_os_str().is_empty()
-                                && state.cached_plan.as_ref().is_some_and(|p| {
+                                && state.cached_plan.as_ref().is_some_and(|_| {
                                     match state.export_requested_mode {
                                         RequestedExportMode::Custom(c) => forms::custom_error(
                                             c,
-                                            p.expected_duration_us,
+                                            state.longest_export_us(),
                                             state.current_probe.as_ref(),
                                         )
                                         .is_none(),
@@ -5728,6 +5928,19 @@ fn artcraft_select_row_h(
     width: f32,
     height: f32,
 ) -> egui::Response {
+    artcraft_detail_row_h(ui, id_salt, label, "", selected, width, height)
+}
+
+/// A select row with a quieter value at its right end.
+fn artcraft_detail_row_h(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    detail: &str,
+    selected: bool,
+    width: f32,
+    height: f32,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if resp.gained_focus() && !resp.is_pointer_button_down_on() {
@@ -5765,7 +5978,22 @@ fn artcraft_select_row_h(
     } else {
         lerp_color(INK_PRIMARY, INVERT_FG, ht)
     };
-    let max_text_w = (rect.width() - 20.0).max(1.0);
+    let mut max_text_w = (rect.width() - 20.0).max(1.0);
+    if !detail.is_empty() {
+        let ink = if selected {
+            INVERT_FG
+        } else {
+            lerp_color(INK_MUTED, INVERT_FG, ht)
+        };
+        let shown = painter.text(
+            rect.right_center() - vec2(10.0, 0.0),
+            Align2::RIGHT_CENTER,
+            detail,
+            mono(T_LABEL),
+            ink,
+        );
+        max_text_w = (max_text_w - shown.width() - 10.0).max(1.0);
+    }
     let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_CONTROL), fg);
     job.wrap.max_width = max_text_w;
     job.wrap.max_rows = 1;
@@ -5935,7 +6163,7 @@ fn flat_icon_btn(
 }
 
 #[cfg(test)]
-mod landing_tests {
+pub(crate) mod landing_tests {
     use super::*;
 
     #[test]
@@ -6313,7 +6541,7 @@ mod landing_tests {
         state.hud_alpha = 1.;
         state.popover_alpha = 1.;
         use ActivePopover::*;
-        for kind in [Quick, Tracks, Cuts, Frame, Position, Queue, Ranges] {
+        for kind in [Quick, Tracks, Cuts, Frame, Position, Queue, Segments] {
             state.active_popover = kind;
             state.rendered_popover = kind;
             state.player.trigger_rect = std::option::Option::None;
@@ -6931,7 +7159,7 @@ mod landing_tests {
         assert_eq!(state.snapshot.volume, 0.0);
     }
 
-    fn trim_test_state() -> AppState {
+    pub(crate) fn trim_test_state() -> AppState {
         let mut state = AppState::for_ui_test();
         let tb = media_core::Rational::new(1, 30).unwrap();
         let entries = (0..300)
@@ -7077,8 +7305,9 @@ mod landing_tests {
         assert_eq!(s.marks(), (15, 150));
         s.undo_trim(true);
         assert_eq!(s.marks(), (150, 150));
-        s.cuts.name = "one frame".into();
-        s.add_range();
+        s.cuts.renaming = Some((s.cuts.active, " one frame ".into()));
+        s.finish_segment_name();
+        assert_eq!(s.cuts.label(0), "one frame");
         s.toggle_trim_mode();
         s.set_ab();
         s.toggle_trim_mode();
@@ -7086,9 +7315,9 @@ mod landing_tests {
         s.reset_trim_bounds();
         s.recompute_export_plan();
         assert_eq!(s.marks(), (0, 299));
-        assert_eq!(s.cuts.ranges[0], ("one frame".into(), 150, 150));
         s.undo_trim(false);
         assert_eq!(s.marks(), (150, 150));
+        assert_eq!(s.cuts.label(0), "one frame");
     }
 
     #[test]
@@ -7544,7 +7773,7 @@ mod landing_tests {
 
     #[test]
     fn transport_controls_never_overlap_at_minimum_window_width() {
-        for win_w in [480.0_f32, 520.0, 640.0, 1280.0] {
+        for win_w in (480..=1280).step_by(4).map(|w| w as f32) {
             let margin_x = (win_w * 0.035).clamp(14.0, 48.0);
             let bar_w = (win_w - margin_x * 2.0).clamp(360.0, 1440.0);
             let inner_x0 = 18.0;
@@ -7565,9 +7794,16 @@ mod landing_tests {
                 "playback center/right overlap at {win_w}px: fwd={fwd_max_x}, spd={spd_min_x}"
             );
 
-            // Trim bar: SET OUT < prev frame, next frame < speed badge.
-            let trim = trim_row3_layout(inner_x0, inner_x1);
-            let out_max_x = inner_x0 + trim.in_w + trim.in_out_gap + trim.out_w;
+            // Trim bar: SET OUT < SPLIT < DELETE < prev frame, next frame < speed badge.
+            let trim = trim_row3_layout(inner_x0, inner_x1, 0.0);
+            let marks_max_x = inner_x0 + trim.in_w + TRIM_BTN_GAP + trim.out_w;
+            assert!(marks_max_x + 5.0 <= trim.split.min.x, "{win_w}px");
+            assert!(trim.split.max.x + 4.0 <= trim.delete.min.x, "{win_w}px");
+            if let Some(add) = trim.add {
+                assert!(trim.split.max.x + 4.0 <= add.min.x, "{win_w}px");
+                assert!(add.max.x + 4.0 <= trim.delete.min.x, "{win_w}px");
+            }
+            let out_max_x = trim.delete.max.x;
             let t_back_min = trim.transport_cx - trim.step_dx - H_BAR_BTN * 0.5;
             let t_fwd_max = trim.transport_cx + trim.step_dx + H_BAR_BTN * 0.5;
             assert!(
@@ -7925,8 +8161,7 @@ mod landing_tests {
         apply_artcraft_theme(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let mut s = trim_test_state();
-        s.trim_in_idx = 20;
-        s.trim_out_idx = 80;
+        s.set_marks((20, 80));
         let mut t = 0.0_f64;
         let mut run = |s: &mut AppState, events: Vec<egui::Event>| {
             t += 0.05;
@@ -8148,18 +8383,24 @@ mod landing_tests {
         let out = run(&mut s, screen);
         assert_no_missing_glyphs(&out.shapes, "Cuts popover");
 
-        s.active_popover = ActivePopover::Ranges;
-        s.rendered_popover = ActivePopover::Ranges;
-        s.cuts.ranges = vec![("Clip A".into(), 20, 80)];
-        s.cuts.checked = vec![true];
+        s.active_popover = ActivePopover::Segments;
+        s.rendered_popover = ActivePopover::Segments;
+        s.set_marks((20, 80));
+        s.fill_next_gap();
         let _ = run(&mut s, screen);
         let _ = run(&mut s, screen);
         let r_chk = ctx
-            .read_response(Id::new(("sec_btn", "check-0")))
+            .read_response(Id::new((
+                "sec_btn",
+                format!("segment-on-{}", s.cuts.segments[0].id).as_str(),
+            )))
             .unwrap()
             .rect;
         let r_rem = ctx
-            .read_response(Id::new(("sec_btn", "remove-0")))
+            .read_response(Id::new((
+                "sec_btn",
+                format!("segment-delete-{}", s.cuts.segments[0].id).as_str(),
+            )))
             .unwrap()
             .rect;
         assert!((r_chk.height() - 28.0).abs() < 0.5 && (r_rem.height() - 28.0).abs() < 0.5);
@@ -8260,7 +8501,9 @@ mod landing_tests {
 
         // 4b. Export Clip progress bar smoothly expands modal height instead of snapping on Frame 1.
         s.export_running = true;
-        let mut prog_heights = Vec::new();
+        // Two segments leave the sheet close to this window's height, so count from its idle one.
+        let idle = ctx.memory(|m| m.area_rect(Id::new("export_sheet_modal")));
+        let mut prog_heights = vec![idle.unwrap().height()];
         for _ in 0..6 {
             let _ = run(&mut s, screen);
             if let Some(mr) = ctx.memory(|m| m.area_rect(Id::new("export_sheet_modal"))) {

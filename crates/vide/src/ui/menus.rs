@@ -477,7 +477,7 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
             }
         }
         Cuts => cuts(ui, s, w),
-        Ranges => ranges(ui, s, w),
+        Segments => segments::list(ui, s, w),
         Queue => queue(ui, s, w),
         _ => {}
     }
@@ -531,8 +531,8 @@ fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     ui.add_space(14.0);
     draw_section_header(ui, 2, "SELECTION", None, w);
     ui.add_space(10.0);
-    if button(ui, "SAVED RANGES", w) {
-        s.menu(ActivePopover::Ranges)
+    if button(ui, "SEGMENTS", w) {
+        s.menu(ActivePopover::Segments)
     }
     ui.add_space(S_XS);
     let (ur, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
@@ -591,133 +591,6 @@ fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     ui.add_space(10.0);
     if button(ui, "SETTINGS", w) {
         s.open_settings(Some(SettingsCategory::Export));
-    }
-}
-
-fn ranges(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
-    page_header(ui, s, "SAVED RANGES", w, ActivePopover::Cuts);
-    let edit = field(ui, "range_name", &mut s.cuts.name, "NAME THIS SELECTION", w);
-    ui.add_space(S_XS);
-    if artcraft_secondary_btn(
-        ui,
-        "SAVE CURRENT RANGE",
-        !s.cuts.name.trim().is_empty(),
-        vec2(w, 28.),
-    )
-    .clicked()
-        || edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-    {
-        s.add_range()
-    }
-    ui.add_space(10.0);
-    if s.cuts.ranges.is_empty() {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(
-                    "SAVE MULTIPLE CUTS FROM THIS VIDEO TO JUMP BETWEEN THEM OR BATCH-EXPORT TOGETHER.",
-                )
-                .font(mono(T_LABEL))
-                .color(INK_MUTED),
-            )
-            .wrap(),
-        );
-    }
-    let mut remove = None;
-    for i in 0..s.cuts.ranges.len() {
-        if i > 0 {
-            ui.add_space(S_XS);
-        }
-        let (name, a, b) = &s.cuts.ranges[i];
-        let (a, b) = (*a, *b);
-        let (r, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
-        let checked = s.cuts.checked.get_mut(i).unwrap();
-        if artcraft_secondary_btn_at(
-            ui,
-            Rect::from_min_size(r.min, vec2(H_BAR_BTN, H_BAR_BTN)),
-            &format!("check-{i}"),
-            if *checked { "✓" } else { "" },
-            true,
-        )
-        .clicked()
-        {
-            *checked = !*checked
-        }
-        let span_label = s
-            .current_index
-            .as_ref()
-            .and_then(|idx| {
-                let a_us = crate::state::pb_micros(idx, a, s.playback_origin_us)?;
-                let b_us = crate::state::pb_micros(idx, b, s.playback_origin_us)?;
-                Some(format!(
-                    "{} – {}",
-                    format_micros_hms_ms(a_us),
-                    format_micros_hms_ms(b_us)
-                ))
-            })
-            .unwrap_or_else(|| format!("#{} – #{}", a + 1, b + 1));
-        let name_upper = name.to_uppercase();
-        let label = format!("{name_upper}   /   {span_label}");
-        let tip = format!(
-            "{name_upper}   ({span_label}, FRAMES #{}–#{})",
-            a + 1,
-            b + 1
-        );
-        let inner = Rect::from_min_size(
-            r.min + vec2(H_BAR_BTN + S_XS, 0.),
-            vec2(w - (H_BAR_BTN + S_XS) * 2.0, H_BAR_BTN),
-        );
-        if ui
-            .allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-                artcraft_select_row_h(
-                    ui,
-                    ("range", i),
-                    &label,
-                    s.marks() == (a, b),
-                    inner.width(),
-                    H_BAR_BTN,
-                )
-                .artcraft_tip(&tip)
-                .clicked()
-            })
-            .inner
-        {
-            s.set_marks((a, b));
-            s.jump_mark(false);
-            s.active_popover = ActivePopover::None;
-        }
-        if artcraft_secondary_btn_at(
-            ui,
-            Rect::from_min_size(
-                r.right_top() - vec2(H_BAR_BTN, 0.),
-                vec2(H_BAR_BTN, H_BAR_BTN),
-            ),
-            &format!("remove-{i}"),
-            "X",
-            true,
-        )
-        .artcraft_tip("REMOVE SAVED RANGE")
-        .clicked()
-        {
-            remove = Some(i)
-        }
-    }
-    if let Some(i) = remove {
-        s.cuts.ranges.remove(i);
-        s.cuts.checked.remove(i);
-        s.persist_cuts()
-    }
-    ui.add_space(10.0);
-    let n = s.cuts.checked.iter().filter(|&&v| v).count();
-    if artcraft_primary_btn(
-        ui,
-        &format!("QUICK EXPORT  /  {n} SELECTED"),
-        n > 0,
-        vec2(w, H_BAR_BTN),
-    )
-    .clicked()
-    {
-        s.active_popover = ActivePopover::None;
-        s.quick_export(true);
     }
 }
 

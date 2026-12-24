@@ -34,6 +34,7 @@ enum SettingId {
     LockAspect,
     OpenSize,
     ProgressLine,
+    ShowControls,
     ClickAction,
     ScrollAction,
     KeepRecents,
@@ -166,6 +167,12 @@ const SETTINGS_META: &[SettingMeta] = &[
         keywords: "progress line bar 2px hud hidden controls minimal bottom edge",
     },
     SettingMeta {
+        id: SettingId::ShowControls,
+        category: SettingsCategory::WindowControls,
+        title: "SHOW CONTROLS",
+        keywords: "hud bar hide auto mouse move hover area bottom pointer clean overlay",
+    },
+    SettingMeta {
         id: SettingId::ClickAction,
         category: SettingsCategory::WindowControls,
         title: "SINGLE-CLICK ON VIDEO",
@@ -271,6 +278,10 @@ const SHORTCUT_GROUPS: &[(&str, &[&str])] = &[
             "Set OUT",
             "Jump to IN",
             "Jump to OUT",
+            "Split segment",
+            "New segment",
+            "Previous segment",
+            "Next segment",
             "Undo trim",
             "Redo trim",
             "Fit selection",
@@ -856,6 +867,8 @@ fn draw_content_pane(ui: &mut egui::Ui, s: &mut AppState, pane: Rect, gutter: f3
                         changed |= draw_setting(ui, s, SettingId::OpenSize, w);
                         sections.heading(ui, "PLAYER HUD", w);
                         changed |= draw_setting(ui, s, SettingId::ProgressLine, w);
+                        ui.add_space(8.0);
+                        changed |= draw_setting(ui, s, SettingId::ShowControls, w);
                         sections.heading(ui, "MOUSE CONTROLS", w);
                         changed |= draw_setting(ui, s, SettingId::ClickAction, w);
                         ui.add_space(10.0);
@@ -1037,7 +1050,13 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             artcraft_segmented_strip(
                 ui,
                 "set_skip_seg",
-                &[(5u32, "5S"), (10, "10S"), (15, "15S"), (30, "30S")],
+                &[
+                    (1u32, "1S"),
+                    (5, "5S"),
+                    (10, "10S"),
+                    (15, "15S"),
+                    (30, "30S"),
+                ],
                 &mut s.settings.skip_interval_secs,
                 true,
                 true,
@@ -1062,6 +1081,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             if artcraft_toggle_row(ui, "set_hwdec", meta.title, w, &mut hw) {
                 s.send_cmd(PlaybackCommand::SetHardwareDecode(hw));
                 s.settings.hardware_decode = hw;
+                s.previews.reopen();
                 return true;
             }
             false
@@ -1215,6 +1235,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
                     (DefaultVideoSize::Native, "100%"),
                     (DefaultVideoSize::Double, "200%"),
                     (DefaultVideoSize::AutoFit, "AUTO"),
+                    (DefaultVideoSize::Last, "LAST"),
                 ],
                 &mut s.settings.default_video_size,
                 true,
@@ -1228,6 +1249,17 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             w,
             &mut s.settings.preferences.progress_line,
         ),
+        SettingId::ShowControls => {
+            setting_block_header(ui, meta.title, w);
+            artcraft_segmented_strip(
+                ui,
+                "set_show_controls",
+                &[(false, "ON MOUSE MOVE"), (true, "OVER THE BAR ONLY")],
+                &mut s.settings.preferences.bar_area,
+                true,
+                true,
+            )
+        }
         SettingId::ClickAction => {
             setting_block_header(ui, meta.title, w);
             artcraft_segmented_strip(

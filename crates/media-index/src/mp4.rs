@@ -146,8 +146,74 @@ fn read_moov_at(file: &mut File) -> Option<(Vec<u8>, u64)> {
 pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
     let mut file = File::open(input).ok()?;
     let moov = read_moov(&mut file)?;
+    index_of(&moov).map(|(index, _)| index)
+}
 
-    let mut video = boxes(&moov).filter(|(t, trak)| {
+/// The stored bytes of the video frame at `pts` (as in [`index_from_header`]'s index).
+pub fn frame_bytes(input: &Path, pts: i64) -> Option<Vec<u8>> {
+    let mut file = File::open(input).ok()?;
+    let moov = read_moov(&mut file)?;
+    let (index, samples) = index_of(&moov)?;
+    let at = index.entries.binary_search_by_key(&pts, |e| e.pts).ok()?;
+    let (_, trak) = boxes(&moov).find(|(t, trak)| {
+        t == b"trak"
+            && path(trak, &[b"mdia", b"hdlr"]).is_some_and(|h| h.get(8..12) == Some(b"vide"))
+    })?;
+    let offset = sample_offset(path(trak, &[b"mdia", b"minf", b"stbl"])?, samples[at])?;
+    let mut bytes = vec![0; index.entries[at].size as usize];
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Where sample number `sample` (decode order, from 0) starts in the file.
+fn sample_offset(stbl: &[u8], sample: usize) -> Option<u64> {
+    let stsc = child(stbl, b"stsc")?;
+    let runs = be_u32(stsc, 4)? as usize;
+    let mut first_sample = 0usize;
+    let mut found = None;
+    for i in 0..runs {
+        let first_chunk = (be_u32(stsc, 8 + i * 12)? as usize).checked_sub(1)?;
+        let per_chunk = be_u32(stsc, 12 + i * 12)? as usize;
+        if per_chunk == 0 {
+            return None;
+        }
+        let chunks = if i + 1 < runs {
+            (be_u32(stsc, 20 + i * 12)? as usize)
+                .checked_sub(1)?
+                .checked_sub(first_chunk)?
+        } else {
+            usize::MAX / per_chunk
+        };
+        let into = sample - first_sample;
+        if into / per_chunk < chunks {
+            found = Some((first_chunk + into / per_chunk, sample - into % per_chunk));
+            break;
+        }
+        first_sample += chunks * per_chunk;
+    }
+    let (chunk, chunk_start) = found?;
+    let base = match (child(stbl, b"stco"), child(stbl, b"co64")) {
+        (Some(t), None) => u64::from(be_u32(t, 8 + chunk * 4)?),
+        (None, Some(t)) => be_u64(t, 8 + chunk * 8)?,
+        _ => return None,
+    };
+    let stsz = child(stbl, b"stsz")?;
+    let fixed = be_u32(stsz, 4)?;
+    let before = (chunk_start..sample).try_fold(0u64, |sum, i| {
+        let size = if fixed != 0 {
+            fixed
+        } else {
+            be_u32(stsz, 12 + i * 4)?
+        };
+        Some(sum + u64::from(size))
+    })?;
+    Some(base + before)
+}
+
+/// The index, and the sample number (decode order, from 0) of each of its entries.
+fn index_of(moov: &[u8]) -> Option<(FrameIndex, Vec<usize>)> {
+    let mut video = boxes(moov).filter(|(t, trak)| {
         t == b"trak"
             && path(trak, &[b"mdia", b"hdlr"]).is_some_and(|h| h.get(8..12) == Some(b"vide"))
     });
@@ -167,7 +233,7 @@ pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
         return None;
     }
 
-    let movie_ts = child(&moov, b"mvhd")
+    let movie_ts = child(moov, b"mvhd")
         .and_then(|m| timescale_of(m, 12, 20))
         .filter(|&t| t > 0)?;
 
@@ -312,14 +378,16 @@ pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
         if !shown(pts[i]) {
             continue;
         }
-        entries.push(FrameEntry {
+        let entry = FrameEntry {
             pts: pts[i] - shift,
             duration: Some(duration[i]).filter(|&d| d > 0),
             keyframe: keyframe[i],
             size: size_of(i)?,
-        });
+        };
+        entries.push((entry, i));
     }
-    entries.sort_by_key(|e| e.pts);
+    entries.sort_by_key(|(e, _)| e.pts);
+    let (entries, numbers): (Vec<FrameEntry>, Vec<usize>) = entries.into_iter().unzip();
     let duplicate = entries.windows(2).any(|w| w[0].pts == w[1].pts);
 
     // ffprobe's stream start_time: the first displayed frame (0 after an edit).
@@ -331,7 +399,7 @@ pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
         None => entries.first().map(|e| e.pts),
     };
 
-    Some(FrameIndex {
+    let index = FrameIndex {
         time_base: Rational {
             num: 1,
             den: i64::from(timescale),
@@ -341,7 +409,8 @@ pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
         has_reordering,
         reliable: !duplicate,
         version: media_core::FRAME_INDEX_VERSION,
-    })
+    };
+    Some((index, numbers))
 }
 
 /// Offset of `inner` inside `outer` (both slices of the same buffer).
@@ -522,5 +591,5 @@ pub fn trim_with_edit_list(file_path: &Path, skip: usize, count: usize) -> Resul
         file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
         file.write_all(&bytes).map_err(|e| e.to_string())?;
     }
-    file.sync_all().map_err(|e| e.to_string())
+    Ok(())
 }

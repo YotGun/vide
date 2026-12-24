@@ -361,7 +361,7 @@ fn native_summary(ui: &mut egui::Ui, s: &AppState, w: f32, dur: i64) {
             (
                 "SELECTION",
                 if dur > 0 {
-                    format!("{:.2}S", dur as f64 / 1e6)
+                    format_micros_hms_ms(s.export_totals().1)
                 } else {
                     "—".into()
                 },
@@ -504,7 +504,7 @@ fn quick_fields(
 ) -> (bool, bool) {
     let mut browse = false;
     let mut valid = true;
-    let sel = s.build_trim_selection();
+    let sel = s.export_selections();
 
     artcraft_form_row(ui, "SAVE TO", w, |ui| {
         let available = ui.available_width();
@@ -618,8 +618,13 @@ fn quick_fields(
         ui.ctx().data_mut(|d| d.remove::<Rect>(tokens_rect_key));
     }
     ui.add_space(4.);
-    if let Some(t) = sel.as_ref() {
-        match s.preview_path(q, t) {
+    if !sel.is_empty() {
+        let first = if s.settings.quick.join {
+            &sel
+        } else {
+            &sel[..1]
+        };
+        match s.preview_path(q, first) {
             Ok(path) => detail_row(
                 ui,
                 w,
@@ -708,8 +713,7 @@ fn quick_fields(
 /// Inline Quick Export Preset form embedded directly inside `Settings → Export`.
 pub(super) fn quick_inline(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     let mut q = s.quick_draft.clone();
-    let sel = s.build_trim_selection();
-    let dur = sel.as_ref().map_or(0, |t| t.duration_us());
+    let dur = s.longest_export_us();
     let (browse, valid) = quick_fields(ui, s, &mut q, w, dur, false, "set_quick");
     ui.add_space(10.0);
     let (footer, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
@@ -740,8 +744,7 @@ pub(super) fn quick_inline(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
 
 pub(super) fn quick(ui: &mut egui::Ui, s: &mut AppState, w: f32, h: f32, reset: bool) {
     let mut q = s.quick_draft.clone();
-    let sel = s.build_trim_selection();
-    let dur = sel.as_ref().map_or(0, |t| t.duration_us());
+    let dur = s.longest_export_us();
     let mut browse = false;
     let mut valid = true;
     menu_scroll(ui, "quick_settings", reset)

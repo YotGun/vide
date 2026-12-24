@@ -1,9 +1,10 @@
 //! Custom always decodes the selected interval. The FPS selector can discard
 //! frames, never synthesize them. All attempts use the same range and filters.
 use crate::executor::{
-    ExportError, ExportProgress, ExportResult, format_us_seconds, publish_export,
-    spawn_ffmpeg_with_progress, staging_dir,
+    ExportError, ExportProgress, ExportResult, decodes_on_gpu, publish_export,
+    spawn_ffmpeg_with_progress, staging_dir, with_software_retry,
 };
+use crate::verify::{source_frames, verify_resemblance};
 use crossbeam_channel::Sender;
 use media_core::{CustomSettings, ExportMode, ExportPlan, FrameIndex, Preset, StreamAction};
 use std::{
@@ -37,17 +38,36 @@ fn reduced_rate(plan: &ExportPlan, s: CustomSettings) -> Option<u32> {
     .then_some(s.fps)
 }
 
+/// Output time in seconds of every selected frame.
+fn output_times<'a>(plan: &'a ExportPlan, index: &'a FrameIndex) -> impl Iterator<Item = f64> + 'a {
+    let tick = index.time_base.as_f64();
+    let mut offset = 0;
+    plan.segments.iter().flat_map(move |seg| {
+        let frames = &index.entries[seg.start_frame..seg.end_frame_exclusive];
+        let base = offset as f64 / 1e6;
+        offset += seg.end_us - seg.start_us;
+        frames
+            .iter()
+            .map(move |e| base + (e.pts - frames[0].pts) as f64 * tick)
+    })
+}
+
+/// Joined parts are timed in whole microseconds, so a frame can sit a hair before its bucket.
+fn bucket_eps(plan: &ExportPlan) -> f64 {
+    if plan.spans.is_empty() {
+        0.00001
+    } else {
+        0.001
+    }
+}
+
 pub(crate) fn configure(plan: &mut ExportPlan, s: CustomSettings, index: &FrameIndex) {
     let rate = reduced_rate(plan, s);
-    let seg = &plan.segments[0];
     if let Some(fps) = rate {
-        let ticks = index.time_base.as_f64() * fps as f64;
-        let frames = &index.entries[seg.start_frame..seg.end_frame_exclusive];
         let mut last = -1.;
-        plan.expected_frame_count = frames
-            .iter()
-            .filter(|e| {
-                let bucket = ((e.pts - frames[0].pts) as f64 * ticks + 0.00001).floor();
+        plan.expected_frame_count = output_times(plan, index)
+            .filter(|t| {
+                let bucket = (t * fps as f64 + bucket_eps(plan)).floor();
                 let keep = bucket > last;
                 last = bucket;
                 keep
@@ -106,9 +126,40 @@ pub(crate) fn run(
     tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<ExportResult, ExportError> {
+    with_software_retry(plan, cancel, |plan| {
+        std::thread::scope(|scope| {
+            // Only a picture the GPU decoded needs a second look.
+            let source = decodes_on_gpu(plan)
+                .then(|| scope.spawn(|| source_frames(ffmpeg, input, plan, cancel)));
+            let resembles = |output: &Path| match source {
+                Some(worker) => {
+                    let source = worker.join().unwrap_or_else(|_| Ok(Vec::new()))?;
+                    verify_resemblance(ffmpeg, output, &source, cancel)
+                }
+                None => Ok(()),
+            };
+            encode(
+                ffmpeg, ffprobe, input, dest, plan, index, s, resembles, tx, cancel,
+            )
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    input: &Path,
+    dest: &Path,
+    plan: &ExportPlan,
+    index: &FrameIndex,
+    s: CustomSettings,
+    resembles: impl FnOnce(&Path) -> Result<(), ExportError>,
+    tx: Option<&Sender<ExportProgress>>,
+    cancel: &AtomicBool,
+) -> Result<ExportResult, ExportError> {
     let work = staging_dir(dest)?;
     let tmp = work.path().join("clip.mp4");
-    let seg = &plan.segments[0];
     let probe = plan.probe.as_ref();
     let video = probe
         .and_then(|p| p.video.as_ref())
@@ -122,27 +173,20 @@ pub(crate) fn run(
         })
         .transpose()?;
     let (w, h) = s.dimensions(video);
-    let start = seg.start_us;
-    let epsilon = (start - seg.seek_us).clamp(0, 1000);
-    let mut vf = format!(
-        "trim=start={:.6}:end={:.6},setpts=PTS-STARTPTS",
-        (start - epsilon) as f64 / 1e6,
-        (seg.end_us - epsilon) as f64 / 1e6
-    );
+    let (inputs, mut graph) = crate::join::video_source(plan, input);
     if let Some(fps) = reduced_rate(plan, s) {
-        let last = seg.end_frame_exclusive - 1;
-        let span = index.entries[last].pts - index.entries[seg.start_frame].pts;
-        let bucket =
-            (span as f64 * (index.time_base.as_f64() * fps as f64) + 0.00001).floor() as i64;
+        let (n, last) = output_times(plan, index)
+            .enumerate()
+            .last()
+            .unwrap_or_default();
+        let eps = bucket_eps(plan);
+        let bucket = (last * fps as f64 + eps).floor() as i64;
         // Keep IN and, when there is a second output sample, make the final
         // bucket show OUT. Never extend the selection to fill an empty bucket.
-        let n = last - seg.start_frame;
-        vf.push_str(&format!(",select='eq(n,0)+if(gte(floor(t*{fps}+0.00001),{bucket}),eq(n,{n})*gt({bucket},0),gt(floor(t*{fps}+0.00001),floor(prev_selected_t*{fps}+0.00001)))',settb=AVTB,setpts='round(floor(T*{fps}+0.00001)/({fps}*TB))'"));
+        graph.push_str(&format!("select='eq(n,0)+if(gte(floor(t*{fps}+{eps}),{bucket}),eq(n,{n})*gt({bucket},0),gt(floor(t*{fps}+{eps}),floor(prev_selected_t*{fps}+{eps})))',settb=AVTB,setpts='round(floor(T*{fps}+{eps})/({fps}*TB))',"));
     }
-    vf.push_str(&format!(",scale={w}:{h}:flags=lanczos"));
-    let seek = format_us_seconds(
-        seg.keyframe_seek_us - probe.and_then(|p| p.start_time_us).unwrap_or_default(),
-    );
+    graph.push_str(&format!("scale={w}:{h}:flags=lanczos[v]"));
+    let joined = !plan.spans.is_empty();
     let mut base: Vec<OsString> = [
         "-hide_banner",
         "-loglevel",
@@ -151,21 +195,33 @@ pub(crate) fn run(
         "-n",
         "-progress",
         "pipe:1",
-        "-copyts",
-        "-ss",
-        &seek,
-        "-i",
     ]
     .into_iter()
     .map(Into::into)
     .collect();
-    base.push(media_index::safe_input_arg(input));
+    base.extend(inputs);
+    if audio && joined {
+        crate::join::run_pool(&plan.spans, crate::join::io_workers(), |i, _| {
+            crate::join::audio_parts(
+                ffmpeg,
+                input,
+                work.path(),
+                plan,
+                "0:a:0",
+                i,
+                cancel,
+                &|_, _| {},
+            )
+        })?;
+        base.extend(["-f", "concat", "-safe", "0", "-i"].map(OsString::from));
+        base.push(crate::join::write_audio_list(work.path(), plan)?.into());
+    }
     base.extend(
         [
+            "-filter_complex",
+            &graph,
             "-map",
-            "0:v:0",
-            "-vf",
-            &vf,
+            "[v]",
             "-fps_mode",
             "passthrough",
             "-enc_time_base",
@@ -174,8 +230,6 @@ pub(crate) fn run(
             "libx264",
             "-preset",
             "veryfast",
-            "-threads",
-            "4",
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -184,18 +238,19 @@ pub(crate) fn run(
         .map(OsString::from),
     );
     if audio {
-        let af = format!(
-            "atrim=start={:.6}:end={:.6},asetpts=PTS-({:.6})/TB",
-            start as f64 / 1e6,
-            seg.end_us as f64 / 1e6,
-            start as f64 / 1e6
-        );
-        base.extend(
-            [
-                "-map", "0:a:0", "-af", &af, "-c:a", "aac", "-b:a", "128k", "-ac", "2",
-            ]
-            .map(OsString::from),
-        );
+        if joined {
+            let map = format!("{}:a:0", plan.segments.len());
+            base.extend(["-map", &map].map(OsString::from));
+        } else {
+            let seg = &plan.segments[0];
+            let start = seg.start_us as f64 / 1e6;
+            let af = format!(
+                "atrim=start={start:.6}:end={:.6},asetpts=PTS-({start:.6})/TB",
+                seg.end_us as f64 / 1e6,
+            );
+            base.extend(["-map", "0:a:0", "-af", &af].map(OsString::from));
+        }
+        base.extend(["-c:a", "aac", "-b:a", "128k", "-ac", "2"].map(OsString::from));
     }
     for attempt in 0..3 {
         if cancel.load(Ordering::Acquire) {
@@ -206,10 +261,12 @@ pub(crate) fn run(
             args.extend([
                 "-b:v".into(),
                 rate.to_string().into(),
+                // Loose enough to spend the whole budget where the picture needs it. The size
+                // of the finished file is what counts, and it is checked below.
                 "-maxrate".into(),
-                rate.to_string().into(),
+                (rate * 2).to_string().into(),
                 "-bufsize".into(),
-                (rate / 2).to_string().into(),
+                (rate * 4).to_string().into(),
             ] as [OsString; 6]);
         } else {
             args.extend(plan.encoder_args.iter().map(OsString::from));
@@ -247,7 +304,7 @@ pub(crate) fn run(
                 stage: "Verifying...".into(),
             });
         }
-        let count = crate::verify::verify_export_basic_cancellable(
+        let (count, _) = crate::verify::verify_export_basic_cancellable(
             ffprobe,
             &tmp,
             plan.expected_frame_count,
@@ -255,6 +312,7 @@ pub(crate) fn run(
             true,
             cancel,
         )?;
+        resembles(&tmp)?;
         publish_export(&tmp, dest, cancel)?;
         return Ok(ExportResult {
             output_path: dest.to_owned(),
