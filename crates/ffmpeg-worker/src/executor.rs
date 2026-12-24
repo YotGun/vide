@@ -510,6 +510,7 @@ fn run_full_resilient(
 /// the decoder and is the slower of the two, so there the processor decodes.
 pub(crate) fn decodes_on_gpu(plan: &ExportPlan) -> bool {
     plan.hardware_decode
+        && HWACCEL.is_some()
         && match plan.mode {
             ExportMode::Copy | ExportMode::Smart => false,
             ExportMode::Gif => true,
@@ -523,16 +524,21 @@ pub(crate) fn hwdec_args(plan: &ExportPlan) -> Vec<OsString> {
     if !decodes_on_gpu(plan) {
         return Vec::new();
     }
-    ["-hwaccel", HWACCEL].map(OsString::from).to_vec()
+    HWACCEL
+        .iter()
+        .flat_map(|name| ["-hwaccel", name])
+        .map(OsString::from)
+        .collect()
 }
 
-/// FFmpeg's `-hwaccel` value that decodes with any vendor's driver.
-pub const HWACCEL: &str = if cfg!(windows) {
-    "d3d11va"
+/// FFmpeg's `-hwaccel` value that decodes with any vendor's driver, for exports and saved frames.
+/// Not on macOS: VideoToolbox returned different colour samples than the stream holds.
+pub const HWACCEL: Option<&str> = if cfg!(windows) {
+    Some("d3d11va")
 } else if cfg!(target_os = "macos") {
-    "videotoolbox"
+    None
 } else {
-    "auto"
+    Some("auto")
 };
 
 /// Run an export that may decode on the GPU, and again on the processor if that fails.

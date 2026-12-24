@@ -14,13 +14,23 @@ use std::{
 const W: usize = 168;
 const H: usize = 96;
 const STRIDE: usize = (W * 4).next_multiple_of(64);
-// Scale before the picture is copied to the renderer. Averaging keeps detail
-// at this size, and a 4K strip decodes twice as fast.
-const SCALE: &str =
-    "lavfi=[scale=168:96:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=area]";
 /// Playback positions closer than this are the same frame.
 const SAME: f64 = 0.002;
 const PAUSE_REPLY: u64 = 2;
+
+/// Scale before the picture is copied to the renderer. Averaging keeps detail
+/// at this size, and a 4K strip decodes twice as fast. `turn` is clockwise.
+fn filter(turn: u32) -> String {
+    let (w, h, turned) = match turn {
+        90 => (H, W, ",transpose=clock"),
+        180 => (W, H, ",hflip,vflip"),
+        270 => (H, W, ",transpose=cclock"),
+        _ => (W, H, ""),
+    };
+    format!(
+        "lavfi=[scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=area{turned}]"
+    )
+}
 
 #[repr(align(64))]
 struct Surface([u8; STRIDE * H]);
@@ -77,6 +87,24 @@ impl Drop for PreviewDecoder {
 
 impl PreviewDecoder {
     pub fn open(library: &Path, file: &Path, hardware: bool) -> Result<Self, String> {
+        let this = Self::open_turned(library, file, hardware, 0)?;
+        // mpv says how a phone held the camera only once the file is open.
+        match get_prop_string(
+            &this.api,
+            this.handle,
+            "current-tracks/video/demux-rotation",
+        )
+        .and_then(|r| r.parse().ok())
+        {
+            Some(turn @ (90 | 180 | 270)) => {
+                drop(this);
+                Self::open_turned(library, file, hardware, turn)
+            }
+            _ => Ok(this),
+        }
+    }
+
+    fn open_turned(library: &Path, file: &Path, hardware: bool, turn: u32) -> Result<Self, String> {
         let api = MpvApi::load(library)?;
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
@@ -105,7 +133,10 @@ impl PreviewDecoder {
             ("hwdec", if hardware { "auto-copy-safe" } else { "no" }),
             // Only used without a hardware decoder.
             ("vd-lavc-threads", "4"),
-            ("vf", SCALE),
+            ("vf", &filter(turn)),
+            // mpv 0.37 and older leave turning to the software renderer, which
+            // can't, and abort the whole program.
+            ("video-rotate", "no"),
             // `play` takes every frame as soon as it is decoded.
             ("untimed", "yes"),
             ("framedrop", "no"),

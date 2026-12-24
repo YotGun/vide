@@ -814,7 +814,9 @@ fn frame(
     cmd.args(["-nostdin", "-v", "error"]);
     match quality {
         Quality::Thumbnail => cmd.args(["-threads", "2"]),
-        Quality::Full { hardware: true } => cmd.args(["-hwaccel", ffmpeg_worker::HWACCEL]),
+        Quality::Full { hardware: true } => {
+            cmd.args(ffmpeg_worker::HWACCEL.iter().flat_map(|a| ["-hwaccel", a]))
+        }
         Quality::Full { hardware: false } => &mut cmd,
     };
     cmd.args(["-ss", &format!("{:.6}", time.max(0) as f64 / 1e6), "-i"])
@@ -1728,85 +1730,7 @@ mod tests {
         assert!(thumb.width() <= 168 && thumb.height() <= 96);
         let full = frame(&ff, &src, 300000, Quality::Full { hardware: true }, &cancel).unwrap();
         let software = Quality::Full { hardware: false };
-        // The same picture either way. Graphics cards hand it over in another pixel layout, which
-        // may round a colour differently.
-        let plain = frame(&ff, &src, 300000, software, &cancel).unwrap();
-        assert_eq!(full.size, plain.size);
-        let off = full
-            .as_raw()
-            .iter()
-            .zip(plain.as_raw())
-            .map(|(a, b)| a.abs_diff(*b))
-            .max();
-        // TEMPORARY: find out where macOS differs.
-        if cfg!(target_os = "macos") {
-            let raw = |hw: bool, ss: &str, vf: &str, fmt: &str| {
-                let mut c = Command::new(&ff);
-                c.args(["-nostdin", "-v", "error"]);
-                if hw {
-                    c.args(["-hwaccel", "videotoolbox"]);
-                }
-                c.args(["-ss", ss, "-i"]).arg(&src);
-                c.args(["-frames:v", "1", "-an", "-vf", vf]);
-                c.args(["-sws_flags", "bicubic+accurate_rnd+full_chroma_int"]);
-                c.args(["-pix_fmt", fmt, "-f", "rawvideo", "pipe:1"]);
-                c.output().unwrap().stdout
-            };
-            let cmp = |what: &str, a: &[u8], b: &[u8]| {
-                let d: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).collect();
-                let max = d.iter().max();
-                let many = d.iter().filter(|d| **d > 2).count();
-                eprintln!(
-                    "DIAG {what}: {}/{} max {max:?} over2 {many}",
-                    a.len(),
-                    b.len()
-                );
-            };
-            let sw = raw(false, "0.3", "null", "yuv420p");
-            let hw = raw(true, "0.3", "null", "yuv420p");
-            let y = 320 * 180;
-            cmp("yuv Y", &hw[..y], &sw[..y]);
-            cmp("yuv UV", &hw[y..], &sw[y..]);
-            for ss in ["0.2", "0.234", "0.267", "0.334", "0.367", "0.4"] {
-                cmp(ss, &hw, &raw(false, ss, "null", "yuv420p"));
-            }
-            let rgb = raw(false, "0.3", "null", "rgb24");
-            for (what, hw, vf) in [
-                ("sw nv12", false, "format=nv12"),
-                ("hw", true, "null"),
-                ("hw 420p", true, "format=yuv420p"),
-                ("hw left", true, "setparams=chroma_location=left"),
-                ("hw unspec", true, "setparams=chroma_location=unspecified"),
-                ("sw left", false, "setparams=chroma_location=left"),
-            ] {
-                cmp(what, &raw(hw, "0.3", vf, "rgb24"), &rgb);
-            }
-            for hw in [false, true] {
-                let mut c = Command::new(&ff);
-                c.args(["-nostdin", "-hide_banner"]);
-                if hw {
-                    c.args(["-hwaccel", "videotoolbox"]);
-                }
-                c.args(["-ss", "0.3", "-i"]).arg(&src);
-                c.args([
-                    "-frames:v",
-                    "1",
-                    "-an",
-                    "-vf",
-                    "showinfo",
-                    "-f",
-                    "null",
-                    "-",
-                ]);
-                let log = c.output().unwrap().stderr;
-                for l in String::from_utf8_lossy(&log).lines() {
-                    if l.contains("showinfo") || l.contains("ideotoolbox") {
-                        eprintln!("DIAG hw={hw} {l}");
-                    }
-                }
-            }
-        }
-        assert!(off <= Some(2), "a colour is off by {off:?}");
+        assert_eq!(full, frame(&ff, &src, 300000, software, &cancel).unwrap());
         assert_eq!(full.size, [320, 180]);
         save_frame(&full, &src).unwrap();
         save_frame(&full, &src).unwrap();

@@ -106,7 +106,7 @@ Measured on an i5-13600K with a Radeon RX 9070 XT, using the FFmpeg build that s
 | Exact frame after a jump | 206 ms | 82 ms | 841 ms | 383 ms |
 | Exact frames in 180 updates, pointer moving 3 frames per update | 0 | 164 | 0 | 156 |
 
-Exact cuts of 4K HEVC are limited by the graphics card's encoder, and jumps in 4K by its decoder. Playback of both files holds 60 fps without dropped frames, also while previews are decoded.
+Exact cuts of 4K HEVC are limited by the graphics card's encoder, and jumps in 4K by its decoder. On macOS, saved frames, Custom and GIF exports and full re-encodes always decode on the processor, because VideoToolbox returned slightly different colors than the video holds. Playback of both files holds 60 fps without dropped frames, also while previews are decoded.
 
 Repeat the export measurements with `VIDE_EXPORT_BENCH` set to a video: `cargo test --release -p ffmpeg-worker --test export_bench -- --ignored --nocapture`.
 

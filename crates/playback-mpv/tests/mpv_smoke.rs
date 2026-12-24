@@ -468,5 +468,42 @@ fn preview_plays_on_with_every_frame_at_its_own_position() {
             );
         }
     }
+    // Turned the way FFmpeg turns it, and in no other way.
+    for degrees in ["90", "180", "270"] {
+        let path = dir.join(format!("turned{degrees}.mp4"));
+        let source = wide.to_str().unwrap();
+        run(
+            &["-display_rotation", degrees, "-i", source, "-c", "copy"],
+            &path,
+        );
+        let image = playback_mpv::PreviewDecoder::open(&mpv, &path, false)
+            .unwrap()
+            .seek(1., true)
+            .unwrap();
+        let off = |flip: &str| {
+            let fit = "scale=168:96:force_original_aspect_ratio=decrease:flags=area";
+            let raw = Command::new(&ffmpeg)
+                .args(["-nostdin", "-v", "error", "-ss", "1", "-i"])
+                .arg(&path)
+                .args(["-frames:v", "1", "-vf"])
+                .arg(format!("{flip}{fit},pad=168:96:-1:-1"))
+                .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+                .output()
+                .unwrap()
+                .stdout;
+            assert_eq!(raw.len(), image.rgb.len());
+            let sum: u64 = raw
+                .iter()
+                .zip(&image.rgb)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            sum as f64 / raw.len() as f64
+        };
+        let (right, wrong) = (off(""), off("hflip,vflip,"));
+        assert!(
+            right < 10. && wrong > right * 3.,
+            "{degrees}: {right:.1} off, {wrong:.1} upside down"
+        );
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
