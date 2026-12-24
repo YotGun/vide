@@ -227,7 +227,7 @@ pub(crate) fn verify_output(
     if plan.edit_list.is_some() {
         checks.push(Check::Shown);
     }
-    let ts_origin = if src_v.is_some() {
+    let start = if src_v.is_some() {
         if copied {
             checks.push(Check::Sizes);
         }
@@ -236,14 +236,15 @@ pub(crate) fn verify_output(
                 checks.extend([Check::PartEnd(i, 0), Check::PartEnd(i, 1)]);
                 checks.push(Check::PartClean(i));
             }
-            joined_ts_origin(ffprobe_path, output, plan, cancel)?
+            joined_start(ffprobe_path, output, plan, cancel)?
         } else {
             checks.extend([Check::Head, Check::Last]);
-            None
+            0
         }
     } else {
-        None
+        0
     };
+    let ts = plan.container == "ts";
 
     let count = Mutex::new(plan.expected_frame_count);
     let compare = |what: &dyn Fn() -> String, a: &[u8], b: &[u8]| {
@@ -329,7 +330,7 @@ pub(crate) fn verify_output(
             }
             Check::PartEnd(i, end) => {
                 let us = crate::join::output_seeks_us(&plan.spans[i])[end];
-                let frame = joined_frame(ffmpeg_path, output, us, ts_origin, cancel)?;
+                let frame = joined_frame(ffmpeg_path, output, us, start, ts, cancel)?;
                 let what = || {
                     let label = ["first", "last"][end];
                     format!("{label} frame of segment {}", i + 1)
@@ -343,12 +344,12 @@ pub(crate) fn verify_output(
                 let segments =
                     &plan.segments[span.first_segment..span.first_segment + span.segments];
                 match first_copy(segments) {
-                    Some(copy) if ts_origin.is_none() => {
+                    Some(copy) if !ts => {
                         let head = copy.start_frame - segments[0].start_frame;
                         decode_without_errors(
                             ffmpeg_path,
                             output,
-                            crate::join::output_seeks_us(span)[0],
+                            start + crate::join::output_seeks_us(span)[0],
                             (head + 90).min(span.frames),
                             cancel,
                         )
@@ -414,23 +415,32 @@ fn same_geometry(src_v: &VideoStreamInfo, out_v: &VideoStreamInfo) -> Result<(),
 /// this far before a frame there and pick it by its own timestamp.
 const TS_PREROLL_US: i64 = 12_000_000;
 
-/// Where the video of a joined MPEG-TS output starts. Other containers seek by output time.
-fn joined_ts_origin(
+/// Where the picture of a joined output starts on the file's clock. MP4 and MOV always start at 0.
+/// FFmpeg 5 moves MKV and WebM later by the audio lead-in.
+fn joined_start(
     ffprobe_path: &Path,
     output: &Path,
     plan: &ExportPlan,
     cancel: &AtomicBool,
-) -> Result<Option<i64>, ExportError> {
-    if plan.container != "ts" {
-        return Ok(None);
+) -> Result<i64, ExportError> {
+    if !matches!(plan.container.as_str(), "ts" | "mkv" | "webm") {
+        return Ok(0);
     }
     let video = probe_media_cancellable(ffprobe_path, output, cancel)
         .map_err(|e| map_index_err(e, None))?
         .video;
-    Ok(video.and_then(|v| {
+    let start = video.and_then(|v| {
         let ts = media_core::MediaTimestamp::new(v.start_time?, v.time_base);
         Some(ts.to_micros())
-    }))
+    });
+    Ok(start.unwrap_or(0))
+}
+
+/// Seek a joined output to `us` on the file's clock. A plain `-ss` counts from the earliest
+/// stream instead, which for MKV and WebM in FFmpeg 5 and 6 is the audio lead-in.
+fn joined_seek(cmd: &mut Command, us: i64) {
+    cmd.args(["-seek_timestamp", "1", "-ss"])
+        .arg(crate::executor::format_us_seconds(us));
 }
 
 /// The frame a joined output shows at `us`.
@@ -438,24 +448,23 @@ fn joined_frame(
     ffmpeg_path: &Path,
     output: &Path,
     us: i64,
-    ts_origin: Option<i64>,
+    start: i64,
+    ts: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, ExportError> {
     let secs = crate::executor::format_us_seconds;
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
-    if let Some(origin) = ts_origin {
+    if ts {
         cmd.args(["-copyts", "-ss"])
             .arg(secs(us - TS_PREROLL_US))
             .arg("-i")
             .arg(safe_input_arg(output))
             .arg("-ss")
-            .arg(secs(origin + us));
+            .arg(secs(start + us));
     } else {
-        cmd.arg("-ss")
-            .arg(secs(us))
-            .arg("-i")
-            .arg(safe_input_arg(output));
+        joined_seek(&mut cmd, start + us);
+        cmd.arg("-i").arg(safe_input_arg(output));
     }
     run_thumb(cmd, "joined frame", cancel)
 }
@@ -498,8 +507,7 @@ pub(crate) fn decode_without_errors(
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
     if start_us > 0 {
-        cmd.arg("-ss")
-            .arg(crate::executor::format_us_seconds(start_us));
+        joined_seek(&mut cmd, start_us);
     }
     cmd.arg("-i")
         .arg(safe_input_arg(output))

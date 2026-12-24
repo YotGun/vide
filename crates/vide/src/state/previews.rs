@@ -1728,7 +1728,17 @@ mod tests {
         assert!(thumb.width() <= 168 && thumb.height() <= 96);
         let full = frame(&ff, &src, 300000, Quality::Full { hardware: true }, &cancel).unwrap();
         let software = Quality::Full { hardware: false };
-        assert_eq!(full, frame(&ff, &src, 300000, software, &cancel).unwrap());
+        // The same picture either way. Graphics cards hand it over in another pixel layout, which
+        // may round a colour differently.
+        let plain = frame(&ff, &src, 300000, software, &cancel).unwrap();
+        assert_eq!(full.size, plain.size);
+        let off = full
+            .as_raw()
+            .iter()
+            .zip(plain.as_raw())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(off <= Some(2), "a colour is off by {off:?}");
         assert_eq!(full.size, [320, 180]);
         save_frame(&full, &src).unwrap();
         save_frame(&full, &src).unwrap();

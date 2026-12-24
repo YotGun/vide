@@ -412,6 +412,7 @@ fn touching_parts_export_like_one_selection() {
 #[test]
 fn other_codecs_and_containers_join() {
     let env = Env::new();
+    let encoders = String::from_utf8(env.run(&["-encoders"])).unwrap();
     for (name, args) in [
         (
             "hevc.mp4",
@@ -460,6 +461,11 @@ fn other_codecs_and_containers_join() {
         ("h264.mkv", X264),
         ("h264.ts", X264),
     ] {
+        // AV1 is always encoded with SVT-AV1, which small FFmpeg builds leave out.
+        if name == "av1.mkv" && !encoders.contains("libsvtav1") {
+            eprintln!("{name}: no libsvtav1 in this FFmpeg; skipped");
+            continue;
+        }
         let src = env.source(name, args);
         for (kind, parts) in [("aligned", &[(30, 89), (180, 239)][..]), ("free", PARTS)] {
             println!("{name} {kind}");

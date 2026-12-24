@@ -237,6 +237,13 @@ fn encode(
         ]
         .map(OsString::from),
     );
+    if let Some(end) = plan.spans.last() {
+        // Joining loses the frame rate, and FFmpeg 5 then gives frames no length. The MP4 ends
+        // too early for its last frame to show.
+        let us = (end.end_us - end.last_us).max(1);
+        base.push("-bsf:v".into());
+        base.push(format!("setts=pts=PTS:dts=DTS:duration=if(DURATION\\,DURATION\\,{us})").into());
+    }
     if audio {
         if joined {
             let map = format!("{}:a:0", plan.segments.len());
