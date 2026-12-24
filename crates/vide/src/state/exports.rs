@@ -174,18 +174,6 @@ fn filename(
     Ok(name)
 }
 
-/// One file keeps the chosen name; several get `_001`, `_002` and so on.
-pub fn numbered_paths(path: &Path, files: usize) -> Vec<PathBuf> {
-    if files < 2 {
-        return vec![path.to_owned()];
-    }
-    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
-    let (stem, ext) = (part(path.file_stem()), part(path.extension()));
-    (1..=files)
-        .map(|n| path.with_file_name(format!("{stem}_{n:03}.{ext}")))
-        .collect()
-}
-
 impl AppState {
     pub fn quick_destination<'a>(&'a self, q: &'a QuickExport) -> Option<&'a Path> {
         if q.beside_source {
@@ -276,27 +264,7 @@ impl AppState {
         });
     }
 
-    /// One file with every segment, or a file for each. Shared by every export.
-    pub fn set_join(&mut self, join: bool) {
-        self.settings.quick.join = join;
-        self.quick_draft.join = join;
-        self.save_settings();
-        self.recompute_export_plan();
-    }
-
-    /// Length of the longest file an export would write, which a size limit has to fit.
-    pub fn longest_export_us(&self) -> i64 {
-        if self.settings.quick.join {
-            return self.export_totals().1;
-        }
-        self.export_selections()
-            .iter()
-            .map(|s| s.duration_us())
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Export every included segment with the Quick Export settings: joined, or a file each.
+    /// Export every included segment into one file with the Quick Export settings.
     pub fn quick_export(&mut self) {
         if self.is_audio_only() {
             return;
@@ -316,33 +284,22 @@ impl AppState {
             self.show_toast(err.to_uppercase(), true, None);
             return;
         }
-        for spans in self.export_files(picked) {
-            let path = match self.quick_path(&q, &spans) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.queue.error = Some(e.clone());
-                    self.show_toast(e.to_uppercase(), true, None);
-                    break;
-                }
-            };
-            let mut opts = self.current_export_options();
-            opts.output_path = path;
-            opts.requested_mode = if q.custom {
-                RequestedExportMode::Custom(q.quality)
-            } else {
-                RequestedExportMode::Native
-            };
-            self.enqueue(spans, opts);
-        }
-    }
-
-    /// The parts that go into each output file.
-    fn export_files(&self, picked: Vec<TrimSelection>) -> Vec<Vec<TrimSelection>> {
-        if self.settings.quick.join {
-            vec![picked]
+        let path = match self.quick_path(&q, &picked) {
+            Ok(p) => p,
+            Err(e) => {
+                self.queue.error = Some(e.clone());
+                self.show_toast(e.to_uppercase(), true, None);
+                return;
+            }
+        };
+        let mut opts = self.current_export_options();
+        opts.output_path = path;
+        opts.requested_mode = if q.custom {
+            RequestedExportMode::Custom(q.quality)
         } else {
-            picked.into_iter().map(|s| vec![s]).collect()
-        }
+            RequestedExportMode::Native
+        };
+        self.enqueue(picked, opts);
     }
 
     pub fn start_export(&mut self) {
@@ -350,14 +307,12 @@ impl AppState {
             return;
         }
         self.enforce_export_output_extension();
-        let files = self.export_files(self.export_selections());
-        if files.is_empty() {
+        let picked = self.export_selections();
+        if picked.is_empty() {
             return;
         }
-        let paths = numbered_paths(&self.export_output_path, files.len());
-        if self.export_output_path.as_os_str().is_empty()
-            || paths.iter().any(|p| self.queue.reserved(p) || p.exists())
-        {
+        let path = &self.export_output_path;
+        if path.as_os_str().is_empty() || self.queue.reserved(path) || path.exists() {
             self.sheet_error =
                 Some("Choose a new destination. This name is already in use.".into());
             return;
@@ -366,11 +321,7 @@ impl AppState {
         if !self.export_running {
             self.save_sheet_open = false
         }
-        for (spans, path) in files.into_iter().zip(paths) {
-            let mut options = self.current_export_options();
-            options.output_path = path;
-            self.enqueue(spans, options);
-        }
+        self.enqueue(picked, self.current_export_options());
     }
 
     fn enqueue(&mut self, spans: Vec<TrimSelection>, options: ExportOptions) {
@@ -450,7 +401,7 @@ impl AppState {
                     ffmpeg_worker::ExportError::FfmpegFailed { stderr, .. }
                         if !stderr.trim().is_empty() =>
                     {
-                        stderr.lines().rev().take(3).collect::<Vec<_>>().join(" · ")
+                        stderr.lines().rev().take(3).collect::<Vec<_>>().join(" / ")
                     }
                     _ => e.to_string(),
                 })
@@ -620,7 +571,7 @@ mod tests {
             build_frame_index(probe, path, &AtomicBool::new(false)).unwrap(),
         ));
         s.cuts = Default::default();
-        s.restore_cuts();
+        s.reset_trim_bounds();
     }
 
     fn drain_queue(s: &mut AppState) {
@@ -772,9 +723,12 @@ mod tests {
                 .success()
         );
         set_file(&mut s, &src);
-        s.set_marks((0, s.current_index.as_ref().unwrap().len() - 1));
+        s.set_marks((0, 40));
+        s.fill_next_gap();
+        s.set_marks((60, s.current_index.as_ref().unwrap().len() - 1));
         s.quick_export();
-        assert!(s.queue.active.is_some());
+        assert_eq!(s.queue.count(), 1, "both segments go into one file");
+        assert_eq!(s.queue.active.as_ref().unwrap().spans.len(), 2);
         assert!(s.export_progress.is_some());
         s.cancel_export();
         assert!(s.export_cancelling());

@@ -73,15 +73,6 @@ pub fn is_subtitle_path(path: &Path) -> bool {
     })
 }
 
-fn popover_nav_direction(from: ActivePopover, to: ActivePopover) -> i8 {
-    use ActivePopover::*;
-    match (from, to) {
-        (Cuts, Quick | Segments | Queue) => 1,
-        (Quick | Segments | Queue, Cuts) => -1,
-        _ => 0,
-    }
-}
-
 /// What the OS calls the place deleted files go.
 const TRASH_NAME: &str = if cfg!(windows) {
     "RECYCLE BIN"
@@ -101,6 +92,24 @@ impl ToastNotice {
     /// Toasts with a button stay up longer.
     pub fn ttl(&self) -> Duration {
         Duration::from_secs(if self.reveal_path.is_some() { 9 } else { 5 })
+    }
+
+    const FADE_IN: Duration = Duration::from_millis(140);
+    const FADE_OUT: Duration = Duration::from_millis(220);
+
+    /// On its way out, by itself or dismissed.
+    pub fn closing(&self) -> bool {
+        self.created_at.elapsed() + Self::FADE_OUT >= self.ttl()
+    }
+
+    pub fn alpha(&self) -> f32 {
+        let age = self.created_at.elapsed();
+        let t = if self.closing() {
+            self.ttl().saturating_sub(age).as_secs_f32() / Self::FADE_OUT.as_secs_f32()
+        } else {
+            age.as_secs_f32() / Self::FADE_IN.as_secs_f32()
+        };
+        ease_out_quad(t)
     }
 }
 
@@ -226,7 +235,7 @@ pub struct AppState {
     /// Set by the settings toggle; the window layer applies (and animates) the change.
     pub aspect_lock_changed: bool,
 
-    // Trim state belongs to the indexed file and survives leaving Trim.
+    // Trim state belongs to the open file. It survives leaving Trim and ends with the file.
     pub trim_mode: bool,
     pub trim_time_edits: [Option<String>; 2],
     pub trim_in_idx: usize,
@@ -282,8 +291,6 @@ pub struct AppState {
     pub right_arrow_alpha: f32,
     popover_t: f32,
     pub popover_alpha: f32,
-    pub popover_nav_dir: i8,
-    pub popover_entering: bool,
     /// Last non-`None` popover kept mounted while closing animation plays out.
     pub rendered_popover: ActivePopover,
     /// Dedicated centered two-pane Settings modal.
@@ -401,10 +408,11 @@ impl AppState {
         let capabilities = CodecCapabilityTable::default();
         let encoders = EncoderProfileTable::default();
 
-        let settings = library
+        let mut settings = library
             .as_ref()
             .map(|l| l.load_settings())
             .unwrap_or_default();
+        crate::input::rename_bindings(&mut settings.preferences.bindings);
         let recent_files = library
             .as_ref()
             .filter(|_| settings.preferences.history)
@@ -539,8 +547,6 @@ impl AppState {
             right_arrow_alpha: 0.0,
             popover_t: 0.0,
             popover_alpha: 0.0,
-            popover_nav_dir: 0,
-            popover_entering: true,
             rendered_popover: ActivePopover::None,
             settings_open: false,
             settings_category: SettingsCategory::Playback,
@@ -619,6 +625,14 @@ impl AppState {
         if paths.is_empty() {
             return;
         }
+        // `vide clip.mp4` from a terminal: a bare name has no parent folder to list or watch.
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|p| match std::path::absolute(&p) {
+                Ok(abs) if !p.is_absolute() => abs,
+                _ => p,
+            })
+            .collect();
         if paths.len() == 1 {
             let p = paths[0].clone();
             if p.is_dir() {
@@ -982,7 +996,6 @@ impl AppState {
         let _ = self.folder.refresh_now();
         self.sync_folder_cache();
         self.note_recent(&new_path);
-        self.persist_cuts();
         if !reopened_after_unlock {
             self.refresh_default_output_path();
         }
@@ -1830,9 +1843,9 @@ impl AppState {
             return;
         };
         let opts = self.current_export_options();
-        let plan = |spans: &[TrimSelection]| {
+        self.cached_plan = (!picked.is_empty()).then(|| {
             ffmpeg_worker::plan_export_spans(
-                spans,
+                &picked,
                 index,
                 self.current_probe.as_ref(),
                 &opts,
@@ -1841,26 +1854,7 @@ impl AppState {
                 self.export_hw_encoders(),
                 false,
             )
-        };
-        self.cached_plan = if picked.is_empty() {
-            None
-        } else if self.settings.quick.join || picked.len() == 1 {
-            Some(plan(&picked))
-        } else {
-            // One file each: the totals, and the method of the file that needs the most work.
-            let plans: Vec<ExportPlan> = picked.chunks(1).map(plan).collect();
-            let work = |p: &&ExportPlan| match p.mode {
-                media_core::ExportMode::Copy => 0,
-                media_core::ExportMode::Smart => 1,
-                _ => 2,
-            };
-            plans.iter().max_by_key(work).cloned().map(|mut sum| {
-                sum.expected_frame_count = plans.iter().map(|p| p.expected_frame_count).sum();
-                sum.expected_duration_us = plans.iter().map(|p| p.expected_duration_us).sum();
-                sum.estimated_size_bytes = plans.iter().map(|p| p.estimated_size_bytes).sum();
-                sum
-            })
-        };
+        });
     }
 
     fn ensure_valid_trim_bounds(&mut self) {
@@ -2076,7 +2070,10 @@ impl AppState {
         // On the main menu (e.g. after deleting the last file) there's nothing to replace.
         if removed && (self.snapshot.path.is_some() || self.loading_from_landing) {
             self.show_toast("CURRENT FILE WAS REMOVED FROM FOLDER".into(), false, None);
-            if let Some(nearest) = self.folder.current().cloned() {
+            // With nothing else in the folder, "current" is still the missing file.
+            if self.folder.current_index().is_some()
+                && let Some(nearest) = self.folder.current().cloned()
+            {
                 self.open_single_file(nearest, true, false);
             }
         }
@@ -2144,7 +2141,7 @@ impl AppState {
                         if let Some(idx) = index {
                             self.current_index = Some(Arc::new(idx));
                             if !self.trim_bounds_set {
-                                self.restore_cuts();
+                                self.reset_trim_bounds();
                             } else {
                                 self.ensure_valid_trim_bounds();
                             }
@@ -2333,66 +2330,36 @@ impl AppState {
                 || self.last_pointer_activity.elapsed() < HUD_HOLD
         };
 
-        let hud_target = if keep_hud_visible { 1.0 } else { 0.0 };
-        let hud_entering = hud_target > self.hud_t;
-        let hud_rate = if hud_entering {
-            1.0 / 0.125 // 125 ms crisp ease-out enter
-        } else {
-            1.0 / 0.155 // 155 ms clean ease-out exit
-        };
-        self.hud_t = move_linear(self.hud_t, hud_target, dt_secs * hud_rate);
-        self.hud_alpha = if hud_entering {
-            ease_out_cubic(self.hud_t)
-        } else {
-            ease_out_quad(self.hud_t)
-        };
+        fade(
+            &mut self.hud_t,
+            &mut self.hud_alpha,
+            keep_hud_visible,
+            dt_secs,
+            (0.125, 0.155),
+        );
 
         let intro_reveal = Instant::now() < self.arrow_reveal_until && !self.ui_manually_hidden;
-        let left_target = if self.snapshot.path.is_some()
+        let arrows = self.snapshot.path.is_some()
             && !self.save_sheet_open
             && !self.settings_open
-            && (intro_reveal || pointer_in_left_edge)
-        {
-            1.0
-        } else {
-            0.0
-        };
-        let right_target = if self.snapshot.path.is_some()
-            && !self.save_sheet_open
-            && !self.settings_open
-            && (intro_reveal || pointer_in_right_edge)
-        {
-            1.0
-        } else {
-            0.0
-        };
-
-        let arrow_in = 1.0 / 0.125;
-        let arrow_out = 1.0 / 0.155;
-        let left_in = left_target > self.left_arrow_t;
-        self.left_arrow_t = move_linear(
-            self.left_arrow_t,
-            left_target,
-            dt_secs * if left_in { arrow_in } else { arrow_out },
+            && !self.player.compact
+            && self.active_popover != ActivePopover::Info;
+        fade(
+            &mut self.left_arrow_t,
+            &mut self.left_arrow_alpha,
+            arrows && self.prev_tooltip_upper.is_some() && (intro_reveal || pointer_in_left_edge),
+            dt_secs,
+            (0.125, 0.155),
         );
-        let right_in = right_target > self.right_arrow_t;
-        self.right_arrow_t = move_linear(
-            self.right_arrow_t,
-            right_target,
-            dt_secs * if right_in { arrow_in } else { arrow_out },
+        fade(
+            &mut self.right_arrow_t,
+            &mut self.right_arrow_alpha,
+            arrows && self.next_tooltip_upper.is_some() && (intro_reveal || pointer_in_right_edge),
+            dt_secs,
+            (0.125, 0.155),
         );
-        self.left_arrow_alpha = if left_in {
-            ease_out_cubic(self.left_arrow_t)
-        } else {
-            ease_out_quad(self.left_arrow_t)
-        };
-        self.right_arrow_alpha = if right_in {
-            ease_out_cubic(self.right_arrow_t)
-        } else {
-            ease_out_quad(self.right_arrow_t)
-        };
 
-        // Popover directional 125 ms open / 95 ms close (80 ms horizontal swap inside Trim tools).
+        // Popover 125 ms open / 95 ms close, also when one replaces another.
         // Anchor rect / context pos stays frozen on `rendered_*` while exiting so closing never jumps!
         let pop_entering = self.active_popover != ActivePopover::None
             && (self.rendered_popover == ActivePopover::None
@@ -2403,26 +2370,21 @@ impl AppState {
                 self.player.rendered_trigger_rect = self.player.trigger_rect;
                 self.player.rendered_context_pos = self.player.context_pos;
             }
-            self.popover_entering = true;
-            self.popover_t = move_linear(self.popover_t, 1.0, dt_secs / 0.125);
-            self.popover_alpha = ease_out_cubic(self.popover_t);
-            if self.popover_t >= 1.0 {
-                self.popover_nav_dir = 0;
-            }
+            fade(
+                &mut self.popover_t,
+                &mut self.popover_alpha,
+                true,
+                dt_secs,
+                (0.125, 0.095),
+            );
         } else {
-            if self.active_popover == ActivePopover::None {
-                self.popover_nav_dir = 0;
-            } else {
-                self.popover_nav_dir =
-                    popover_nav_direction(self.rendered_popover, self.active_popover);
-            }
-            self.popover_entering = false;
-            let out_dur = if self.popover_nav_dir != 0 {
-                0.08
-            } else {
-                0.095
-            };
-            self.popover_t = move_linear(self.popover_t, 0.0, dt_secs / out_dur);
+            fade(
+                &mut self.popover_t,
+                &mut self.popover_alpha,
+                false,
+                dt_secs,
+                (0.125, 0.095),
+            );
             if self.popover_t <= 0.001 {
                 self.popover_t = 0.0;
                 self.rendered_popover = self.active_popover;
@@ -2431,40 +2393,38 @@ impl AppState {
                     self.player.rendered_context_pos = None;
                     self.player.trigger_rect = None;
                     self.player.context_pos = None;
-                    self.popover_nav_dir = 0;
                 } else {
                     self.player.rendered_trigger_rect = self.player.trigger_rect;
                     self.player.rendered_context_pos = self.player.context_pos;
-                    self.popover_entering = true;
                 }
+                self.popover_alpha = 0.0;
             }
-            self.popover_alpha = ease_out_quad(self.popover_t);
         }
 
         // Settings modal 145 ms open / 105 ms close + 135 ms category content fade
-        let set_target = if self.settings_open { 1.0 } else { 0.0 };
-        let set_dur = if self.settings_open { 0.145 } else { 0.105 };
-        self.settings_t = move_linear(self.settings_t, set_target, dt_secs / set_dur);
-        self.settings_alpha = if self.settings_open {
-            ease_out_cubic(self.settings_t)
-        } else {
-            ease_out_quad(self.settings_t)
-        };
+        fade(
+            &mut self.settings_t,
+            &mut self.settings_alpha,
+            self.settings_open,
+            dt_secs,
+            (0.145, 0.105),
+        );
         self.settings_tab_t = move_linear(self.settings_tab_t, 1.0, dt_secs / 0.135);
         self.settings_tab_alpha = ease_out_cubic(self.settings_tab_t);
 
         // Drag-and-drop hover veil 110 ms in / 95 ms out
-        if let Some(kind) = self.drag_hover_kind {
-            self.rendered_drag_hover = Some(kind);
-            self.drag_hover_t = move_linear(self.drag_hover_t, 1.0, dt_secs / 0.11);
-            self.drag_hover_alpha = ease_out_cubic(self.drag_hover_t);
-        } else {
-            self.drag_hover_t = move_linear(self.drag_hover_t, 0.0, dt_secs / 0.095);
-            if self.drag_hover_t <= 0.001 {
-                self.drag_hover_t = 0.0;
-                self.rendered_drag_hover = None;
-            }
-            self.drag_hover_alpha = ease_out_quad(self.drag_hover_t);
+        if self.drag_hover_kind.is_some() {
+            self.rendered_drag_hover = self.drag_hover_kind;
+        }
+        fade(
+            &mut self.drag_hover_t,
+            &mut self.drag_hover_alpha,
+            self.drag_hover_kind.is_some(),
+            dt_secs,
+            (0.11, 0.095),
+        );
+        if self.drag_hover_t <= 0.001 && self.drag_hover_kind.is_none() {
+            self.rendered_drag_hover = None;
         }
 
         // Delete confirmation: 125 ms in / 90 ms out; any menu, modal, or title edit replaces it.
@@ -2475,28 +2435,22 @@ impl AppState {
         {
             self.delete_confirm_open = false;
         }
-        let del_target = if self.delete_confirm_open { 1.0 } else { 0.0 };
-        let del_dur = if self.delete_confirm_open {
-            0.125
-        } else {
-            0.09
-        };
-        self.delete_confirm_t = move_linear(self.delete_confirm_t, del_target, dt_secs / del_dur);
-        self.delete_confirm_alpha = if self.delete_confirm_open {
-            ease_out_cubic(self.delete_confirm_t)
-        } else {
-            ease_out_quad(self.delete_confirm_t)
-        };
+        fade(
+            &mut self.delete_confirm_t,
+            &mut self.delete_confirm_alpha,
+            self.delete_confirm_open,
+            dt_secs,
+            (0.125, 0.09),
+        );
 
         // Export sheet 145 ms open / 105 ms close
-        let sheet_target = if self.save_sheet_open { 1.0 } else { 0.0 };
-        let sheet_dur = if self.save_sheet_open { 0.145 } else { 0.105 };
-        self.sheet_t = move_linear(self.sheet_t, sheet_target, dt_secs / sheet_dur);
-        self.sheet_alpha = if self.save_sheet_open {
-            ease_out_cubic(self.sheet_t)
-        } else {
-            ease_out_quad(self.sheet_t)
-        };
+        fade(
+            &mut self.sheet_t,
+            &mut self.sheet_alpha,
+            self.save_sheet_open,
+            dt_secs,
+            (0.145, 0.105),
+        );
 
         // Export mode tab switch (NATIVE | CUSTOM | GIF) 105 ms ease-out settle
         if std::mem::discriminant(&self.export_requested_mode)
@@ -2514,13 +2468,13 @@ impl AppState {
         self.trim_anim = ease_in_out_cubic(self.trim_t);
 
         // Inline title editor 135 ms ease-out open/close
-        let title_target = if self.editing_title { 1.0 } else { 0.0 };
-        self.title_edit_t = move_linear(self.title_edit_t, title_target, dt_secs / 0.135);
-        self.title_edit_alpha = if self.editing_title {
-            ease_out_cubic(self.title_edit_t)
-        } else {
-            ease_out_quad(self.title_edit_t)
-        };
+        fade(
+            &mut self.title_edit_t,
+            &mut self.title_edit_alpha,
+            self.editing_title,
+            dt_secs,
+            (0.135, 0.135),
+        );
 
         // Clean simple fade-in from #121316 after video aspect fit settles (ZERO vertical jump!)
         if self.switching_video {
@@ -2539,14 +2493,13 @@ impl AppState {
         self.load_fade_alpha = ease_out_quad(self.load_fade_t);
 
         // Picture-in-Picture HUD crossfade (160 ms enter / 130 ms exit)
-        let pip_target = if self.player.compact { 1.0 } else { 0.0 };
-        let pip_dur = if self.player.compact { 0.16 } else { 0.13 };
-        self.pip_t = move_linear(self.pip_t, pip_target, dt_secs / pip_dur);
-        self.pip_alpha = if self.player.compact {
-            ease_out_cubic(self.pip_t)
-        } else {
-            ease_out_quad(self.pip_t)
-        };
+        fade(
+            &mut self.pip_t,
+            &mut self.pip_alpha,
+            self.player.compact,
+            dt_secs,
+            (0.16, 0.13),
+        );
 
         // Folder playlist sort fade-out -> swap -> fade-in (80 ms out / 105 ms in).
         // "SORTING…" only appears if the fade-out fully finishes while sorting is still active.
@@ -2684,9 +2637,9 @@ impl AppState {
                 None => wake_in,
             });
         }
-        // Paused controls stay up by default. Shown only over the bar, they still have to leave,
-        // and so does a fullscreen pointer.
-        if self.settings.preferences.bar_area {
+        // Paused controls shown only over the bar still have to leave, and so does a fullscreen
+        // pointer.
+        if self.settings.preferences.bar_area && (self.hud_alpha > 0. || self.is_fullscreen) {
             let since = self.last_pointer_activity.max(self.last_pointer_move);
             let left = HUD_HOLD.saturating_sub(since.elapsed());
             if !left.is_zero() {
@@ -2714,12 +2667,27 @@ impl AppState {
     }
 
     pub fn show_toast(&mut self, message: String, is_error: bool, reveal_path: Option<PathBuf>) {
+        // One replacing another carries on at its opacity.
+        let shown = self.toast.as_ref().map_or(0.0, ToastNotice::alpha);
+        let now = Instant::now();
+        let head_start = ToastNotice::FADE_IN.mul_f32(1.0 - (1.0 - shown).sqrt());
         self.toast = Some(ToastNotice {
             message,
             is_error,
             reveal_path,
-            created_at: Instant::now(),
+            created_at: now.checked_sub(head_start).unwrap_or(now),
         });
+    }
+
+    /// Skip to the toast's fade-out.
+    pub fn dismiss_toast(&mut self) {
+        let Some(toast) = self.toast.as_mut().filter(|t| !t.closing()) else {
+            return;
+        };
+        match Instant::now().checked_sub(toast.ttl() - ToastNotice::FADE_OUT) {
+            Some(at) => toast.created_at = at,
+            None => self.toast = None,
+        }
     }
 
     /// File repeat resumes when A–B repeat or Trim ends.
@@ -3061,6 +3029,22 @@ pub fn frame_at(idx: &FrameIndex, secs: f64, origin_us: i64) -> Option<usize> {
 }
 
 #[inline]
+/// Fade `alpha` in on a cubic ease-out or out on a quadratic one, `secs` being (in, out).
+/// The two curves disagree halfway, so a reversal picks up at the opacity already on screen.
+fn fade(t: &mut f32, alpha: &mut f32, on: bool, dt: f32, secs: (f32, f32)) {
+    let ease = if on { ease_out_cubic } else { ease_out_quad };
+    if (ease(*t) - *alpha).abs() > 1e-3 {
+        let left = 1.0 - alpha.clamp(0.0, 1.0);
+        *t = 1.0 - if on { left.cbrt() } else { left.sqrt() };
+    }
+    *t = if on {
+        move_linear(*t, 1.0, dt / secs.0)
+    } else {
+        move_linear(*t, 0.0, dt / secs.1)
+    };
+    *alpha = ease(*t);
+}
+
 fn move_linear(cur: f32, target: f32, max_delta: f32) -> f32 {
     if (target - cur).abs() <= max_delta {
         target
@@ -3155,6 +3139,15 @@ mod playback_origin_tests {
     }
 
     const ORIGIN_US: i64 = 1_443_444;
+
+    /// `vide clip.mp4` from a terminal still gets a folder to list and watch.
+    #[test]
+    fn relative_paths_open_with_their_folder() {
+        let mut s = AppState::for_ui_test();
+        s.open_paths(vec![PathBuf::from("no-such-clip.mp4")]);
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(s.folder.current(), Some(&cwd.join("no-such-clip.mp4")));
+    }
 
     #[test]
     fn typed_trim_times_validate_before_snapping() {

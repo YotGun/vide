@@ -4,7 +4,7 @@ use media_core::{CustomSettings, MediaProbeInfo, Preset};
 pub(super) fn caption(ui: &mut egui::Ui, text: &str, color: Color32) {
     // egui's truncated Label adds its own tooltip. Paint a single line ourselves
     // so only the standard control tooltip appears when the text is elided.
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), mono(T_LABEL), color);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), mono(T_TEXT), color);
     job.wrap.max_width = ui.available_width();
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -16,12 +16,14 @@ pub(super) fn caption(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.painter().galley(rect.min, galley, color);
 }
 
-// Keep the distinguishing folder, sequence number and extension visible.
-pub(super) fn path_label(ui: &egui::Ui, r: Rect, text: &str, size: f32, color: Color32) {
+// Keep the distinguishing folder, sequence number and extension visible. Returns whether the
+// start had to be left out.
+pub(super) fn path_label(ui: &egui::Ui, r: Rect, text: &str, size: f32, color: Color32) -> bool {
     let p = ui.painter().with_clip_rect(r);
     let galley = p.layout_no_wrap(text.to_owned(), mono(size), color);
     let top = r.center().y - galley.size().y * 0.5;
-    if galley.size().x <= r.width() {
+    let cut = galley.size().x > r.width();
+    if !cut {
         p.galley(pos2(r.left(), top), galley, color);
     } else {
         let prefix = p.text(r.left_center(), Align2::LEFT_CENTER, "…", mono(size), color);
@@ -29,6 +31,7 @@ pub(super) fn path_label(ui: &egui::Ui, r: Rect, text: &str, size: f32, color: C
         p.with_clip_rect(visible)
             .galley(pos2(r.right() - galley.size().x, top), galley, color);
     }
+    cut
 }
 
 pub(super) fn field(
@@ -44,10 +47,10 @@ pub(super) fn field(
         r.shrink2(vec2(10., 2.)),
         egui::TextEdit::singleline(buf)
             .id(Id::new(("field", id)))
-            .font(mono(T_CONTROL))
+            .font(mono(T_TEXT))
             .hint_text(
                 egui::RichText::new(hint)
-                    .font(mono(T_CONTROL))
+                    .font(mono(T_TEXT))
                     .color(INK_FAINT),
             )
             .text_color(INK_STRONG)
@@ -58,9 +61,12 @@ pub(super) fn field(
     if resp.gained_focus() {
         resp.scroll_to_me(None);
     }
-    let focus =
-        ui.ctx()
-            .animate_bool_with_time(resp.id.with("active"), resp.has_focus(), HOVER_ANIM_SECS);
+    let focus = anim_bool(
+        ui.ctx(),
+        resp.id.with("active"),
+        resp.has_focus(),
+        HOVER_ANIM_SECS,
+    );
     ui.painter().rect_stroke(
         r,
         0.,
@@ -88,7 +94,7 @@ pub(super) fn custom_error(
 ) -> Option<&'static str> {
     let bytes = s.limit()?;
     if bytes == 0 {
-        return Some("ENTER A POSITIVE SIZE IN MB");
+        return Some("ENTER A SIZE IN MB");
     }
     if ffmpeg_worker::target_budget(
         bytes,
@@ -97,7 +103,7 @@ pub(super) fn custom_error(
     )
     .is_none()
     {
-        return Some("INCREASE MB OR SHORTEN THE SELECTION");
+        return Some("TOO SMALL FOR THIS LENGTH");
     }
     None
 }
@@ -139,7 +145,8 @@ pub(super) fn quality(
         .and_then(|v| v.avg_frame_rate.or(v.r_frame_rate))
         .map_or(0., |r| r.as_f64());
     let target = s.preset == Preset::Target;
-    let fade = ease_hover(ui.ctx().animate_bool_with_time(
+    let fade = ease_hover(anim_bool(
+        ui.ctx(),
         Id::new(id("reveal")),
         target,
         HOVER_ANIM_SECS,
@@ -156,14 +163,14 @@ pub(super) fn quality(
             slot.left_center(),
             Align2::LEFT_CENTER,
             hint,
-            mono(T_LABEL),
+            mono(T_TEXT),
             with_alpha(INK_MUTED, 1. - fade),
         );
         ui.painter().text(
             slot.right_center(),
             Align2::RIGHT_CENTER,
             "MP4  /  RE-ENCODE",
-            mono(T_LABEL),
+            mono(T_TEXT),
             with_alpha(INK_MUTED, 1. - fade),
         );
     }
@@ -171,7 +178,7 @@ pub(super) fn quality(
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(slot), |ui| {
             ui.multiply_opacity(fade);
             if !target {
-                ui.disable()
+                deactivate(ui)
             }
             artcraft_form_row(ui, "TARGET MB", w, |ui| {
                 let key = Id::new(id("size"));
@@ -195,7 +202,7 @@ pub(super) fn quality(
                         r.left_center(),
                         Align2::LEFT_CENTER,
                         label,
-                        mono(T_LABEL),
+                        mono(T_TEXT),
                         DANGER_RED,
                     );
                     ui.interact(r, key.with("error"), Sense::hover())
@@ -278,7 +285,7 @@ pub(super) fn quality(
         sum_r.left_center(),
         Align2::LEFT_CENTER,
         "OUTPUT",
-        mono(T_LABEL),
+        mono(T_TEXT),
         INK_FAINT,
     );
     let val_r = Rect::from_min_max(pos2(sum_r.min.x + 78.0, sum_r.min.y), sum_r.max);
@@ -286,7 +293,7 @@ pub(super) fn quality(
         val_r.right_center(),
         Align2::RIGHT_CENTER,
         &summary,
-        mono(T_LABEL),
+        mono(T_TEXT),
         INK_MUTED,
     );
     old != *s
@@ -298,20 +305,13 @@ fn detail_row(ui: &mut egui::Ui, w: f32, label: &str, text: &str, color: Color32
         row.left_center(),
         Align2::LEFT_CENTER,
         label,
-        mono(T_LABEL),
+        mono(T_TEXT),
         INK_FAINT,
     );
     let r = Rect::from_min_max(row.min + vec2(78., 0.), row.max);
-    path_label(ui, r, text, T_LABEL, color);
-    let resp = ui.interact(r, Id::new(("quick_detail", label)), Sense::hover());
-    if ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), mono(T_LABEL), color)
-        .size()
-        .x
-        > r.width()
-    {
-        resp.artcraft_tip(text);
+    if path_label(ui, r, text, T_TEXT, color) {
+        ui.interact(r, Id::new(("quick_detail", label)), Sense::hover())
+            .artcraft_tip(text);
     }
 }
 
@@ -361,7 +361,7 @@ fn native_summary(ui: &mut egui::Ui, s: &AppState, w: f32, dur: i64) {
             (
                 "SELECTION",
                 if dur > 0 {
-                    format_micros_hms_ms(s.export_totals().1)
+                    format_micros_hms_ms(s.export_us())
                 } else {
                     "—".into()
                 },
@@ -372,16 +372,12 @@ fn native_summary(ui: &mut egui::Ui, s: &AppState, w: f32, dur: i64) {
 
 fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str) -> bool {
     const TOKENS: &[(&str, &str, &str)] = &[
-        ("{name}", "+{NAME}", "SOURCE FILENAME"),
-        (
-            "{index:03}",
-            "+{INDEX:03}",
-            "ZERO-PADDED COUNTER (001, 002…)",
-        ),
-        ("{in}", "+{IN}", "TRIM IN TIMESTAMP"),
-        ("{out}", "+{OUT}", "TRIM OUT TIMESTAMP"),
-        ("{date}", "+{DATE}", "LOCAL DATE (YYYY-MM-DD)"),
-        ("{time}", "+{TIME}", "LOCAL TIME (HH-MM-SS)"),
+        ("{name}", "+NAME", "FILE NAME"),
+        ("{index:03}", "+INDEX", "COUNTER"),
+        ("{in}", "+IN", "TRIM START"),
+        ("{out}", "+OUT", "TRIM END"),
+        ("{date}", "+DATE", "DATE"),
+        ("{time}", "+TIME", "TIME"),
     ];
     let left_offset = 78.0;
     let avail_w = (w - left_offset).max(80.0);
@@ -390,7 +386,7 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
     for &(tok, label, desc) in TOKENS {
         let chip_w = ui
             .painter()
-            .layout_no_wrap(label.to_owned(), mono(T_MICRO), INK_MUTED)
+            .layout_no_wrap(label.to_owned(), mono(T_TEXT), INK_MUTED)
             .size()
             .x
             + 10.0;
@@ -414,7 +410,7 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
                 line.left_center(),
                 Align2::LEFT_CENTER,
                 "TOKENS",
-                mono(T_LABEL),
+                mono(T_TEXT),
                 INK_PRIMARY,
             );
         }
@@ -424,7 +420,8 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
             let resp = ui
                 .interact(r, Id::new((id_prefix, "tok", tok)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+            let ht = ease_out_quad(anim_bool(
+                ui.ctx(),
                 Id::new((id_prefix, "tok_h", tok)),
                 resp.hovered(),
                 HOVER_ANIM_SECS,
@@ -441,11 +438,10 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
                 r.center(),
                 Align2::CENTER_CENTER,
                 label,
-                mono(T_MICRO),
+                mono(T_TEXT),
                 lerp_color(INK_PRIMARY, INK_STRONG, ht),
             );
-            resp.clone()
-                .artcraft_tip(format!("INSERT {} — {desc}", tok.to_uppercase()));
+            resp.clone().artcraft_tip(desc);
             if resp.clicked() {
                 if !pattern.is_empty() && !pattern.ends_with(['_', '-', ' ']) {
                     pattern.push('_');
@@ -463,21 +459,14 @@ fn token_chips(ui: &mut egui::Ui, w: f32, pattern: &mut String, id_prefix: &str)
 }
 
 fn token_chips_height(ui: &egui::Ui, w: f32) -> f32 {
-    const LABELS: &[&str] = &[
-        "+{NAME}",
-        "+{INDEX:03}",
-        "+{IN}",
-        "+{OUT}",
-        "+{DATE}",
-        "+{TIME}",
-    ];
+    const LABELS: &[&str] = &["+NAME", "+INDEX", "+IN", "+OUT", "+DATE", "+TIME"];
     let avail_w = (w - 78.0).max(80.0);
     let mut rows = 1usize;
     let mut row_w = 0.0_f32;
     for &label in LABELS {
         let chip_w = ui
             .painter()
-            .layout_no_wrap(label.to_owned(), mono(T_MICRO), INK_MUTED)
+            .layout_no_wrap(label.to_owned(), mono(T_TEXT), INK_MUTED)
             .size()
             .x
             + 10.0;
@@ -588,7 +577,8 @@ fn quick_fields(
     let show_tokens = field_focused || pointer_in_tokens;
     ui.ctx()
         .data_mut(|d| d.insert_temp(tokens_open_key, show_tokens));
-    let tokens_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+    let tokens_t = ease_out_cubic(anim_bool(
+        ui.ctx(),
         Id::new((id_prefix, "tokens_anim")),
         show_tokens,
         if reset { 0.0 } else { 0.18 },
@@ -607,7 +597,7 @@ fn quick_fields(
         child.set_clip_rect(child.clip_rect().intersect(slot));
         child.multiply_opacity(tokens_t);
         if !show_tokens {
-            child.disable();
+            deactivate(&mut child);
         }
         child.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let inserted = token_chips(&mut child, w, &mut q.pattern, id_prefix);
@@ -619,12 +609,7 @@ fn quick_fields(
     }
     ui.add_space(4.);
     if !sel.is_empty() {
-        let first = if s.settings.quick.join {
-            &sel
-        } else {
-            &sel[..1]
-        };
-        match s.preview_path(q, first) {
+        match s.preview_path(q, &sel) {
             Ok(path) => detail_row(
                 ui,
                 w,
@@ -671,9 +656,7 @@ fn quick_fields(
         "settings_quick_mode_transition"
     });
     let target = if q.custom { 1. } else { 0. };
-    let animated = ui
-        .ctx()
-        .animate_value_with_time(id, target, if reset { 0. } else { 0.14 });
+    let animated = anim_value(ui.ctx(), id, target, if reset { 0. } else { 0.14 });
     let mix = if reset { target } else { ease_hover(animated) };
     #[cfg(test)]
     if id_prefix == "quick" {
@@ -689,7 +672,7 @@ fn quick_fields(
         child.set_clip_rect(child.clip_rect().intersect(panel));
         child.multiply_opacity(alpha);
         if q.custom != custom {
-            child.disable();
+            deactivate(&mut child);
         }
         if custom {
             quality(
@@ -713,7 +696,7 @@ fn quick_fields(
 /// Inline Quick Export Preset form embedded directly inside `Settings → Export`.
 pub(super) fn quick_inline(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     let mut q = s.quick_draft.clone();
-    let dur = s.longest_export_us();
+    let dur = s.export_us();
     let (browse, valid) = quick_fields(ui, s, &mut q, w, dur, false, "set_quick");
     ui.add_space(10.0);
     let (footer, _) = ui.allocate_exact_size(vec2(w, H_BAR_BTN), Sense::hover());
@@ -744,7 +727,7 @@ pub(super) fn quick_inline(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
 
 pub(super) fn quick(ui: &mut egui::Ui, s: &mut AppState, w: f32, h: f32, reset: bool) {
     let mut q = s.quick_draft.clone();
-    let dur = s.longest_export_us();
+    let dur = s.export_us();
     let mut browse = false;
     let mut valid = true;
     menu_scroll(ui, "quick_settings", reset)

@@ -1,6 +1,6 @@
 name = "vide"
 productName = "vide"
-version = "0.4.1"
+version = "0.5.0"
 identifier = "io.github.yotgun.vide"
 publisher = "YotGun"
 homepage = "https://github.com/YotGun/vide"
@@ -8,7 +8,7 @@ description = "A fast, borderless native Rust desktop media viewer with video tr
 outDir = "./dist"
 binariesDir = "./target/pkg-stage/windows/vide"
 formats = ["nsis"]
-beforePackagingCommand = "pwsh -NoProfile -File scripts/release.ps1 windows-stage"
+beforePackagingCommand = "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 windows-stage"
 icons = ["resources/vide.ico", "resources/logo.png"]
 resources = [
   { src = "target/pkg-stage/windows/vide/*.dll", target = "." },

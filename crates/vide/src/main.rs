@@ -1006,7 +1006,8 @@ impl VideApp {
             start_window_drag: false,
         };
         let full_output = rt.egui_ctx.run(raw_input, |ctx| {
-            ui_out = ui::draw_ui(ctx, &mut self.state);
+            // A second pass, laid out again, sees none of the first one's clicks.
+            ui_out = ui::draw_ui(ctx, &mut self.state).after(&ui_out);
             if let Some(text) = self.state.req_copy_diagnostics.take() {
                 ctx.copy_text(text);
             }
@@ -1400,7 +1401,10 @@ impl ApplicationHandler<UserEvent> for VideApp {
                 state: ElementState::Pressed,
                 button: MouseButton::Back | MouseButton::Forward,
                 ..
-            } if !self.state.save_sheet_open => {
+            } if !self.state.save_sheet_open
+                && !self.state.settings_open
+                && !self.state.delete_confirm_open =>
+            {
                 if matches!(
                     event,
                     WindowEvent::MouseInput {

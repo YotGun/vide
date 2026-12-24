@@ -46,6 +46,7 @@ Check [GitHub Releases](https://github.com/YotGun/vide/releases) for available b
 
 - **Navigation menu** to see files in current folder.
 - **Next / previous video**.
+- **Frame-exact trimming** that can keep several parts of one video and join them into a single file.
 - **Varying export quality** either in native, custom, or target file size. GIF exports are also supported.
 - **Copying / screenshotting a frame**
 - **Zero internet usage** unless you manually click check for updates.
@@ -54,7 +55,7 @@ Check [GitHub Releases](https://github.com/YotGun/vide/releases) for available b
 
 Press `T` to enter Trim mode. Step with `,` and `.`, mark the first frame with `I` and the last with `O`, then press `Ctrl+E`. Both marked frames are included.
 
-**Keep several parts of a video.** Click **SPLIT** or press `X` to cut the segment in two at the playhead. Then drag the handles to shorten either side, or click the bin or press `Delete` to remove the active segment. To bring back footage, hover over an empty stretch of the timeline and click **+**, or press `N`. With two or more segments, a chip in the Trim bar opens the segments list. There you can rename, skip or delete segments and choose **JOINED** for one file or **SEPARATE FILES** for one each. Playback skips the removed parts, so what you watch is what you export.
+**Keep several parts of a video.** Click **SPLIT** or press `X` to cut the segment in two at the playhead. Then drag the handles to shorten either side, or click the bin or press `Delete` to remove the active segment. To bring back footage, hover over an empty stretch of the timeline and click **+**, or press `N`. With two or more segments, a chip in the Trim bar opens the segments list. There you can rename, skip or delete segments. They export as one joined file. Playback skips the removed parts, so what you watch is what you export.
 
 Click **IN** or **OUT** to enter seconds or a timestamp such as `01:23.500`. Press Enter to apply or Escape to cancel. vide snaps to the nearest frame and keeps the previous selection if the time is invalid.
 
@@ -73,9 +74,9 @@ vide stages each clip in its own temporary folder. It verifies the clip before p
 
 **Custom** re-encodes to MP4. High, Medium and Low balance detail against size. Target sets a maximum in decimal MB for the complete file, including audio and container overhead. FPS and resolution start at Source and only reduce the source. A failed size check leaves the destination untouched.
 
-**Quick Export** saves your folder, naming pattern and Native or Custom settings. Click **Quick Export** or press `Ctrl+Shift+E` to immediately queue the current selection using your saved preset (or defaults beside the source file). Configure it anytime under **… → Quick Export Settings** or **Settings → Export**, and review progress and results with `Ctrl+J`. Changes in the one-off sheet stay separate.
+**Quick Export** saves your folder, naming pattern and Native or Custom settings. Click **Quick Export** or press `Ctrl+Shift+E` to immediately queue the current selection using your saved preset (or defaults beside the source file). Configure it anytime under **… → Quick Export Settings** or **Settings → Export**, and review progress and results with `Ctrl+J`. Changes in the one-off sheet stay separate. File names can use `{name}`, `{index}` or `{index:03}`, `{in}`, `{out}`, `{date}` and `{time}`.
 
-**Trim tools** live under the **…** button beside **Quick Export**. Press `Ctrl+U` to open Quick Export settings, review the queue, or fit the selection. Segments live in the list beside it. The waveform appears automatically for videos with audio. IN and OUT stay set when you leave Trim. Opening another file resets them, including when you return to the previous video. Two or more segments are remembered for each file. **Snap for Copy** lives in the one-off **Native** export sheet.
+**Trim tools** live under the **…** button beside **Quick Export**. Press `Ctrl+U` to open Quick Export settings, review the queue, or fit the selection. Segments live in the list beside it. The waveform appears automatically for videos with audio. IN and OUT stay set when you leave Trim. Opening another file clears the whole trim, including its segments, also when you return to the previous video. **Snap for Copy** lives in the one-off **Native** export sheet.
 
 **GIF** builds a palette from the clip, with adjustable frame rate, width, colour count, dithering and looping.
 
@@ -84,13 +85,16 @@ vide stages each clip in its own temporary folder. It verifies the clip before p
 ## Screenshots
 
 ### Borderless playback
-![vide playing a 1080p60 clip with the redesigned HUD, folder counter, camera split button, pin window, and picture-in-picture controls](docs/screenshots/playback.png)
+![vide showing a 1080p60 clip with the playback bar, folder counter, camera, pin window and picture-in-picture controls](docs/screenshots/playback.png)
 
 ### Frame-by-frame trimming
-![Trim mode with live audio waveform, IN and OUT timestamps, undo/redo controls, Quick Export, and a 6.42-second selection](docs/screenshots/trim-mode.png)
+![Trim mode with three segments on the audio waveform, IN and OUT timestamps, split, add and delete buttons, undo/redo and Quick Export](docs/screenshots/trim-mode.png)
+
+### Several segments in one export
+![The segments list open above the Trim bar, with a checkbox, name, time range and delete button for each of three segments](docs/screenshots/segments.png)
 
 ### Native export & smart render
-![Export Clip modal showing a 385-frame selection, Smart Render lossless middle copy, Snap to Lossless Keyframes, and MP4 output details](docs/screenshots/export-sheet.png)
+![Export window for three segments with a total of 463 frames, Smart Render with a lossless middle, and MP4 output details](docs/screenshots/export-sheet.png)
 
 ### Custom MP4 & target size export
 ![Custom export tab with High, Medium, Low, and Target MB size presets plus FPS and resolution caps](docs/screenshots/export-custom.png)
@@ -105,17 +109,19 @@ vide stages each clip in its own temporary folder. It verifies the clip before p
 ![Media Info and Diagnostics modal showing container, video, and audio stream metadata](docs/screenshots/media-info.png)
 
 ### Start screen
-![vide v0.4.1 start screen with Open File, Settings, and Keybinds shortcuts](docs/screenshots/main-menu.png)
+![vide v0.5.0 start screen with Open File, Settings, and Keybinds shortcuts](docs/screenshots/main-menu.png)
 
 ---
 
 ## Controls & Shortcuts
 
-Press `?` during playback for the complete reference, including remapping and conflict detection. On macOS use Command for Ctrl shortcuts. See the [player and trimming guide](docs/player-and-trim.md) for setup, naming tokens, behavior and verification.
+Press `?` during playback for the complete reference, including remapping and conflict detection. On macOS use Command for Ctrl shortcuts.
+
+The controls show while the pointer is over the bar. To bring them up on any mouse movement, set **Settings → Window & Controls → Show Controls** to **On Mouse Move**. Other settings there and under **Playback** include opening files at the last window size and a skip interval from 1 to 30 seconds.
 
 | Action | Shortcut / Gesture |
 | --- | --- |
-| Toggle HUD visibility | Single-click video (move mouse to reveal again) |
+| Toggle HUD visibility | Single-click video (move the pointer over the bar to reveal again) |
 | Drag borderless window | Click and drag video or top strip |
 | Toggle Fullscreen | `F` or Double-click video |
 | Play / Pause / temporarily accelerate | Tap `Space` / hold it for 2× during playback |
@@ -133,6 +139,8 @@ Press `?` during playback for the complete reference, including remapping and co
 | Toggle Trim mode | `T` |
 | Set Trim In / Out point | `I` / `O` |
 | Jump to IN / OUT | `Shift+I` / `Shift+O` |
+| Split segment / New segment / Delete segment | `X` / `N` / `Del` in Trim mode |
+| Previous / Next segment | `Shift+,` / `Shift+.` |
 | Undo / Redo trim change | `Ctrl+Z` / `Ctrl+Y` |
 | Zoom / Pan timeline | `Ctrl+Scroll` / `Scroll` |
 | Fit selection / Full timeline | `Shift+F` / `Shift+R` |
@@ -152,8 +160,8 @@ Press `?` during playback for the complete reference, including remapping and co
 
 ### 1. Prerequisites
 
-- **OS**: Windows 10 / 11 (x64), macOS or Linux (X11/Wayland). On macOS, install the runtime with `brew install mpv ffmpeg`; on Linux, install `libmpv-dev` (or your distro's mpv library) and `ffmpeg`. The Windows-specific steps below are only needed on Windows.
-- **Rust Toolchain**: Rust `1.88+` (Edition 2024) via [rustup](https://rustup.rs/). Building on Windows itself uses the `x86_64-pc-windows-msvc` target and Visual Studio C++ Build Tools. Windows release packages can also be cross-compiled from macOS (see [Package Releases](#5-package-releases)).
+- **OS**: Windows 10 / 11 (x64), macOS or Linux (X11/Wayland). On macOS, install the runtime with `brew install mpv ffmpeg`; on Linux, install `libmpv-dev` (or your distro's mpv library), `ffmpeg`, `pkg-config` and `libxkbcommon-dev`. The Windows-specific steps below are only needed on Windows.
+- **Rust Toolchain**: Rust `1.88+` (Edition 2024) via [rustup](https://rustup.rs/). Building on Windows itself uses the `x86_64-pc-windows-msvc` target and Visual Studio C++ Build Tools with the **Desktop development with C++** workload. Windows release packages can also be cross-compiled from macOS (see [Package Releases](#5-package-releases)).
 
 ### Windows runtime
 
@@ -174,23 +182,30 @@ git clone https://github.com/YotGun/vide.git
 cd vide
 ```
 
-### 3. Place Runtime Binaries
+### 3. Build & Run
 
-For a complete local build on Windows, run `pwsh -File scripts/release.ps1 windows-stage` and launch `target/pkg-stage/windows/vide/vide.exe`. Both `cargo packager` and the portable packaging script use this same staging step.
-
-For manual Windows development, put `libmpv-2.dll` and the contents of the FFmpeg archive's `bin/` directory in the repository's `runtime/` folder. Shared builds require the accompanying DLLs. If the Vulkan loader is missing on your PC, place the x64 `vulkan-1.dll` next to the built `vide.exe`. vide checks the executable directory before searching runtime folders and `PATH`.
-
-### 4. Build & Run (Release)
+On Windows, one script builds vide and puts it in `target\pkg-stage\windows\vide` with libmpv, FFmpeg and everything else it needs. It works in the PowerShell that comes with Windows. On Windows 10 it also needs [7-Zip](https://www.7-zip.org/).
 
 ```powershell
-cargo build --workspace --release
-.\target\release\vide.exe
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+.\target\pkg-stage\windows\vide\vide.exe
 ```
 
-You can also pass a file or folder directly on the command line:
+On macOS and Linux, vide uses the libmpv and FFmpeg you installed in step 1:
+
+```bash
+cargo build --release --locked -p vide
+./target/release/vide
+```
+
+You can also pass a file or folder directly on the command line, such as `vide clip.mp4`.
+
+### 4. Develop on Windows
+
+To run vide straight from Cargo, put `libmpv-2.dll` and the contents of the FFmpeg archive's `bin/` directory in the repository's `runtime/` folder. Shared builds require the accompanying DLLs. If the Vulkan loader is missing on your PC, place the x64 `vulkan-1.dll` next to the built `vide.exe`. vide checks the executable directory before searching runtime folders and `PATH`.
 
 ```powershell
-.\target\release\vide.exe "D:\Clips\sample.mp4"
+cargo run --release -p vide
 ```
 
 ### 5. Package Releases
@@ -236,7 +251,7 @@ The Windows 0.2.0 check covered playback through libmpv's null video output, sin
 ```text
 crates/
 ├── media-core      # Rational timestamps (i128), FrameIndex, TrimSelection, ExportPlan, PlaybackBackend trait
-├── media-index     # MP4/MOV header index, streaming cancellable ffprobe packet indexer & stream prober
+├── media-index     # MP4/MOV header and MKV/WebM block index, streaming cancellable ffprobe packet indexer & stream prober
 ├── navigation      # Implicit folder playlist, Explorer natural sort, debounced notify folder watcher
 ├── media-library   # Bundled SQLite store (resume positions, recents, cached frame indexes, settings, HW encoders)
 ├── ffmpeg-worker   # Tool discovery, HW encoder probing, Native, Custom and GIF planning, encoding and verification
@@ -271,4 +286,4 @@ Windows and macOS packages include third-party notices. Linux uses system media 
 - **HEVC** has no Smart Render path. Cuts that cannot use stream copy or an edit list require a full encode.
 - **HDR**: video is drawn through an 8-bit buffer, so HDR/EDR output isn't supported yet.
 - **Windows hardware decoding** may copy frames through system memory on some GPUs (unverified across vendors).
-- **MKV/TS indexing** still reads the whole file once (it's cached afterwards).
+- **TS indexing** still reads the whole file once (it's cached afterwards). So do a few MKV files, such as those with compressed or encrypted video tracks.

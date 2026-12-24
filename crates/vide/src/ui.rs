@@ -55,11 +55,9 @@ const INVERT_BG: Color32 = Color32::from_rgb(246, 246, 244);
 const INVERT_BG_HOVER: Color32 = Color32::from_rgb(206, 205, 202);
 const INVERT_FG: Color32 = Color32::from_rgb(11, 11, 12); // #0B0B0C
 
-// Typography scale (strictly quantized 4-size JetBrains Mono system)
-const T_MICRO: f32 = 9.5;
-const T_LABEL: f32 = 10.5;
-const T_CONTROL: f32 = 11.0;
-const T_SHEET_TITLE: f32 = 16.0;
+// The only two text sizes. Ink, not size, tells a label from its value.
+const T_TEXT: f32 = 11.0;
+const T_TITLE: f32 = 16.0;
 
 // Dedicated right scrollbar gutter carved out of panel padding (never resizes menus or content)
 const SCROLL_GUTTER: f32 = 10.0;
@@ -100,9 +98,60 @@ fn ease_hover(t: f32) -> f32 {
     ease_out_quad(t)
 }
 
+/// Whether `id` was on screen a moment ago. egui only advances an animation while its widget is
+/// drawn, so one that went away mid-hover would come back lit and fade from there.
+fn seen_last_pass(ctx: &egui::Context, id: Id) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let last = ctx.data_mut(|d| {
+        let slot = d.get_temp_mut_or_insert_with(id.with("anim_pass"), || pass);
+        std::mem::replace(slot, pass)
+    });
+    pass.saturating_sub(last) <= 1
+}
+
+/// Take input away from something that is fading out. `Ui::disable` also halves every colour, so
+/// a closing panel would go dark at once; egui skips that only while a pass is being thrown away.
+fn deactivate(ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    ctx.request_discard("deactivate");
+    ui.disable();
+    ctx.output_mut(|o| o.request_discard_reasons.pop());
+}
+
+/// `animate_bool_with_time` for widgets that come and go: they reappear settled.
+fn anim_bool(ctx: &egui::Context, id: Id, on: bool, secs: f32) -> f32 {
+    let secs = if seen_last_pass(ctx, id) { secs } else { 0.0 };
+    ctx.animate_bool_with_time(id, on, secs)
+}
+
+/// `animate_value_with_time` for widgets that come and go: they reappear settled.
+fn anim_value(ctx: &egui::Context, id: Id, to: f32, secs: f32) -> f32 {
+    if seen_last_pass(ctx, id) {
+        ctx.animate_value_with_time(id, to, secs)
+    } else {
+        ctx.animate_value_with_time(id, to, 0.0);
+        to
+    }
+}
+
 const SCRUBBER_TAU_CLICK: f32 = 0.045;
 const SCRUBBER_TAU_DRAG: f32 = 0.022;
 const SCRUBBER_EPS: f32 = 0.00025;
+
+/// A panel of `size` around `center` with its corner on the pixel grid. In a window of odd size a
+/// centred one sits on half pixels, and its rules and fills then round apart.
+fn centered_panel(center: Pos2, size: egui::Vec2) -> Rect {
+    Rect::from_min_size((center - size * 0.5).round(), size)
+}
+
+/// Time to advance hand-stepped motion by; nothing when the same frame is laid out again.
+fn frame_dt(ctx: &egui::Context, max: f32) -> f32 {
+    if ctx.output(|o| o.num_completed_passes) > 0 {
+        0.0
+    } else {
+        ctx.input(|i| i.stable_dt).clamp(0.001, max)
+    }
+}
 
 /// Frame-rate-independent exponential ease-out for scrubbers, trim handles, and progress bars.
 /// Keeps requesting repaints until settled within `SCRUBBER_EPS`, then snaps cleanly to idle.
@@ -114,7 +163,7 @@ fn smooth_scrubber(ctx: &egui::Context, id: Id, target: f32, tau_secs: f32, rese
             if diff.abs() <= SCRUBBER_EPS {
                 target
             } else {
-                let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.033);
+                let dt = frame_dt(ctx, 0.033);
                 let step = 1.0 - (-dt / tau_secs.max(0.001)).exp();
                 let v = cur + diff * step;
                 if (target - v).abs() <= SCRUBBER_EPS {
@@ -173,6 +222,17 @@ pub struct UiOutput {
     pub video_double_clicked: bool,
     pub video_right_clicked: Option<Pos2>,
     pub start_window_drag: bool,
+}
+
+impl UiOutput {
+    /// This pass, with what was clicked in an earlier pass of the same frame.
+    pub fn after(mut self, earlier: &Self) -> Self {
+        self.video_clicked |= earlier.video_clicked;
+        self.video_double_clicked |= earlier.video_double_clicked;
+        self.video_right_clicked = self.video_right_clicked.or(earlier.video_right_clicked);
+        self.start_window_drag |= earlier.start_window_drag;
+        self
+    }
 }
 
 #[inline]
@@ -263,7 +323,7 @@ pub fn apply_artcraft_theme(ctx: &egui::Context) {
 
     // Crisp monochrome tooltips matching ArtCraft
     ctx.style_mut(|style| {
-        style.interaction.tooltip_delay = 0.38;
+        style.interaction.tooltip_delay = TIP_DELAY as f32;
         let scroll = &mut style.spacing.scroll;
         scroll.floating = true;
         scroll.bar_width = 4.0;
@@ -337,6 +397,7 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
         out.pointer_over_controls = true;
     } else if state.load_fade_alpha > 0.005 {
         egui::Area::new(Id::new("video_load_fade_veil"))
+            .fade_in(false)
             .fixed_pos(screen.min)
             .interactable(false)
             .order(Order::Background)
@@ -357,30 +418,25 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
     if top_hovered && !state.ui_manually_hidden {
         out.pointer_over_controls = true;
     }
-    let top_alpha = if !video_active {
-        1.0
-    } else if state.ui_manually_hidden {
-        if top_btns_hovered { 0.96 } else { 0.0 }
-    } else if top_hovered {
-        1.0
-    } else {
-        state.hud_alpha
-    };
-    let top_alpha = top_alpha * (1.0 - state.pip_alpha);
+    // They fade with the bar, and alone when the pointer comes for them.
+    let top_wanted = !video_active
+        || if state.ui_manually_hidden {
+            top_btns_hovered
+        } else {
+            top_hovered
+        };
+    let top_t = ctx.animate_bool_with_time(
+        Id::new("top_overlay_alone"),
+        top_wanted,
+        if top_wanted { 0.125 } else { 0.155 },
+    );
+    let top_alpha = state.hud_alpha.max(ease_out_quad(top_t)) * (1.0 - state.pip_alpha);
     if top_alpha > 0.01 {
         draw_top_overlay(ctx, state, screen, top_alpha, &mut out);
     }
 
     // Side folder arrows (invisible by default; pop in only on open / switch / side approach)
-    if video_active
-        && !state.player.compact
-        && state.pip_alpha < 0.05
-        && !state.save_sheet_open
-        && !state.settings_open
-        && state.settings_alpha <= 0.01
-        && !diagnostics_open
-        && draw_edge_arrows(ctx, state, screen)
-    {
+    if video_active && draw_edge_arrows(ctx, state, screen) {
         out.pointer_over_controls = true;
     }
 
@@ -460,10 +516,12 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
     if state.drag_hover_alpha > 0.01 {
         osd::draw_drag_hover(ctx, state, screen);
     }
+    draw_hover_tips(ctx);
 
     // Subtle cinema darken veil during fullscreen enter/exit transitions
     if state.fs_veil_alpha > 0.005 {
         egui::Area::new(Id::new("fullscreen_transition_veil"))
+            .fade_in(false)
             .fixed_pos(screen.min)
             .interactable(false)
             .order(Order::Debug)
@@ -559,7 +617,7 @@ fn draw_audio_backdrop(ctx: &egui::Context, state: &AppState, screen: Rect) {
     let mut next_y = info_top;
     if !stem.is_empty() {
         let max_w = (screen.width() - 80.0).max(120.0);
-        let g = painter.layout(stem.to_uppercase(), mono(T_CONTROL), INK_PRIMARY, max_w);
+        let g = painter.layout(stem.to_uppercase(), mono(T_TEXT), INK_PRIMARY, max_w);
         next_y = info_top + g.size().y + 8.0;
         painter.galley(pos2(center.x - g.size().x * 0.5, info_top), g, INK_PRIMARY);
     }
@@ -587,7 +645,7 @@ fn draw_audio_backdrop(ctx: &egui::Context, state: &AppState, screen: Rect) {
         specs.push(format!("{} KB/S", bps / 1000));
     }
     if !specs.is_empty() {
-        let spec_g = painter.layout_no_wrap(specs.join("  ·  "), mono(T_LABEL), INK_MUTED);
+        let spec_g = painter.layout_no_wrap(specs.join("  /  "), mono(T_TEXT), INK_MUTED);
         if next_y + spec_g.size().y <= bar_top {
             painter.galley(
                 pos2(center.x - spec_g.size().x * 0.5, next_y),
@@ -655,7 +713,8 @@ fn landing_open_bar(ui: &mut egui::Ui, rect: Rect, loading: bool) -> bool {
     } else {
         resp
     };
-    let ht = ease_hover(ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(anim_bool(
+        ui.ctx(),
         Id::new("landing_open_btn_h"),
         enabled && (resp.hovered() || resp.has_focus()),
         HOVER_ANIM_SECS,
@@ -675,7 +734,7 @@ fn landing_open_bar(ui: &mut egui::Ui, rect: Rect, loading: bool) -> bool {
         pos2(rect.min.x + LANDING_PAD, rect.center().y),
         Align2::LEFT_CENTER,
         if loading { "LOADING" } else { "OPEN FILE" },
-        mono(T_CONTROL),
+        mono(T_TEXT),
         fg,
     );
     if enabled {
@@ -683,7 +742,7 @@ fn landing_open_bar(ui: &mut egui::Ui, rect: Rect, loading: bool) -> bool {
             pos2(rect.max.x - LANDING_PAD, rect.center().y),
             Align2::RIGHT_CENTER,
             "↗",
-            mono(T_CONTROL),
+            mono(T_TEXT),
             fg,
         );
     }
@@ -708,14 +767,14 @@ fn landing_content(
     let width = landing_width(screen.width());
     let err_w = width - LANDING_PAD * 2.0;
     let message =
-        error.map(|text| painter.layout(text.to_uppercase(), mono(T_CONTROL), DANGER_RED, err_w));
+        error.map(|text| painter.layout(text.to_uppercase(), mono(T_TEXT), DANGER_RED, err_w));
     let error_h = message
         .as_ref()
         .map(|galley| galley.size().y)
         .unwrap_or(0.0);
     let shown = recents.len().min(MAX_RECENTS);
     let height = landing_body_height(shown, error_h);
-    let panel = Rect::from_center_size(screen.center(), vec2(width, height));
+    let panel = centered_panel(screen.center(), vec2(width, height));
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(panel), |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -731,16 +790,16 @@ fn landing_content(
 
         let text_x = icon_center.x + LANDING_ICON * 0.5 + S_LG;
         let eyebrow_g =
-            painter.layout_no_wrap("01  /  MEDIA VIEWER".to_owned(), mono(T_LABEL), INK_FAINT);
+            painter.layout_no_wrap("01  /  MEDIA VIEWER".to_owned(), mono(T_TEXT), INK_FAINT);
         let ver_g = painter.layout_no_wrap(
             concat!("V", env!("CARGO_PKG_VERSION")).to_owned(),
-            mono(T_LABEL),
+            mono(T_TEXT),
             INK_FAINT,
         );
-        let title_g = painter.layout_no_wrap("VIDE".to_owned(), mono(T_SHEET_TITLE), INK_STRONG);
+        let title_g = painter.layout_no_wrap("VIDE".to_owned(), mono(T_TITLE), INK_STRONG);
         let sub_g = painter.layout_no_wrap(
             "DROP A VIDEO OR AUDIO FILE ANYWHERE.".to_owned(),
-            mono(T_LABEL),
+            mono(T_TEXT),
             INK_MUTED,
         );
         let gap = 6.0;
@@ -788,7 +847,7 @@ fn landing_content(
                 pos2(hdr.min.x + LANDING_PAD, hdr.center().y),
                 Align2::LEFT_CENTER,
                 "02  /  RECENT",
-                mono(T_LABEL),
+                mono(T_TEXT),
                 INK_FAINT,
             );
             let clr_rect = Rect::from_min_size(
@@ -798,7 +857,8 @@ fn landing_content(
             let clr_resp = ui
                 .interact(clr_rect, Id::new("landing_clear_recents"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let clr_ht = ease_hover(ui.ctx().animate_bool_with_time(
+            let clr_ht = ease_hover(anim_bool(
+                ui.ctx(),
                 Id::new("landing_clear_recents_h"),
                 clr_resp.hovered() && !loading,
                 HOVER_ANIM_SECS,
@@ -817,7 +877,7 @@ fn landing_content(
                 clr_rect.center(),
                 Align2::CENTER_CENTER,
                 "CLEAR",
-                mono(T_LABEL),
+                mono(T_TEXT),
                 lerp_color(INK_PRIMARY, INVERT_FG, clr_ht),
             );
             let clear_clicked = !loading && clr_resp.clicked();
@@ -840,7 +900,6 @@ fn landing_content(
                     width,
                     is_loading_item,
                 );
-                row_resp.clone().artcraft_tip(item.path.display());
                 if !loading && row_resp.clicked() {
                     open_recent = Some(item.path.clone());
                 }
@@ -879,7 +938,8 @@ fn landing_content(
             let resp = ui
                 .interact(rect, Id::new(id), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+            let ht = ease_out_quad(anim_bool(
+                ui.ctx(),
                 Id::new((id, "h")),
                 resp.hovered() && !loading,
                 0.10,
@@ -892,7 +952,7 @@ fn landing_content(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 label,
-                mono(T_LABEL),
+                mono(T_TEXT),
                 lerp_color(INK_MUTED, INK_STRONG, ht),
             );
             if !loading && resp.clicked() && action.is_none() {
@@ -958,6 +1018,7 @@ fn draw_top_overlay(
     out: &mut UiOutput,
 ) {
     egui::Area::new(Id::new("top_overlay"))
+        .fade_in(false)
         .fixed_pos(screen.min)
         .interactable(
             !state.player.compact
@@ -1020,7 +1081,8 @@ fn draw_top_overlay(
             let r_min = ui
                 .interact(min_rect, Id::new("win_min_btn"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let min_ht = ease_hover(ctx.animate_bool_with_time(
+            let min_ht = ease_hover(anim_bool(
+                ctx,
                 Id::new("win_min_h"),
                 r_min.hovered(),
                 HOVER_ANIM_SECS,
@@ -1047,7 +1109,8 @@ fn draw_top_overlay(
             let r_max = ui
                 .interact(max_rect, Id::new("win_max_btn"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let max_ht = ease_hover(ctx.animate_bool_with_time(
+            let max_ht = ease_hover(anim_bool(
+                ctx,
                 Id::new("win_max_h"),
                 r_max.hovered(),
                 HOVER_ANIM_SECS,
@@ -1079,7 +1142,8 @@ fn draw_top_overlay(
             let r_close = ui
                 .interact(close_rect, Id::new("win_close_btn"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let close_ht = ease_hover(ctx.animate_bool_with_time(
+            let close_ht = ease_hover(anim_bool(
+                ctx,
                 Id::new("win_close_h"),
                 r_close.hovered(),
                 HOVER_ANIM_SECS,
@@ -1104,16 +1168,9 @@ fn draw_top_overlay(
 
 /// Sharp architectural ArtCraft edge arrows — invisible until opening/switching videos OR approaching sides.
 fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> bool {
-    let a_left = if state.prev_tooltip_upper.is_some() {
-        state.left_arrow_alpha
-    } else {
-        0.0
-    };
-    let a_right = if state.next_tooltip_upper.is_some() {
-        state.right_arrow_alpha
-    } else {
-        0.0
-    };
+    let in_view = 1.0 - state.pip_alpha;
+    let a_left = state.left_arrow_alpha * in_view;
+    let a_right = state.right_arrow_alpha * in_view;
     if a_left < 0.02 && a_right < 0.02 {
         return false;
     }
@@ -1121,27 +1178,37 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
     let mut hovered_any = false;
     let mut go_prev = false;
     let mut go_next = false;
-    let cy = screen.center().y - 12.0;
+    let cy = (screen.center().y - 12.0).round();
 
+    // What hides them must not pull them away mid-fade.
+    let live = !state.player.compact
+        && !state.save_sheet_open
+        && !state.settings_open
+        && state.active_popover != ActivePopover::Info;
     egui::Area::new(Id::new("folder_edge_arrows"))
+        .fade_in(false)
         .fixed_pos(screen.min)
+        .interactable(live)
         .order(Order::Middle)
         .show(ctx, |ui| {
+            if !live {
+                deactivate(ui);
+            }
             let painter = ui.painter();
 
-            if let Some(tip) = &state.prev_tooltip_upper
-                && a_left > 0.02
-            {
+            if a_left > 0.02 {
+                let tip = state.prev_tooltip_upper.as_deref();
                 let slide = (1.0 - a_left) * 8.0;
                 let btn_rect =
                     Rect::from_center_size(pos2(screen.min.x + 28.0 - slide, cy), vec2(36.0, 44.0));
                 let resp = ui
                     .interact(btn_rect, Id::new("edge_prev_btn"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                if resp.hovered() {
+                if resp.hovered() && live {
                     hovered_any = true;
                 }
-                let ht = ease_hover(ctx.animate_bool_with_time(
+                let ht = ease_hover(anim_bool(
+                    ctx,
                     Id::new("edge_prev_h"),
                     resp.hovered(),
                     HOVER_ANIM_SECS,
@@ -1167,36 +1234,29 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
                     1.75,
                     with_alpha(icon_c, a_left),
                 );
-                if ht > 0.01 {
-                    let tip_a = ease_hover(ht) * a_left;
-                    let tip_slide = (1.0 - tip_a) * 4.0;
-                    paint_artcraft_tooltip_alpha(
-                        painter,
-                        pos2(btn_rect.max.x + S_SM - tip_slide, btn_rect.center().y),
-                        tip,
-                        Align2::LEFT_CENTER,
-                        tip_a,
-                    );
+                if let Some(tip) = tip {
+                    let at = TipAt::beside(btn_rect, TipSide::Right);
+                    hover_tip_at(ctx, &resp, at, || tip.to_string());
                 }
-                if resp.clicked() {
+                if resp.clicked() && tip.is_some() {
                     state.active_popover = ActivePopover::None;
                     go_prev = true;
                 }
             }
 
-            if let Some(tip) = &state.next_tooltip_upper
-                && a_right > 0.02
-            {
+            if a_right > 0.02 {
+                let tip = state.next_tooltip_upper.as_deref();
                 let slide = (1.0 - a_right) * 8.0;
                 let btn_rect =
                     Rect::from_center_size(pos2(screen.max.x - 28.0 + slide, cy), vec2(36.0, 44.0));
                 let resp = ui
                     .interact(btn_rect, Id::new("edge_next_btn"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                if resp.hovered() {
+                if resp.hovered() && live {
                     hovered_any = true;
                 }
-                let ht = ease_hover(ctx.animate_bool_with_time(
+                let ht = ease_hover(anim_bool(
+                    ctx,
                     Id::new("edge_next_h"),
                     resp.hovered(),
                     HOVER_ANIM_SECS,
@@ -1222,18 +1282,11 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
                     1.75,
                     with_alpha(icon_c, a_right),
                 );
-                if ht > 0.01 {
-                    let tip_a = ease_hover(ht) * a_right;
-                    let tip_slide = (1.0 - tip_a) * 4.0;
-                    paint_artcraft_tooltip_alpha(
-                        painter,
-                        pos2(btn_rect.min.x - S_SM + tip_slide, btn_rect.center().y),
-                        tip,
-                        Align2::RIGHT_CENTER,
-                        tip_a,
-                    );
+                if let Some(tip) = tip {
+                    let at = TipAt::beside(btn_rect, TipSide::Left);
+                    hover_tip_at(ctx, &resp, at, || tip.to_string());
                 }
-                if resp.clicked() {
+                if resp.clicked() && tip.is_some() {
                     state.active_popover = ActivePopover::None;
                     go_next = true;
                 }
@@ -1249,53 +1302,7 @@ fn draw_edge_arrows(ctx: &egui::Context, state: &mut AppState, screen: Rect) -> 
     hovered_any
 }
 
-fn paint_artcraft_tooltip_alpha(
-    painter: &egui::Painter,
-    anchor: Pos2,
-    text: &str,
-    align: Align2,
-    alpha: f32,
-) {
-    if alpha < 0.02 {
-        return;
-    }
-    let font = mono(T_LABEL);
-    let screen_w = painter.ctx().screen_rect().width();
-    let max_text_w = (screen_w * 0.35).clamp(140.0, 260.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        text.to_string(),
-        font,
-        with_alpha(INK_PRIMARY, alpha),
-    );
-    job.wrap.max_width = max_text_w;
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let galley = painter.layout_job(job);
-    let pad = vec2(9.0, 5.0);
-    let size = galley.size() + pad * 2.0;
-    let screen = painter.ctx().screen_rect().shrink(8.0);
-    let raw = align.anchor_size(anchor, size);
-    let x = raw
-        .min
-        .x
-        .clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
-    let y = raw
-        .min
-        .y
-        .clamp(screen.min.y, (screen.max.y - size.y).max(screen.min.y));
-    let rect = Rect::from_min_size(pos2(x, y), size);
-    painter.rect_filled(rect, 0.0, with_alpha(BG_RAISED, alpha));
-    painter.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(1.0_f32, with_alpha(LINE_STRONG, alpha)),
-        StrokeKind::Inside,
-    );
-    painter.galley(rect.min + pad, galley, with_alpha(INK_PRIMARY, alpha));
-}
-
-/// ArtCraft-styled sharp 0px uppercase monospace hover tooltip rendered on the Tooltip layer
-/// with a 380 ms cold dwell delay and 80 ms warm-handoff when scanning across controls.
+/// Hover tip for a control, with its shortcut.
 fn artcraft_hover_tip(
     state: &AppState,
     ctx: &egui::Context,
@@ -1303,10 +1310,10 @@ fn artcraft_hover_tip(
     id_salt: &str,
     text: &str,
 ) {
-    paint_hover_tip(ctx, resp, || {
+    hover_tip(ctx, resp, || {
         let command = match id_salt {
             "osc_delete" => "Delete file",
-            "osc_play" | "trim_play" => "Play / pause · hold for 2×",
+            "osc_play" | "trim_play" => crate::input::PLAY,
             "osc_fwd" => "Forward",
             "osc_back" => "Back",
             "osc_mute" => "Mute",
@@ -1353,83 +1360,187 @@ trait HoverTip {
 
 impl HoverTip for egui::Response {
     fn artcraft_tip(self, text: impl ToString) -> Self {
-        paint_hover_tip(&self.ctx, &self, || text.to_string());
+        hover_tip(&self.ctx, &self, || text.to_string());
         self
     }
 }
 
-fn paint_hover_tip(ctx: &egui::Context, resp: &egui::Response, hint: impl FnOnce() -> String) {
-    let cold_delay = std::time::Duration::from_millis(380);
-    let warm_delay = std::time::Duration::from_millis(80);
-    let warm_window = std::time::Duration::from_millis(300);
-    let warm_id = Id::new("ac_tip_last_visible");
-    let hover_id = resp.id.with("ac_tip_since");
-    let show_tip = if resp.hovered() && resp.enabled() && !resp.is_pointer_button_down_on() {
-        let now = std::time::Instant::now();
-        let pass = ctx.cumulative_pass_nr();
-        let is_warm = ctx
-            .data(|d| d.get_temp::<std::time::Instant>(warm_id))
-            .is_some_and(|at| now.saturating_duration_since(at) <= warm_window);
-        let delay = if is_warm { warm_delay } else { cold_delay };
-        let elapsed = ctx.data_mut(|d| {
-            let (since, last) = d.get_temp_mut_or_insert_with(hover_id, || (now, pass));
-            if pass.saturating_sub(*last) > 1 {
-                *since = now;
-            }
-            *last = pass;
-            now.saturating_duration_since(*since)
-        });
-        if elapsed < delay {
-            ctx.request_repaint_after(delay - elapsed);
+/// Seconds the pointer rests on a control before its tip shows.
+const TIP_DELAY: f64 = 0.8;
+/// The same for a control reached within `TIP_WARM_WINDOW` of the last tip.
+const TIP_WARM_DELAY: f64 = 0.2;
+const TIP_WARM_WINDOW: f64 = 0.5;
+
+#[derive(Clone, Copy, PartialEq)]
+enum TipSide {
+    Above,
+    Left,
+    Right,
+}
+
+/// Where a tip stands.
+#[derive(Clone, Copy)]
+struct TipAt {
+    rect: Rect,
+    side: TipSide,
+    /// A value the pointer is changing shows without the dwell.
+    now: bool,
+}
+
+impl TipAt {
+    fn beside(rect: Rect, side: TipSide) -> Self {
+        Self {
+            rect,
+            side,
+            now: false,
         }
-        if elapsed >= delay {
-            ctx.data_mut(|d| d.insert_temp(warm_id, now));
-            true
-        } else {
-            false
-        }
-    } else {
-        ctx.data_mut(|d| d.remove::<(std::time::Instant, u64)>(hover_id));
-        false
-    };
-    let a = ease_out_quad(ctx.animate_bool_with_time(
-        resp.id.with("ac_tip"),
-        show_tip,
-        if show_tip { 0.10 } else { 0.075 },
-    ));
-    if a < 0.02 {
+    }
+}
+
+/// A hover tip from the first dwell to the last frame of its fade. It lives apart from the
+/// control, which may be gone or no longer asking by the time the tip fades out.
+#[derive(Clone)]
+struct Tip {
+    id: Id,
+    at: TipAt,
+    text: String,
+    since: f64,
+    /// The control asked for its tip this pass.
+    pointed: bool,
+    /// Pressing the control puts the tip away until the pointer has left.
+    pressed: bool,
+    shown: f32,
+}
+
+#[derive(Clone, Default)]
+struct Tips {
+    list: Vec<Tip>,
+    last_open: Option<f64>,
+}
+
+fn hover_tip(ctx: &egui::Context, resp: &egui::Response, hint: impl FnOnce() -> String) {
+    hover_tip_at(ctx, resp, TipAt::beside(resp.rect, TipSide::Above), hint);
+}
+
+/// Every tip goes through here; `draw_hover_tips` times and paints them all.
+fn hover_tip_at(
+    ctx: &egui::Context,
+    resp: &egui::Response,
+    at: TipAt,
+    hint: impl FnOnce() -> String,
+) {
+    if !(resp.hovered() || at.now) || !resp.enabled() {
         return;
     }
+    let text = hint();
+    if text.is_empty() {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| {
+        let tips = d.get_temp_mut_or_default::<Tips>(Id::new("hover_tips"));
+        let known = tips.list.iter().position(|t| t.id == resp.id);
+        let known = known.unwrap_or_else(|| {
+            tips.list.push(Tip {
+                id: resp.id,
+                at,
+                text: String::new(),
+                since: now,
+                pointed: false,
+                pressed: false,
+                shown: 0.0,
+            });
+            tips.list.len() - 1
+        });
+        let tip = &mut tips.list[known];
+        tip.at = at;
+        tip.text = text;
+        tip.pointed = true;
+        tip.pressed = !at.now && (tip.pressed || resp.is_pointer_button_down_on());
+    });
+}
+
+/// Advance and paint every hover tip, once all controls have been drawn.
+fn draw_hover_tips(ctx: &egui::Context) {
+    let key = Id::new("hover_tips");
+    let tips = ctx.data(|d| d.get_temp::<Tips>(key));
+    let Some(mut tips) = tips.filter(|t| !t.list.is_empty()) else {
+        return;
+    };
+    let (now, dt) = (ctx.input(|i| i.time), frame_dt(ctx, 0.1));
+    let last_open = tips.last_open;
+    let mut any_open = false;
+    tips.list.retain_mut(|tip| {
+        let pointed = std::mem::take(&mut tip.pointed);
+        let wants = pointed && !tip.pressed;
+        let waited = now - tip.since;
+        let warm = last_open.is_some_and(|at| tip.since - at <= TIP_WARM_WINDOW);
+        let delay = if warm { TIP_WARM_DELAY } else { TIP_DELAY };
+        // Coming back while the tip still fades brings it straight back.
+        let open = wants && (tip.at.now || tip.shown > 0.0 || waited >= delay);
+        if wants && !open {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay - waited));
+        }
+        tip.shown = if open {
+            (tip.shown + dt / 0.10).min(1.0)
+        } else {
+            (tip.shown - dt / 0.075).max(0.0)
+        };
+        if tip.shown != if open { 1.0 } else { 0.0 } {
+            ctx.request_repaint();
+        }
+        any_open |= open;
+        if !pointed {
+            tip.pressed = false;
+        }
+        let a = ease_out_quad(tip.shown);
+        if a >= 0.02 {
+            paint_hover_tip(ctx, tip, a);
+        }
+        pointed || tip.shown > 0.0
+    });
+    if any_open {
+        tips.last_open = Some(now);
+    }
+    ctx.data_mut(|d| d.insert_temp(key, tips));
+}
+
+fn paint_hover_tip(ctx: &egui::Context, tip: &Tip, a: f32) {
     let screen = ctx.screen_rect();
-    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, resp.id.with("ac_tip_l")));
-    let font = mono(T_LABEL);
-    let hint = hint();
+    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("hover_tip_layer")));
+    let anchor = tip.at.rect;
+    let room = match tip.at.side {
+        TipSide::Above => screen.width() - 40.,
+        TipSide::Left => anchor.left() - screen.left() - 34.,
+        TipSide::Right => screen.right() - anchor.right() - 34.,
+    };
     let galley = painter.layout(
-        hint,
-        font,
+        tip.text.clone(),
+        mono(T_TEXT),
         with_alpha(INK_PRIMARY, a),
-        (screen.width() - 40.).max(1.),
+        room.clamp(1., 320.),
     );
     let pad = vec2(9.0, 5.0);
     let size = galley.size() + pad * 2.0;
-    let half_w = size.x * 0.5;
-    let cx = resp
-        .rect
-        .center()
-        .x
-        .clamp(screen.min.x + half_w + 8.0, screen.max.x - half_w - 8.0);
-    let slide = (1.0 - a) * 3.0;
-    let top = resp.rect.top() - 8. + slide - size.y;
-    let top = if top < screen.top() + 8. {
-        resp.rect.bottom() + 8. - slide
-    } else {
-        top
+    let gap = 8. - (1.0 - a) * 3.0;
+    let mut min = match tip.at.side {
+        TipSide::Above => pos2(
+            anchor.center().x - size.x * 0.5,
+            anchor.top() - gap - size.y,
+        ),
+        TipSide::Left => pos2(
+            anchor.left() - gap - size.x,
+            anchor.center().y - size.y * 0.5,
+        ),
+        TipSide::Right => pos2(anchor.right() + gap, anchor.center().y - size.y * 0.5),
     };
-    let top = top.clamp(
-        screen.top() + 8.,
-        (screen.bottom() - size.y - 8.).max(screen.top() + 8.),
-    );
-    let rect = Align2::CENTER_TOP.anchor_size(pos2(cx, top), size);
+    if tip.at.side == TipSide::Above && min.y < screen.top() + 8. {
+        min.y = anchor.bottom() + gap;
+    }
+    let far = screen.max - size - vec2(8.0, 8.0);
+    let near = screen.min + vec2(8.0, 8.0);
+    let min = min.min(far).max(near);
+    let rect = Rect::from_min_size(min, size);
     painter.rect_filled(rect, 0.0, with_alpha(BG_RAISED, a));
     painter.rect_stroke(
         rect,
@@ -1442,11 +1553,17 @@ fn paint_hover_tip(ctx: &egui::Context, resp: &egui::Response, hint: impl FnOnce
 
 /// Where the bar rests once fully shown.
 fn docked_bar(screen: Rect, trim_anim: f32) -> Rect {
-    let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
-    let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
+    // Whole points, so everything placed from its edges lands on the pixel grid.
+    let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0).round();
+    let bar_w = (screen.width() - margin_x * 2.0)
+        .clamp(360.0, 1440.0)
+        .floor();
     let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * trim_anim;
     Rect::from_min_size(
-        pos2(screen.center().x - bar_w * 0.5, screen.max.y - bar_h - S_LG),
+        pos2(
+            (screen.center().x - bar_w * 0.5).round(),
+            screen.max.y - bar_h - S_LG,
+        ),
         vec2(bar_w, bar_h),
     )
 }
@@ -1483,6 +1600,7 @@ fn draw_bottom_bar(
     }
 
     egui::Area::new(Id::new("artcraft_bottom_bar"))
+        .fade_in(false)
         .fixed_pos(bar_rect.min)
         .interactable(
             !state.player.compact
@@ -1525,7 +1643,7 @@ fn draw_bottom_bar(
                 child.set_clip_rect(bar_rect);
                 child.multiply_opacity(normal_a);
                 if normal_a < 0.5 {
-                    child.disable();
+                    deactivate(&mut child);
                 }
                 draw_normal_bar_contents(&mut child, state, r, alpha);
             }
@@ -1540,7 +1658,7 @@ fn draw_bottom_bar(
                 // Fade the entire trim UI once, including buttons with their own fill and text.
                 child.multiply_opacity(trim_a * alpha);
                 if trim_a < 0.5 {
-                    child.disable();
+                    deactivate(&mut child);
                 }
                 draw_trim_bar_contents(&mut child, state, r);
             }
@@ -1782,7 +1900,8 @@ fn draw_speed_badge(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: 
     let resp = ui
         .interact(rect, Id::new("osc_speed"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ease_hover(ctx.animate_bool_with_time(
+    let ht = ease_hover(anim_bool(
+        &ctx,
         Id::new("osc_spd_h"),
         resp.hovered() || resp.has_focus(),
         ICON_HOVER_SECS,
@@ -1800,7 +1919,7 @@ fn draw_speed_badge(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, alpha: 
         rect.center(),
         Align2::CENTER_CENTER,
         format_rate_badge(state.snapshot.rate),
-        mono(T_CONTROL),
+        mono(T_TEXT),
         if active {
             with_alpha(INVERT_FG, alpha)
         } else if (state.snapshot.rate - 1.0).abs() > 0.01 {
@@ -1851,7 +1970,7 @@ fn trim_spec(
     field: Option<usize>,
 ) -> f32 {
     let painter = ui.painter().clone();
-    let font = mono(T_CONTROL);
+    let font = mono(T_TEXT);
     let label_g = painter.layout_no_wrap(label.to_string(), font.clone(), INK_FAINT);
     let value_g = painter.layout_no_wrap(value.to_string(), font.clone(), INK_PRIMARY);
     let y = origin.y - label_g.size().y * 0.5;
@@ -1910,7 +2029,8 @@ fn trim_spec(
         edit.state.store(ui.ctx(), id);
     }
     let focused = edit.response.has_focus();
-    let progress = ease_hover(ui.ctx().animate_bool_with_time(
+    let progress = ease_hover(anim_bool(
+        ui.ctx(),
         id.with("underline"),
         focused || label_resp.hovered() || edit.response.hovered(),
         ICON_HOVER_SECS,
@@ -1925,7 +2045,7 @@ fn trim_spec(
             .translate(edit.galley_pos.to_vec2())
             .intersect(edit.text_clip_rect);
         underline_text(&painter, ink, ink.bottom() + 2.0, progress, 1.0);
-        let tip = "CLICK TO TYPE TIMESTAMP (E.G. 01:23.500)";
+        let tip = "TYPE A TIME";
         edit.response.clone().artcraft_tip(tip);
         label_resp.artcraft_tip(tip);
     }
@@ -1954,7 +2074,7 @@ fn playback_title(
     title: &str,
     max_width: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    let layout = |text| painter.layout_no_wrap(text, mono(T_CONTROL), INK_PRIMARY);
+    let layout = |text| painter.layout_no_wrap(text, mono(T_TEXT), INK_PRIMARY);
     let full = layout(title.to_owned());
     if full.size().x <= max_width {
         return full;
@@ -1987,7 +2107,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
 
     let (stem, extension) = split_playback_title(&state.title_upper);
     const EXTENSION_GAP: f32 = 2.0;
-    let suffix = painter.layout_no_wrap(extension.to_owned(), mono(T_CONTROL), INK_FAINT);
+    let suffix = painter.layout_no_wrap(extension.to_owned(), mono(T_TEXT), INK_FAINT);
     let ext_w = if extension.is_empty() {
         0.0
     } else {
@@ -2037,7 +2157,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
                             .id(edit_id)
                             .frame(false)
                             .text_color(INK_STRONG)
-                            .font(mono(T_CONTROL))
+                            .font(mono(T_TEXT))
                             .desired_width(inner.width())
                             .vertical_align(Align::Center)
                             .show(ui)
@@ -2098,7 +2218,8 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         let title_resp = ui
             .interact(title_hit, Id::new("osc_title_rename"), Sense::click())
             .on_hover_cursor(CursorIcon::Text);
-        let title_ht = ease_hover(ctx.animate_bool_with_time(
+        let title_ht = ease_hover(anim_bool(
+            &ctx,
             Id::new("osc_title_h"),
             title_resp.hovered(),
             ICON_HOVER_SECS,
@@ -2126,7 +2247,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
             title_ht,
             alpha,
         );
-        artcraft_hover_tip(state, &ctx, &title_resp, "title_rename", "CLICK TO RENAME");
+        artcraft_hover_tip(state, &ctx, &title_resp, "title_rename", "RENAME");
         if title_resp.clicked() {
             state.begin_title_edit();
         }
@@ -2147,7 +2268,8 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         let del_resp = ui
             .interact(del_rect, Id::new("osc_delete_btn"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        let del_ht = ease_hover(ctx.animate_bool_with_time(
+        let del_ht = ease_hover(anim_bool(
+            &ctx,
             Id::new("osc_delete_h"),
             del_resp.hovered() || state.delete_confirm_open,
             ICON_HOVER_SECS,
@@ -2312,8 +2434,12 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         );
     }
     let vol_active = vol_resp.hovered() || vol_resp.dragged();
-    let vol_ht =
-        ease_hover(ctx.animate_bool_with_time(Id::new("osc_vol_ht"), vol_active, ICON_HOVER_SECS));
+    let vol_ht = ease_hover(anim_bool(
+        &ctx,
+        Id::new("osc_vol_ht"),
+        vol_active,
+        ICON_HOVER_SECS,
+    ));
     let cur_vol_frac = if state.snapshot.muted {
         0.0
     } else {
@@ -2383,8 +2509,7 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         0.0,
         with_alpha(needle_col, alpha),
     );
-    let vol_tip_a = vol_ht * alpha;
-    if vol_tip_a > 0.02 {
+    if vol_active {
         let pct = state.volume_percent().round() as i32;
         let vol_label = if state.snapshot.muted {
             "MUTE".to_string()
@@ -2393,17 +2518,12 @@ fn draw_normal_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: R
         } else {
             format!("{pct}%")
         };
-        let tip_slide = (1.0 - vol_ht) * 3.0;
-        paint_artcraft_tooltip_alpha(
-            &painter,
-            pos2(
-                vx.clamp(vbar.min.x + 14.0, vbar.max.x - 14.0),
-                vbar.min.y - 10.0 + tip_slide,
-            ),
-            &vol_label,
-            Align2::CENTER_BOTTOM,
-            vol_tip_a,
-        );
+        let at = TipAt {
+            rect: Rect::from_center_size(pos2(vx, cy), vec2(0.0, 8.0)),
+            side: TipSide::Above,
+            now: vol_dragged || vol_resp.is_pointer_button_down_on(),
+        };
+        hover_tip_at(&ctx, &vol_resp, at, || vol_label);
     }
 
     // --- Right utility controls (uniform 4px rhythm + subtle 1px hairline separator before Speed) ---
@@ -2523,7 +2643,7 @@ fn seek_time_columns(painter: &egui::Painter, dur: f64) -> (f32, f32) {
     let duration_label = format_secs_compact(dur);
     let measure = |text: String| {
         painter
-            .layout_no_wrap(text, mono(T_CONTROL), INK_PRIMARY)
+            .layout_no_wrap(text, mono(T_TEXT), INK_PRIMARY)
             .size()
             .x
     };
@@ -2595,14 +2715,15 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
 
     let pos = state.display_position_secs();
     let frac = (state.playhead_position_secs() / dur).clamp(0.0, 1.0) as f32;
-    let time_font = mono(T_CONTROL);
+    let time_font = mono(T_TEXT);
     let time_col = with_alpha(INK_MUTED, alpha);
 
     let left_rect = Rect::from_min_size(rect.min, vec2(left_w, rect.height()));
     let l_time = ui
         .interact(left_rect, Id::new("osc_elapsed_goto"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let l_ht = ease_out_quad(ctx.animate_bool_with_time(
+    let l_ht = ease_out_quad(anim_bool(
+        &ctx,
         Id::new("osc_elapsed_h"),
         l_time.hovered() || state.active_popover == ActivePopover::Position,
         ICON_HOVER_SECS,
@@ -2646,7 +2767,8 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
     let r_time = ui
         .interact(right_rect, Id::new("osc_time_toggle"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let r_ht = ease_out_quad(ctx.animate_bool_with_time(
+    let r_ht = ease_out_quad(anim_bool(
+        &ctx,
         Id::new("osc_time_toggle_h"),
         r_time.hovered(),
         ICON_HOVER_SECS,
@@ -2673,9 +2795,9 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
         &r_time,
         "osc_time_toggle",
         if state.show_remaining_time {
-            "SHOW TOTAL DURATION"
+            "SHOW TOTAL"
         } else {
-            "SHOW REMAINING TIME"
+            "SHOW REMAINING"
         },
     );
     if r_time.clicked() {
@@ -2684,8 +2806,12 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
     }
 
     let hovered = resp.hovered() || resp.dragged() || state.scrubbing_seek;
-    let ht =
-        ease_hover(ctx.animate_bool_with_time(Id::new("osc_seek_ht"), hovered, HOVER_ANIM_SECS));
+    let ht = ease_hover(anim_bool(
+        &ctx,
+        Id::new("osc_seek_ht"),
+        hovered,
+        HOVER_ANIM_SECS,
+    ));
     let disp_frac = smooth_scrubber(
         &ctx,
         Id::new("timeline_playhead_anim"),
@@ -2770,10 +2896,25 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
         && !state.save_sheet_open
         && !state.settings_open
         && state.active_popover == ActivePopover::None;
-    if show_tip && let Some(hp) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
+    let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
+    if state.is_audio_only() {
+        if show_tip && let Some(p) = pointer {
+            let x = p.x.clamp(bar_rect.min.x, bar_rect.max.x);
+            let at = TipAt {
+                rect: Rect::from_center_size(pos2(x, cy), vec2(0.0, 12.0)),
+                side: TipSide::Above,
+                now: true,
+            };
+            let secs = f64::from((x - bar_rect.min.x) / bar_rect.width()) * dur;
+            hover_tip_at(&ctx, &resp, at, || format_secs_compact(secs));
+        }
+        return;
+    }
+    if show_tip && let Some(hp) = pointer {
         ctx.data_mut(|d| d.insert_temp(tip_x_id, hp.x));
     }
-    let tip_raw = ctx.animate_bool_with_time(
+    let tip_raw = anim_bool(
+        &ctx,
         Id::new("osc_seek_tip_a"),
         show_tip,
         if show_tip { 0.055 } else { 0.095 },
@@ -2787,51 +2928,88 @@ fn draw_artcraft_seekbar(ui: &mut egui::Ui, state: &mut AppState, rect: Rect, al
         && let Some(hx) = ctx.data(|d| d.get_temp::<f32>(tip_x_id))
     {
         let hf = ((hx - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0) as f64;
-        if !state.is_audio_only() {
-            hud::thumbnail(ui, state, hx, bar_rect.min.y - 12., hf * dur, tip_a, None);
-            return;
-        }
-        let tip = format_secs_compact(hf * dur);
-        let tip_half = painter
-            .layout_no_wrap(tip.clone(), mono(T_LABEL), INK_PRIMARY)
-            .size()
-            .x
-            * 0.5
-            + 9.0;
-        let inset = tip_half.min(bar_rect.width() * 0.5);
-        let tip_slide = (1.0 - ease_hover(tip_raw)) * 3.0;
-        paint_artcraft_tooltip_alpha(
-            painter,
-            pos2(
-                hx.clamp(bar_rect.min.x + inset, bar_rect.max.x - inset),
-                bar_rect.min.y - 12.0 + tip_slide,
-            ),
-            &tip,
-            Align2::CENTER_BOTTOM,
-            tip_a,
-        );
+        hud::thumbnail(ui, state, hx, bar_rect.min.y - 12., hf * dur, tip_a, None);
     }
 }
 
 /// ArtCraft FilmCraft-inspired inline Trim bar with precision ruler ticks & inverted white Export CTA.
-/// The segment's length in seconds and frames, and what all of them add up to.
+/// The segment's length in frames, next to its time.
 fn duration_tip(state: &AppState) -> String {
-    let line = |frames: usize, us: i64| {
-        format!(
-            "{:.2} S, {frames} FRAME{}",
-            us as f64 / 1e6,
-            if frames == 1 { "" } else { "S" }
-        )
-    };
-    let own = state
-        .build_trim_selection()
-        .map(|s| line(s.frame_count(), s.duration_us()))
-        .unwrap_or_default();
-    if state.cuts.several() {
-        let (frames, us, _) = state.export_totals();
-        format!("{own}  ·  TOTAL {}", line(frames, us))
-    } else {
-        own
+    let frames = state.build_trim_selection().map_or(0, |s| s.frame_count());
+    match frames {
+        0 => String::new(),
+        1 => "1 FRAME".into(),
+        n => format!("{n} FRAMES"),
+    }
+}
+
+/// What stands after IN and OUT.
+#[derive(Clone, PartialEq)]
+enum Readout {
+    Empty,
+    Duration,
+    /// In full, and for narrow bars.
+    Done(&'static str, &'static str),
+    /// In full, for narrow bars, and the reason.
+    Failed(String, &'static str, String),
+}
+
+impl Readout {
+    const DONE: std::time::Duration = std::time::Duration::from_millis(1200);
+    const FAILED: std::time::Duration = std::time::Duration::from_millis(4000);
+
+    /// How the last frame capture ended, while that is news.
+    fn capture(ctx: &egui::Context, state: &AppState) -> Option<Self> {
+        let c = state.previews.captured?;
+        let ttl = if c.failed { Self::FAILED } else { Self::DONE };
+        let left = ttl.saturating_sub(c.at.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        ctx.request_repaint_after(left);
+        Some(match (c.failed, c.copied) {
+            (false, false) => Self::Done("FRAME SAVED", "SAVED"),
+            (false, true) => Self::Done("FRAME COPIED", "COPIED"),
+            (true, copied) => Self::Failed(
+                if copied {
+                    "COULDN'T COPY FRAME".into()
+                } else {
+                    "COULDN'T SAVE FRAME".into()
+                },
+                "FAILED",
+                state
+                    .player
+                    .capture_error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_uppercase(),
+            ),
+        })
+    }
+
+    /// The one to draw on the way to `self`, and its opacity: the old one goes before the new
+    /// one comes.
+    fn swap(self, ctx: &egui::Context) -> (Self, f32) {
+        let id = Id::new("trim_readout");
+        let seen = seen_last_pass(ctx, id);
+        let (mut shown, mut t) = ctx
+            .data(|d| d.get_temp::<(Self, f32)>(id))
+            .filter(|_| seen)
+            .unwrap_or_else(|| (self.clone(), 1.0));
+        let step = frame_dt(ctx, 0.033) / 0.08;
+        if shown == self {
+            t = (t + step).min(1.0);
+        } else {
+            t -= step;
+            if t <= 0.0 || shown == Self::Empty {
+                (shown, t) = (self, 0.0);
+            }
+        }
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| d.insert_temp(id, (shown.clone(), t)));
+        (shown, t)
     }
 }
 
@@ -2881,7 +3059,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
     };
     let index_w = if indexing {
         painter
-            .layout_no_wrap(index_label.to_string(), mono(T_LABEL), INK_MUTED)
+            .layout_no_wrap(index_label.to_string(), mono(T_TEXT), INK_MUTED)
             .size()
             .x
     } else {
@@ -2893,37 +3071,30 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         row1.max.x - actions
     };
     let mut spec_x = row1.min.x;
-    for (i, (label, value)) in [
-        ("IN", in_str.as_str()),
-        ("OUT", out_str.as_str()),
-        ("DUR", len_str.as_str()),
-    ]
-    .into_iter()
-    .enumerate()
+    let separator = |x: f32, alpha: f32| {
+        let sep = (x + 8.0).round() + 0.5;
+        painter.line_segment(
+            [
+                pos2(sep, row1.center().y - 5.0),
+                pos2(sep, row1.center().y + 5.0),
+            ],
+            Stroke::new(1.0_f32, with_alpha(LINE_SOLID, 0.9 * alpha)),
+        );
+    };
+    for (i, (label, value)) in [("IN", in_str.as_str()), ("OUT", out_str.as_str())]
+        .into_iter()
+        .enumerate()
     {
-        if spec_x >= specs_right
-            || (i == 2 && (specs_right - spec_x < 126. || state.cuts.error.is_some()))
-        {
+        if spec_x >= specs_right {
             break;
         }
         if i > 0 {
-            let sep = (spec_x + 8.0).round() + 0.5;
-            painter.line_segment(
-                [
-                    pos2(sep, row1.center().y - 5.0),
-                    pos2(sep, row1.center().y + 5.0),
-                ],
-                Stroke::new(1.0_f32, with_alpha(LINE_SOLID, 0.9)),
-            );
+            separator(spec_x, 1.0);
             spec_x += 16.0;
         }
-        let field = (i < 2
-            && !indexing
-            && state.trim_mode
-            && state.trim_handles_placed()
-            && !state.save_sheet_open)
-            .then_some(i);
-        let x0 = spec_x;
+        let field =
+            (!indexing && state.trim_mode && state.trim_handles_placed() && !state.save_sheet_open)
+                .then_some(i);
         spec_x += trim_spec(
             ui,
             state,
@@ -2932,39 +3103,84 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
             value,
             field,
         );
-        if i == 2 && state.trim_handles_placed() {
-            let hit = Rect::from_min_max(pos2(x0, row1.top()), pos2(spec_x, row1.bottom()));
-            let resp = ui.interact(hit, Id::new("trim_dur"), Sense::hover());
-            if resp.hovered() {
-                resp.artcraft_tip(duration_tip(state));
-            }
-        }
     }
 
-    if !indexing && let Some(err) = &state.cuts.error {
-        let err_left = (spec_x + 12.0).min(specs_right);
-        let clip = Rect::from_min_max(pos2(err_left, row1.top()), pos2(specs_right, row1.bottom()));
-        let message = if clip.width() < err.chars().count() as f32 * 6.5 {
-            "INVALID"
-        } else {
-            err
+    let want = if let Some(note) = Readout::capture(ui.ctx(), state) {
+        note
+    } else if !indexing && let Some(err) = &state.cuts.error {
+        let err = err.to_uppercase();
+        Readout::Failed(err.clone(), "INVALID", err)
+    } else if specs_right - spec_x >= 126.0 {
+        Readout::Duration
+    } else {
+        Readout::Empty
+    };
+    let (shown, t) = want.clone().swap(ui.ctx());
+    let slot = Rect::from_min_max(
+        pos2((spec_x + 16.0).min(specs_right), row1.top()),
+        pos2(specs_right, row1.bottom()),
+    );
+    const ICON: f32 = 14.0;
+    if shown != Readout::Empty && slot.width() >= ICON {
+        separator(spec_x, if want == Readout::Empty { t } else { 1.0 });
+        let live = shown == want;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+        child.set_clip_rect(child.clip_rect().intersect(slot));
+        child.multiply_opacity(t);
+        let say = |ui: &egui::Ui, full: &str, short: &str, size: f32, ink: Color32| {
+            let p = ui.painter();
+            let mut text = p.layout_no_wrap(full.to_owned(), mono(size), ink);
+            if text.size().x > slot.width() {
+                text = p.layout_no_wrap(short.to_owned(), mono(size), ink);
+            }
+            if text.size().x > slot.width() {
+                let r = Align2::LEFT_CENTER.anchor_size(slot.left_center(), vec2(ICON, ICON));
+                if ink == DANGER_RED {
+                    let c = r.center();
+                    for y in [4.0, -4.0] {
+                        let line = [c + vec2(-4.0, -y), c + vec2(4.0, y)];
+                        p.line_segment(line, Stroke::new(1.4_f32, ink));
+                    }
+                } else {
+                    icons::paint_capture(p, r.center(), ink, true);
+                }
+                return r;
+            }
+            let r = Align2::LEFT_CENTER.anchor_size(slot.left_center(), text.size());
+            p.galley(r.min, text, ink);
+            r.intersect(slot)
         };
-        ui.interact(clip, Id::new("mark_error"), Sense::hover())
-            .artcraft_tip(err.to_uppercase());
-        painter.with_clip_rect(clip).text(
-            clip.left_center(),
-            Align2::LEFT_CENTER,
-            message.to_uppercase(),
-            mono(T_MICRO),
-            DANGER_RED,
-        );
+        match shown {
+            Readout::Empty => {}
+            Readout::Duration => {
+                let origin = pos2(slot.left(), row1.center().y);
+                let w = trim_spec(&mut child, state, origin, "DUR", &len_str, None);
+                if live && state.trim_handles_placed() {
+                    let hit = Rect::from_min_size(slot.min, vec2(w, slot.height()));
+                    let resp = ui.interact(hit, Id::new("trim_dur"), Sense::hover());
+                    if resp.hovered() {
+                        resp.artcraft_tip(duration_tip(state));
+                    }
+                }
+            }
+            Readout::Done(full, short) => {
+                say(&child, full, short, T_TEXT, INK_MUTED);
+            }
+            Readout::Failed(full, short, reason) => {
+                let r = say(&child, &full, short, T_TEXT, DANGER_RED);
+                if live {
+                    ui.interact(r, Id::new("mark_error"), Sense::hover())
+                        .artcraft_tip(reason);
+                }
+            }
+        }
     }
     if indexing {
         let status = painter.text(
             pos2(row1.max.x, row1.center().y),
             Align2::RIGHT_CENTER,
             index_label,
-            mono(T_LABEL),
+            mono(T_TEXT),
             if state.indexing_in_progress {
                 INK_MUTED
             } else {
@@ -2978,7 +3194,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
                         .cuts
                         .error
                         .as_deref()
-                        .unwrap_or("CHECK FFPROBE AND REOPEN THE FILE.")
+                        .unwrap_or("REOPEN THE FILE")
                         .to_uppercase(),
                 );
         }
@@ -3036,7 +3252,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         state.set_trim_out_to_current();
     }
 
-    // Segment tools, behind the same hairline as the group on the right.
+    // Segment tools, behind a hairline.
     let group_x = ((out_rect.max.x + layout.split.min.x) * 0.5).round() + 0.5;
     painter.line_segment(
         [pos2(group_x, cy - 7.0), pos2(group_x, cy + 7.0)],
@@ -3050,7 +3266,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
             icons::paint_split(p, r.center(), fg)
         })
     };
-    artcraft_hover_tip(state, &ctx, &split, "trim_split", "SPLIT AT THE PLAYHEAD");
+    artcraft_hover_tip(state, &ctx, &split, "trim_split", "SPLIT AT PLAYHEAD");
     if split.clicked() {
         state.split_segment();
     }
@@ -3059,11 +3275,7 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
         let add = artcraft_secondary_icon_btn_at(ui, rect, "trim_add", can_add, |p, r, fg| {
             icons::paint_plus(p, r.center(), fg)
         });
-        let tip = if can_add {
-            "NEW SEGMENT"
-        } else {
-            "NEW SEGMENT: TRIM FIRST, THEN ADD FROM WHAT IS LEFT"
-        };
+        let tip = if can_add { "NEW SEGMENT" } else { "TRIM FIRST" };
         artcraft_hover_tip(state, &ctx, &add, "trim_add", tip);
         if add.clicked() {
             state.fill_next_gap();
@@ -3075,9 +3287,9 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
             icons::paint_trash(p, r.center(), 15.0, fg)
         });
     let tip = if can_delete {
-        "DELETE SELECTED SEGMENT"
+        "DELETE SEGMENT"
     } else {
-        "DELETE SEGMENT: NEEDS TWO OR MORE"
+        "NEEDS TWO SEGMENTS"
     };
     artcraft_hover_tip(state, &ctx, &delete, "trim_delete", tip);
     if delete.clicked() {
@@ -3118,25 +3330,12 @@ fn draw_trim_bar_contents(ui: &mut egui::Ui, state: &mut AppState, bar_rect: Rec
 
     draw_speed_badge(ui, state, speed_rect, 1.0);
 
-    // Subtle vertical architectural hairline separating Speed badge from DONE / EXPORT
-    let sep_x = ((speed_rect.max.x + done_rect.min.x) * 0.5).round() + 0.5;
-    painter.line_segment(
-        [pos2(sep_x, cy - 7.0), pos2(sep_x, cy + 7.0)],
-        Stroke::new(1.0_f32, LINE_SOLID),
-    );
-
     if artcraft_secondary_btn_at(ui, done_rect, "trim_done", "DONE", true).clicked() {
         state.toggle_trim_mode();
     }
     let can_export = marks_ready && !state.export_running;
     let export = artcraft_primary_btn_at(ui, export_rect, "trim_export", "EXPORT", can_export);
-    artcraft_hover_tip(
-        state,
-        &ctx,
-        &export,
-        "trim_export",
-        "EXPORT WITH OPTIONS (MP4 / GIF)",
-    );
+    artcraft_hover_tip(state, &ctx, &export, "trim_export", "EXPORT OPTIONS");
     if export.clicked() {
         state.open_save_sheet();
     }
@@ -3601,8 +3800,7 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         }
     }
     let zoomed = state.cuts.viewport.is_some();
-    let overview_a =
-        ease_out_cubic(ctx.animate_bool_with_time(Id::new("trim_overview_vis"), zoomed, 0.135));
+    let overview_a = ease_out_cubic(anim_bool(&ctx, Id::new("trim_overview_vis"), zoomed, 0.135));
     if overview_a > 0.01 {
         let overview = Rect::from_min_size(
             track_rect.left_bottom() + vec2(0., 5.5),
@@ -3619,7 +3817,8 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
                 },
             )
             .on_hover_cursor(CursorIcon::Grab);
-        let ov_ht = ease_hover(ctx.animate_bool_with_time(
+        let ov_ht = ease_hover(anim_bool(
+            &ctx,
             Id::new("trim_overview_h"),
             zoomed && (response.hovered() || response.dragged()),
             HOVER_ANIM_SECS,
@@ -3728,19 +3927,25 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     let play_visible = (0.0..=1.0).contains(&disp_play_f);
     let track_active = (track_resp.hovered() && !in_resp.hovered() && !out_resp.hovered())
         || (state.dragging_trim_handle && !in_resp.dragged() && !out_resp.dragged());
-    let track_ht = ease_hover(ctx.animate_bool_with_time(
+    let track_ht = ease_hover(anim_bool(
+        &ctx,
         Id::new("trim_track_ht"),
         track_active,
         HOVER_ANIM_SECS,
     ));
-    let play_x = track_rect.min.x + track_rect.width() * disp_play_f.clamp(0.0, 1.0);
+    // Its whole width stays inside the track, also at the first and last frame.
+    let play_w = 1.8 + 0.8 * track_ht;
+    let play_x = (track_rect.min.x + track_rect.width() * disp_play_f.clamp(0.0, 1.0)).clamp(
+        track_rect.min.x + play_w * 0.5,
+        track_rect.max.x - play_w * 0.5,
+    );
     if play_visible {
         painter.line_segment(
             [
                 pos2(play_x, track_rect.min.y - 3.0 - track_ht),
                 pos2(play_x, track_rect.max.y + 3.0 + track_ht),
             ],
-            Stroke::new(1.8_f32 + 0.8 * track_ht, INK_STRONG),
+            Stroke::new(play_w, INK_STRONG),
         );
     }
     // Keep handles separable even when IN and OUT sit very close together!
@@ -3755,10 +3960,15 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     let settled =
         |shown: f32, to: f32| (shown - to).abs() * max_idx / span * track_rect.width() < handle_w;
     let in_active = in_resp.dragged() || in_resp.hovered() && settled(disp_in_norm, in_norm);
-    let in_ht =
-        ease_hover(ctx.animate_bool_with_time(Id::new("trim_in_ht"), in_active, HOVER_ANIM_SECS));
+    let in_ht = ease_hover(anim_bool(
+        &ctx,
+        Id::new("trim_in_ht"),
+        in_active,
+        HOVER_ANIM_SECS,
+    ));
     let in_tip_show = in_active && !state.save_sheet_open && !out_resp.hovered();
-    let in_tip_raw = ctx.animate_bool_with_time(
+    let in_tip_raw = anim_bool(
+        &ctx,
         Id::new("trim_in_tip_a"),
         in_tip_show,
         if in_tip_show { 0.055 } else { 0.095 },
@@ -3800,10 +4010,15 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         vec2(handle_w, track_rect.height()),
     );
     let out_active = out_resp.dragged() || out_resp.hovered() && settled(disp_out_norm, out_norm);
-    let out_ht =
-        ease_hover(ctx.animate_bool_with_time(Id::new("trim_out_ht"), out_active, HOVER_ANIM_SECS));
+    let out_ht = ease_hover(anim_bool(
+        &ctx,
+        Id::new("trim_out_ht"),
+        out_active,
+        HOVER_ANIM_SECS,
+    ));
     let out_tip_show = out_active && !state.save_sheet_open && !in_resp.hovered();
-    let out_tip_raw = ctx.animate_bool_with_time(
+    let out_tip_raw = anim_bool(
+        &ctx,
         Id::new("trim_out_tip_a"),
         out_tip_show,
         if out_tip_show { 0.055 } else { 0.095 },
@@ -3851,11 +4066,10 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
             &ctx,
             &track_resp,
             "trim_track_help",
-            if state.cuts.several() {
-                "CLICK A SEGMENT TO EDIT IT  ·  CTRL+SCROLL TO ZOOM  ·  SHIFT+SCROLL TO PAN"
-            } else {
-                "DRAG HANDLES TO TRIM  ·  CTRL+SCROLL TO ZOOM  ·  SHIFT+SCROLL TO PAN"
-            },
+            &format!(
+                "{} TO ZOOM",
+                crate::input::display("Ctrl+scroll").to_uppercase()
+            ),
         );
     }
     // A name left open when the list goes away is kept.
@@ -3871,8 +4085,11 @@ fn menu_scroll(ui: &egui::Ui, salt: impl std::hash::Hash, reset: bool) -> egui::
         egui::scroll_area::State::default().store(ui.ctx(), id);
     }
     #[cfg(test)]
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(Id::new("last_menu_scroll"), id));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(Id::new("last_menu_scroll"), id);
+        d.get_temp_mut_or_default::<Vec<Id>>(Id::new("menu_scrolls"))
+            .push(id);
+    });
     egui::ScrollArea::vertical().id_salt(salt)
 }
 
@@ -3904,22 +4121,13 @@ fn draw_active_popover(
         ActivePopover::Folder | ActivePopover::Queue | ActivePopover::Segments => 360.,
         _ => 324.,
     };
-    let pop_w = f32::min(pop_w, screen.width() - 2. * POPOVER_SCREEN_MARGIN - 30.);
+    let pop_w = f32::min(pop_w, screen.width() - 2. * POPOVER_SCREEN_MARGIN - 30.).floor();
     let a = state.popover_alpha.clamp(0.0, 1.0);
     let interactive = state.active_popover == pop_kind && !state.save_sheet_open;
-    let (slide_x, slide_y) = match (state.popover_nav_dir, state.popover_entering) {
-        (1, false) => (-(1.0 - a) * 10.0, 0.0),
-        (1, true) => ((1.0 - a) * 10.0, 0.0),
-        (-1, false) => ((1.0 - a) * 10.0, 0.0),
-        (-1, true) => (-(1.0 - a) * 10.0, 0.0),
-        _ => (0.0, (1.0 - a) * 6.0),
-    };
+    let slide_y = (1.0 - a) * 6.0;
 
-    let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
-    let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
-    let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * state.trim_anim;
-    let bar_left = screen.center().x - bar_w * 0.5;
-    let bar_right = screen.center().x + bar_w * 0.5;
+    let bar = docked_bar(screen, state.trim_anim);
+    let (bar_left, bar_right) = (bar.left(), bar.right());
     let inner_x0 = bar_left + 18.0;
     let inner_x1 = bar_right - 18.0;
     let badge_x = if state.trim_anim > 0.5 {
@@ -3927,7 +4135,7 @@ fn draw_active_popover(
     } else {
         playback_speed_badge_x(inner_x1, state.is_audio_only())
     };
-    let bottom_y = screen.max.y - (bar_h + 24.0) + slide_y;
+    let bottom_y = bar.top() - S_SM + slide_y;
 
     // Anchor each popover over its frozen rendered trigger button (clamped cleanly inside
     // bar_right and screen margins) using a single stable LEFT_BOTTOM pivot so closing
@@ -3944,14 +4152,19 @@ fn draw_active_popover(
     } else {
         bar_max_x
     };
-    let anchor = pos2(base_x + slide_x, bottom_y);
+    let anchor = pos2(base_x.round(), bottom_y);
     let constrain_rect = Rect::from_min_max(
         pos2(screen.min.x, screen.min.y + POPOVER_SCREEN_MARGIN),
         pos2(screen.max.x, screen.max.y - POPOVER_SCREEN_MARGIN),
-    );
+    )
+    // A page as tall as the window rests against its top, and still has to move.
+    .translate(vec2(0.0, slide_y));
 
     let mut hovered = false;
-    egui::Area::new(Id::new("osc_popover"))
+    let area = Id::new("osc_popover");
+    let size_before = ctx.memory(|m| m.area_rect(area)).map(|r| r.size());
+    let shown = egui::Area::new(area)
+        .fade_in(false)
         .pivot(Align2::LEFT_BOTTOM)
         .fixed_pos(anchor)
         .interactable(interactive)
@@ -3960,7 +4173,7 @@ fn draw_active_popover(
         .show(ctx, |ui| {
             ui.multiply_opacity(a);
             if !interactive {
-                ui.disable()
+                deactivate(ui)
             }
             // Carve SCROLL_GUTTER (10px) from the right 14px margin so scrollbars sit cleanly
             // outside all content borders without resizing menus or inner controls!
@@ -4069,7 +4282,8 @@ fn draw_active_popover(
                                             )
                                             .on_hover_cursor(CursorIcon::PointingHand);
                                         let selected = (state.snapshot.rate - rate).abs() < 0.02;
-                                        let ht = ease_hover(ui.ctx().animate_bool_with_time(
+                                        let ht = ease_hover(anim_bool(
+                                            ui.ctx(),
                                             Id::new(("spd_grid_h", r_idx, c_idx)),
                                             resp.hovered(),
                                             HOVER_ANIM_SECS,
@@ -4091,7 +4305,7 @@ fn draw_active_popover(
                                             cell.center(),
                                             Align2::CENTER_CENTER,
                                             lbl,
-                                            mono(T_CONTROL),
+                                            mono(T_TEXT),
                                             if selected {
                                                 INVERT_FG
                                             } else {
@@ -4158,7 +4372,7 @@ fn draw_active_popover(
                                         if non_default {
                                             let g = p.layout_no_wrap(
                                                 rate_txt.clone(),
-                                                mono(T_CONTROL),
+                                                mono(T_TEXT),
                                                 fg,
                                             );
                                             let total = g.size().x + 6.0 + 11.0;
@@ -4180,7 +4394,7 @@ fn draw_active_popover(
                                                 r.center(),
                                                 Align2::CENTER_CENTER,
                                                 "1.0X",
-                                                mono(T_CONTROL),
+                                                mono(T_TEXT),
                                                 fg,
                                             );
                                         }
@@ -4226,7 +4440,7 @@ fn draw_active_popover(
                                 if audio_count == 0 {
                                     ui.label(
                                         egui::RichText::new("NO AUDIO TRACKS")
-                                            .size(T_LABEL)
+                                            .size(T_TEXT)
                                             .family(FontFamily::Monospace)
                                             .color(INK_FAINT),
                                     );
@@ -4306,7 +4520,7 @@ fn draw_active_popover(
                                     egui::RichText::new(
                                         "OR DROP .SRT / .ASS / .VTT ONTO THE VIDEO",
                                     )
-                                    .font(mono(T_LABEL))
+                                    .font(mono(T_TEXT))
                                     .color(INK_FAINT),
                                 );
 
@@ -4331,6 +4545,12 @@ fn draw_active_popover(
                 hovered = true;
             }
         });
+    // It hangs from its bottom edge by the size it had before. Lay it out again when that changed,
+    // or it dips into the bar for a frame while a list grows.
+    let resized = |before: egui::Vec2| (before - shown.response.rect.size()).abs().max_elem() > 0.1;
+    if size_before.is_some_and(resized) {
+        ctx.request_discard("popover resized");
+    }
     hovered
 }
 
@@ -4345,11 +4565,9 @@ fn draw_delete_confirm(
     let a = state.delete_confirm_alpha.clamp(0.0, 1.0);
     let interactive = state.delete_confirm_open;
     let slide_y = (1.0 - a) * 6.0;
-    let margin_x = (screen.width() * 0.035).clamp(14.0, 48.0);
-    let bar_w = (screen.width() - margin_x * 2.0).clamp(360.0, 1440.0);
-    let bar_h = PLAYBACK_BAR_H + (136.0 - PLAYBACK_BAR_H) * state.trim_anim;
-    let bar_left = screen.center().x - bar_w * 0.5;
-    let bottom_y = screen.max.y - (bar_h + 24.0) + slide_y;
+    let bar = docked_bar(screen, state.trim_anim);
+    let bar_left = bar.left();
+    let bottom_y = bar.top() - S_SM + slide_y;
     let btn_w = ((screen.width() - 60.0) * 0.5).clamp(136.0, 166.0).floor();
     let total_w = btn_w * 2.0 + S_SM;
 
@@ -4357,6 +4575,7 @@ fn draw_delete_confirm(
     let mut confirm = false;
     let mut cancel = false;
     egui::Area::new(Id::new("delete_confirm"))
+        .fade_in(false)
         .pivot(Align2::LEFT_BOTTOM)
         .fixed_pos(pos2(bar_left, bottom_y))
         .interactable(interactive)
@@ -4365,7 +4584,7 @@ fn draw_delete_confirm(
         .show(ctx, |ui| {
             ui.multiply_opacity(a);
             if !interactive {
-                ui.disable();
+                deactivate(ui);
             }
             let frame = egui::Frame::NONE
                 .fill(BG_RAISED)
@@ -4395,7 +4614,7 @@ fn draw_delete_confirm(
                     .map(|n| n.to_string_lossy().to_uppercase())
                     .unwrap_or_else(|| state.title_upper.clone());
                 let (name_r, _) = ui.allocate_exact_size(vec2(total_w, 18.0), Sense::hover());
-                forms::path_label(ui, name_r, &fname, T_CONTROL, INK_STRONG);
+                forms::path_label(ui, name_r, &fname, T_TEXT, INK_STRONG);
                 ui.add_space(S_MD);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -4435,7 +4654,8 @@ fn danger_btn_at(ui: &mut egui::Ui, rect: Rect, id_salt: &str, label: &str) -> e
     let resp = ui
         .interact(rect, Id::new(("danger_btn", id_salt)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ease_hover(ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(anim_bool(
+        ui.ctx(),
         Id::new(("danger_btn_h", id_salt)),
         resp.hovered() || resp.has_focus(),
         HOVER_ANIM_SECS,
@@ -4452,17 +4672,17 @@ fn danger_btn_at(ui: &mut egui::Ui, rect: Rect, id_salt: &str, label: &str) -> e
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        mono(T_CONTROL),
+        mono(T_TEXT),
         lerp_color(DANGER_RED, INK_STRONG, ht),
     );
     resp
 }
 
 /// Native / GIF export sheet. Body height is fixed so switching modes does not jump.
-fn export_title(state: &AppState) -> String {
+fn export_title(state: &AppState) -> &'static str {
     match state.cuts.included().count() {
-        0 | 1 => "EXPORT CLIP".into(),
-        n => format!("EXPORT {n} SEGMENTS"),
+        0 | 1 => "EXPORT CLIP",
+        _ => "EXPORT SEGMENTS",
     }
 }
 
@@ -4471,28 +4691,13 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
     // Editorial Header
     draw_section_header(ui, 1, "EXPORT", None, sheet_w);
     ui.add_space(S_XS);
-    let several = state.cuts.included().count() > 1;
-    let title = egui::RichText::new(export_title(state))
-        .size(T_SHEET_TITLE)
-        .family(FontFamily::Monospace)
-        .strong()
-        .color(INK_STRONG);
-    if several {
-        // One file or many belongs to the title, and keeps the sheet inside a 540 px window.
-        let (row, _) = ui.allocate_exact_size(vec2(sheet_w, H_FORM_ROW), Sense::hover());
-        ui.allocate_new_ui(
-            egui::UiBuilder::new()
-                .max_rect(row)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| ui.label(title),
-        );
-        let strip = Rect::from_min_max(pos2(row.max.x - 236.0, row.min.y), row.max);
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip), |ui| {
-            segments::join_strip(ui, state, "export_join_seg")
-        });
-    } else {
-        ui.label(title);
-    }
+    ui.label(
+        egui::RichText::new(export_title(state))
+            .size(T_TITLE)
+            .family(FontFamily::Monospace)
+            .strong()
+            .color(INK_STRONG),
+    );
 
     ui.add_space(S_MD);
 
@@ -4517,13 +4722,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                     if c.target_kb == 0 {
                         "—".into()
                     } else {
-                        let each = if state.settings.quick.join || state.cuts.included().count() < 2
-                        {
-                            ""
-                        } else {
-                            " EACH"
-                        };
-                        format!("≤ {} MB{each}", c.target_kb as f64 / 1000.)
+                        format!("≤ {} MB", c.target_kb as f64 / 1000.)
                     },
                 ),
                 _ => ("EST. SIZE", plan.formatted_estimated_size().to_uppercase()),
@@ -4547,14 +4746,14 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                 pos2(cell_cx, stat_rect.min.y + 12.5),
                 Align2::CENTER_CENTER,
                 *k,
-                mono(T_MICRO),
+                mono(T_TEXT),
                 INK_FAINT,
             );
             p.text(
                 pos2(cell_cx, stat_rect.max.y - 12.5),
                 Align2::CENTER_CENTER,
                 v,
-                mono(T_CONTROL),
+                mono(T_TEXT),
                 INK_PRIMARY,
             );
         }
@@ -4653,9 +4852,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                         .snap_suggestion()
                         .filter(|(marks, _, _)| *marks != state.marks())
                         // Moving one segment does not make a joined clip lossless.
-                        .filter(|_| {
-                            !state.settings.quick.join || state.cuts.included().count() < 2
-                        });
+                        .filter(|_| state.cuts.included().count() < 2);
                     let table_row_h = if snap.is_some() { 36. } else { 45. };
                     let table_top = ui.cursor().min;
                     draw_artcraft_spec_table(ui, sheet_w, table_row_h, &rows);
@@ -4675,9 +4872,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                             !state.export_running,
                             vec2(sheet_w, H_BAR_BTN),
                         );
-                        snap_btn.clone().artcraft_tip(
-                            "ADJUSTS IN/OUT TO NEAREST KEYFRAMES FOR INSTANT LOSSLESS COPY.",
-                        );
+                        snap_btn.clone().artcraft_tip("EXPORTS WITHOUT RE-ENCODING");
                         if snap_btn.clicked() {
                             state.set_marks(marks);
                         }
@@ -4688,7 +4883,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                 if state.export_running {
                     ui.disable()
                 }
-                let dur = state.longest_export_us();
+                let dur = state.export_us();
                 if forms::quality(
                     ui,
                     sheet_w,
@@ -4798,9 +4993,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
     let edit_inner = input_rect.shrink2(vec2(10.0, 0.0));
     let destination_id = Id::new("export_destination");
     let editing = ui.memory(|m| m.has_focus(destination_id));
-    if !editing {
-        forms::path_label(ui, edit_inner, &buf, T_CONTROL, INK_STRONG);
-    }
+    let cut = !editing && forms::path_label(ui, edit_inner, &buf, T_TEXT, INK_STRONG);
     let edit_resp = ui
         .allocate_new_ui(
             egui::UiBuilder::new()
@@ -4815,7 +5008,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                     } else {
                         Color32::TRANSPARENT
                     })
-                    .font(mono(T_CONTROL))
+                    .font(mono(T_TEXT))
                     .desired_width(edit_inner.width())
                     .vertical_align(Align::Center)
                     .interactive(!state.export_running);
@@ -4823,7 +5016,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
             },
         )
         .inner;
-    if !editing {
+    if cut {
         edit_resp.clone().artcraft_tip(&buf);
     }
     if edit_resp.changed() {
@@ -4834,7 +5027,8 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
     if edit_resp.lost_focus() {
         state.enforce_export_output_extension();
     }
-    let dest_focus = ease_hover(ui.ctx().animate_bool_with_time(
+    let dest_focus = ease_hover(anim_bool(
+        ui.ctx(),
         destination_id.with("focus_border"),
         edit_resp.has_focus(),
         HOVER_ANIM_SECS,
@@ -4869,10 +5063,31 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
         state.pick_export_output_path();
     }
 
-    if let Some(err) = &state.sheet_error {
-        ui.add_space(6.);
-        forms::caption(ui, &err.to_uppercase(), DANGER_RED)
+    let (t, err, h) = sheet_error(ui.ctx(), state);
+    if t > 0.0 {
+        let (slot, _) = ui.allocate_exact_size(vec2(sheet_w, h * t), Sense::hover());
+        let line = Rect::from_min_size(slot.min + vec2(0.0, 6.0), vec2(sheet_w, h - 6.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(line));
+        child.set_clip_rect(child.clip_rect().intersect(slot));
+        child.multiply_opacity(t);
+        if state.sheet_error.is_none() {
+            deactivate(&mut child);
+        }
+        forms::caption(&mut child, &err, DANGER_RED)
     }
+}
+
+/// The export sheet's error line: how far it is open, what it says and its full height.
+fn sheet_error(ctx: &egui::Context, state: &AppState) -> (f32, String, f32) {
+    let err = state.sheet_error.as_ref().map(|e| e.to_uppercase());
+    let id = Id::new("sheet_error_here");
+    let t = ease_hover(anim_bool(ctx, id, err.is_some(), 0.14));
+    let line = ctx.fonts(|f| {
+        f.layout_no_wrap("X".to_owned(), mono(T_TEXT), DANGER_RED)
+            .size()
+            .y
+    });
+    (t, hud::last_label(ctx, "sheet_error", err), 6.0 + line)
 }
 
 fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
@@ -4885,6 +5100,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     let slide_y = (1.0 - a) * 8.0;
 
     egui::Area::new(Id::new("export_sheet_backdrop"))
+        .fade_in(false)
         .fixed_pos(screen.min)
         .movable(false)
         .interactable(true)
@@ -4905,21 +5121,14 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     let sheet_gutter = 12.0;
     let max_h = (screen.height() - 72.).max(140.);
     let prog_open = state.export_running && state.save_sheet_open;
-    let prog_a =
-        ease_hover(ctx.animate_bool_with_time(Id::new("export_prog_open"), prog_open, 0.14));
+    let prog_a = ease_hover(anim_bool(ctx, Id::new("export_prog_open"), prog_open, 0.14));
     let progress_h = 42.0 * prog_a;
     // Compute exact centered position before Area creation so Frame 1 never teleports
     // and expanding the progress bar stays dead-centered with zero 1-frame lag!
-    let (title_h, err_line_h) = ctx.fonts(|f| {
-        let th = f
-            .layout_no_wrap("EXPORT CLIP".to_owned(), mono(T_SHEET_TITLE), INK_STRONG)
+    let title_h = ctx.fonts(|f| {
+        f.layout_no_wrap("EXPORT CLIP".to_owned(), mono(T_TITLE), INK_STRONG)
             .size()
-            .y;
-        let eh = f
-            .layout_no_wrap("X".to_owned(), mono(T_LABEL), DANGER_RED)
-            .size()
-            .y;
-        (th, eh)
+            .y
     });
     let metrics_h = if state.cached_plan.is_some() {
         42.0 + S_MD
@@ -4931,11 +5140,8 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     } else {
         title_h
     };
-    let err_h = if state.sheet_error.is_some() {
-        6.0 + err_line_h
-    } else {
-        0.0
-    };
+    let (err_t, _, err_line_h) = sheet_error(ctx, state);
+    let err_h = err_line_h * err_t;
     let form_h = 12.0
         + S_XS
         + title_h
@@ -4952,7 +5158,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     let scroll_max_h = (max_h - H_CTA - S_LG - progress_h).max(20.0);
     let outer_w = sheet_w + S_XL * 2.0 + 2.0;
     let outer_h = form_h.min(scroll_max_h) + progress_h + S_LG + H_CTA + (S_XL - 2.0) + S_XL + 2.0;
-    let modal_y = (screen.center().y - outer_h * 0.5 - 6.0).clamp(
+    let modal_y = (screen.center().y - outer_h * 0.5 - 6.0).round().clamp(
         screen.min.y + 8.0,
         (screen.max.y - outer_h - 8.0).max(screen.min.y + 8.0),
     );
@@ -4962,6 +5168,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     );
 
     let modal_resp = egui::Area::new(Id::new("export_sheet_modal"))
+        .fade_in(false)
         .fixed_pos(modal_pos)
         .constrain(false)
         .movable(false)
@@ -4970,7 +5177,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
         .show(ctx, |ui| {
             ui.multiply_opacity(a);
             if !interactive {
-                ui.disable();
+                deactivate(ui);
             }
             let frame = egui::Frame::NONE
                 .fill(BG_RAISED)
@@ -5084,7 +5291,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                                     match state.export_requested_mode {
                                         RequestedExportMode::Custom(c) => forms::custom_error(
                                             c,
-                                            state.longest_export_us(),
+                                            state.export_us(),
                                             state.current_probe.as_ref(),
                                         )
                                         .is_none(),
@@ -5116,15 +5323,8 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     let Some(toast) = state.toast.clone() else {
         return;
     };
-    let ttl_ms = toast.ttl().as_secs_f32() * 1000.0;
-    let elapsed_ms = toast.created_at.elapsed().as_secs_f32() * 1000.0;
-    let alpha = if elapsed_ms < 140.0 {
-        ease_hover((elapsed_ms / 140.0).clamp(0.0, 1.0))
-    } else if elapsed_ms > ttl_ms - 220.0 {
-        ease_hover(((ttl_ms - elapsed_ms) / 220.0).clamp(0.0, 1.0))
-    } else {
-        1.0
-    };
+    let alpha = toast.alpha();
+    let live = !toast.closing();
     if alpha < 0.01 {
         return;
     }
@@ -5145,7 +5345,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
     let mut reveal = false;
     let (reveal_w, tag_galley, tag_space, body_galley, msg_w, total_w) = ctx.fonts(|f| {
         let reveal_w = if has_reveal {
-            let rg = f.layout_no_wrap(reveal_label.to_string(), mono(T_LABEL), INK_PRIMARY);
+            let rg = f.layout_no_wrap(reveal_label.to_string(), mono(T_TEXT), INK_PRIMARY);
             (rg.size().x + 24.0).ceil()
         } else {
             0.0
@@ -5157,16 +5357,15 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
         } else {
             (None, toast.message.to_uppercase())
         };
-        let tag_galley = tag_opt.map(|t| {
-            f.layout_no_wrap(t.to_string(), mono(T_CONTROL), with_alpha(INK_FAINT, alpha))
-        });
+        let tag_galley = tag_opt
+            .map(|t| f.layout_no_wrap(t.to_string(), mono(T_TEXT), with_alpha(INK_FAINT, alpha)));
         let tag_space = tag_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
 
         let mut body_txt = body_raw;
         let body_max_w = (max_msg_w - tag_space).max(60.0);
         let mut body_galley = f.layout_no_wrap(
             body_txt.clone(),
-            mono(T_CONTROL),
+            mono(T_TEXT),
             with_alpha(INK_STRONG, alpha),
         );
         if body_galley.size().x > body_max_w {
@@ -5174,13 +5373,13 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                 body_txt.pop();
                 body_galley = f.layout_no_wrap(
                     format!("{body_txt}…"),
-                    mono(T_CONTROL),
+                    mono(T_TEXT),
                     with_alpha(INK_STRONG, alpha),
                 );
             }
         }
-        let msg_w = 14.0 + tag_space + body_galley.size().x + 14.0;
-        let total_w = (msg_w + reveal_w + close_w).ceil();
+        let msg_w = (14.0 + tag_space + body_galley.size().x + 14.0).ceil();
+        let total_w = msg_w + reveal_w + close_w;
         (reveal_w, tag_galley, tag_space, body_galley, msg_w, total_w)
     });
     let toast_pos = pos2(
@@ -5188,10 +5387,14 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
         screen.min.y + 20.0 - slide_y,
     );
     egui::Area::new(Id::new("vide_toast"))
+        .fade_in(false)
         .fixed_pos(toast_pos)
         .constrain(false)
         .order(Order::Tooltip)
         .show(ctx, |ui| {
+            if !live {
+                deactivate(ui);
+            }
             let p = ui.painter().clone();
             let (bar_rect, _) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
 
@@ -5219,7 +5422,8 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                 let r_resp = ui
                     .interact(r_rect, Id::new("toast_reveal_btn"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                let r_ht = ease_hover(ctx.animate_bool_with_time(
+                let r_ht = ease_hover(anim_bool(
+                    ctx,
                     Id::new("toast_reveal_h"),
                     r_resp.hovered(),
                     HOVER_ANIM_SECS,
@@ -5239,7 +5443,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
                     r_rect.center(),
                     Align2::CENTER_CENTER,
                     reveal_label,
-                    mono(T_LABEL),
+                    mono(T_TEXT),
                     lerp_color(
                         with_alpha(INK_PRIMARY, alpha),
                         with_alpha(INVERT_FG, alpha),
@@ -5258,7 +5462,8 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
             let c_resp = ui
                 .interact(c_rect, Id::new("toast_close_btn"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let c_ht = ease_hover(ctx.animate_bool_with_time(
+            let c_ht = ease_hover(anim_bool(
+                ctx,
                 Id::new("toast_close_h"),
                 c_resp.hovered(),
                 HOVER_ANIM_SECS,
@@ -5306,7 +5511,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
         show_in_folder(p);
     }
     if dismiss {
-        state.toast = None;
+        state.dismiss_toast();
     }
 }
 
@@ -5316,7 +5521,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
 
 fn draw_hairline(ui: &mut egui::Ui, width: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
-    let y = rect.center().y.round() + 0.5;
+    let y = rect.min.y.round() + 0.5;
     ui.painter().line_segment(
         [pos2(rect.min.x, y), pos2(rect.max.x, y)],
         Stroke::new(1.0_f32, LINE_SOLID),
@@ -5339,14 +5544,14 @@ pub(super) fn draw_section_header(
         pos2(rect.min.x, rect.center().y),
         Align2::LEFT_CENTER,
         &num_str,
-        mono(T_LABEL),
+        mono(T_TEXT),
         INK_MUTED,
     );
     let slash_r = p.text(
         pos2(num_r.right() + 5.0, rect.center().y),
         Align2::LEFT_CENTER,
         "/",
-        mono(T_LABEL),
+        mono(T_TEXT),
         INK_FAINT,
     );
     let right_limit = if let Some(detail) = right_detail.filter(|d| !d.is_empty()) {
@@ -5354,7 +5559,7 @@ pub(super) fn draw_section_header(
             pos2(rect.max.x, rect.center().y),
             Align2::RIGHT_CENTER,
             detail,
-            mono(T_LABEL),
+            mono(T_TEXT),
             INK_MUTED,
         );
         dr.left() - 10.0
@@ -5369,7 +5574,7 @@ pub(super) fn draw_section_header(
         pos2(slash_r.right() + 5.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        mono(T_LABEL),
+        mono(T_TEXT),
         INK_FAINT,
     );
     let line_x0 = lbl_r.right().min(right_limit) + 10.0;
@@ -5396,7 +5601,7 @@ fn artcraft_form_row<F: FnOnce(&mut egui::Ui) -> bool>(
         pos2(row_rect.min.x, row_rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        mono(T_LABEL),
+        mono(T_TEXT),
         INK_PRIMARY,
     );
 
@@ -5439,8 +5644,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
         .iter()
         .position(|(v, _)| *current == *v)
         .unwrap_or(0);
-    let anim_idx =
-        ctx.animate_value_with_time(Id::new((id_salt, "slide_idx")), sel_idx as f32, 0.135);
+    let anim_idx = anim_value(&ctx, Id::new((id_salt, "slide_idx")), sel_idx as f32, 0.135);
     let seg_edge = |i: usize| {
         if i >= count {
             rect.max.x - 1.0
@@ -5486,7 +5690,8 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
             resp.scroll_to_me(None);
         }
         let selected = *current == *val;
-        let ht = ease_hover(ctx.animate_bool_with_time(
+        let ht = ease_hover(anim_bool(
+            &ctx,
             Id::new((id_salt, "h", idx)),
             enabled && (resp.hovered() || resp.has_focus()) && !selected,
             HOVER_ANIM_SECS,
@@ -5501,7 +5706,8 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
     let sel_hovered = responses
         .get(sel_idx)
         .is_some_and(|(_, _, r, _, _)| enabled && r.hovered());
-    let sel_ht = ease_hover(ctx.animate_bool_with_time(
+    let sel_ht = ease_hover(anim_bool(
+        &ctx,
         Id::new((id_salt, "sel_h")),
         sel_hovered,
         HOVER_ANIM_SECS,
@@ -5537,7 +5743,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
             seg_rect.center(),
             Align2::CENTER_CENTER,
             *label,
-            mono(T_CONTROL),
+            mono(T_TEXT),
             text_col,
         );
 
@@ -5547,7 +5753,7 @@ fn artcraft_segmented_strip<T: PartialEq + Clone>(
                 seg_rect.center(),
                 Align2::CENTER_CENTER,
                 *label,
-                mono(T_CONTROL),
+                mono(T_TEXT),
                 if invert_active { INVERT_FG } else { INK_STRONG },
             );
         }
@@ -5602,7 +5808,8 @@ fn artcraft_primary_btn_at(
     if resp.gained_focus() && !resp.is_pointer_button_down_on() {
         resp.scroll_to_me(None);
     }
-    let ht = ease_hover(ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(anim_bool(
+        ui.ctx(),
         Id::new(("pri_btn_h", id_salt)),
         enabled && (resp.hovered() || resp.has_focus()),
         HOVER_ANIM_SECS,
@@ -5623,7 +5830,7 @@ fn artcraft_primary_btn_at(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        mono(T_CONTROL),
+        mono(T_TEXT),
         if enabled { INVERT_FG } else { INK_FAINT },
     );
     if resp.clicked() {
@@ -5655,7 +5862,7 @@ fn artcraft_secondary_btn_at(
             r.center(),
             Align2::CENTER_CENTER,
             label,
-            mono(T_CONTROL),
+            mono(T_TEXT),
             fg,
         );
     })
@@ -5685,7 +5892,8 @@ fn artcraft_secondary_icon_btn_at(
     if resp.gained_focus() && !resp.is_pointer_button_down_on() {
         resp.scroll_to_me(None);
     }
-    let ht = ease_hover(ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(anim_bool(
+        ui.ctx(),
         Id::new(("sec_btn_h", id_salt)),
         enabled && (resp.hovered() || resp.has_focus()),
         HOVER_ANIM_SECS,
@@ -5738,14 +5946,14 @@ fn draw_artcraft_spec_table(ui: &mut egui::Ui, width: f32, row_h: f32, rows: &[(
             pos2(rect.min.x + S_MD, cy),
             Align2::LEFT_CENTER,
             *k,
-            mono(T_LABEL),
+            mono(T_TEXT),
             INK_MUTED,
         );
         let val_clip = Rect::from_min_max(
             pos2((key_r.right() + 12.0).min(rect.max.x - S_MD), y0),
             pos2(rect.max.x - S_MD, y0 + row_h),
         );
-        let val_g = p.layout_no_wrap(v.clone(), mono(T_CONTROL), INK_PRIMARY);
+        let val_g = p.layout_no_wrap(v.clone(), mono(T_TEXT), INK_PRIMARY);
         if val_g.size().x <= val_clip.width() {
             p.galley(
                 pos2(val_clip.max.x - val_g.size().x, cy - val_g.size().y * 0.5),
@@ -5753,7 +5961,7 @@ fn draw_artcraft_spec_table(ui: &mut egui::Ui, width: f32, row_h: f32, rows: &[(
                 INK_PRIMARY,
             );
         } else {
-            forms::path_label(ui, val_clip, v, T_CONTROL, INK_PRIMARY);
+            forms::path_label(ui, val_clip, v, T_TEXT, INK_PRIMARY);
             ui.interact(val_clip, Id::new(("spec_val", idx, *k)), Sense::hover())
                 .artcraft_tip(v);
         }
@@ -5770,8 +5978,7 @@ fn paint_sliding_switch(
     ht: f32,
     focused: bool,
 ) {
-    let on_t =
-        ease_out_cubic(ctx.animate_bool_with_time(Id::new(("sw_state", id_salt)), value, 0.135));
+    let on_t = ease_out_cubic(anim_bool(ctx, Id::new(("sw_state", id_salt)), value, 0.135));
     let off_fill = lerp_color(BG_SUNKEN, BG_HOVER, ht);
     let on_fill = lerp_color(INVERT_BG, INVERT_BG_HOVER, ht);
     let track_fill = lerp_color(off_fill, on_fill, on_t);
@@ -5819,7 +6026,7 @@ pub(super) fn artcraft_toggle_row(
 
     let title_galley = ui
         .painter()
-        .layout(title.to_owned(), mono(T_CONTROL), INK_PRIMARY, text_w);
+        .layout(title.to_owned(), mono(T_TEXT), INK_PRIMARY, text_w);
 
     let text_h = title_galley.size().y;
     let row_h = (text_h + 12.0).max(H_FORM_ROW);
@@ -5840,7 +6047,8 @@ pub(super) fn artcraft_toggle_row(
     }
 
     let focused = ui.memory(|m| m.has_focus(resp.id));
-    let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+    let ht = ease_out_quad(anim_bool(
+        ui.ctx(),
         Id::new(("sw_hover", id_salt)),
         resp.hovered() || focused,
         HOVER_ANIM_SECS,
@@ -5893,7 +6101,8 @@ fn artcraft_mono_toggle_row(
         }
     }
     let focused = ui.memory(|m| m.has_focus(resp.id));
-    let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+    let ht = ease_out_quad(anim_bool(
+        ui.ctx(),
         Id::new(("mono_toggle_h", label)),
         resp.hovered() || focused,
         HOVER_ANIM_SECS,
@@ -5903,7 +6112,7 @@ fn artcraft_mono_toggle_row(
         pos2(row_rect.min.x, row_rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        mono(T_LABEL),
+        mono(T_TEXT),
         lerp_color(INK_PRIMARY, INK_STRONG, ht),
     );
     paint_sliding_switch(ui.ctx(), p, label, toggle_rect, *value, ht, focused);
@@ -5946,7 +6155,8 @@ fn artcraft_detail_row_h(
     if resp.gained_focus() && !resp.is_pointer_button_down_on() {
         resp.scroll_to_me(None);
     }
-    let ht = ease_hover(ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(anim_bool(
+        ui.ctx(),
         Id::new(("sel_row_h", id_salt)),
         resp.hovered() || resp.has_focus(),
         HOVER_ANIM_SECS,
@@ -5989,21 +6199,25 @@ fn artcraft_detail_row_h(
             rect.right_center() - vec2(10.0, 0.0),
             Align2::RIGHT_CENTER,
             detail,
-            mono(T_LABEL),
+            mono(T_TEXT),
             ink,
         );
         max_text_w = (max_text_w - shown.width() - 10.0).max(1.0);
     }
-    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_CONTROL), fg);
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_TEXT), fg);
     job.wrap.max_width = max_text_w;
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = painter.layout_job(job);
+    let elided = galley.elided;
     painter.galley(
         pos2(rect.min.x + 10.0, rect.center().y - galley.size().y * 0.5),
         galley,
         fg,
     );
+    if elided {
+        resp.clone().artcraft_tip(label);
+    }
     resp
 }
 
@@ -6018,7 +6232,8 @@ fn artcraft_numbered_row(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, RECENT_ROW_H), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+    let ht = ease_out_quad(anim_bool(
+        ui.ctx(),
         Id::new(("recent_row_h", idx)),
         resp.hovered() || is_loading,
         HOVER_ANIM_SECS,
@@ -6037,14 +6252,14 @@ fn artcraft_numbered_row(
         pos2(rect.min.x + LANDING_PAD, rect.center().y),
         Align2::LEFT_CENTER,
         num,
-        mono(T_LABEL),
+        mono(T_TEXT),
         lerp_color(INK_FAINT, INK_STRONG, ht),
     );
     let folder_upper = folder_hint.map(|f| f.to_uppercase());
     let folder_galley = if !is_loading && let Some(folder) = folder_upper.as_deref() {
         let max_fw = (width * 0.28).min(110.0);
         let mut job =
-            egui::text::LayoutJob::simple_singleline(folder.to_owned(), mono(T_LABEL), INK_FAINT);
+            egui::text::LayoutJob::simple_singleline(folder.to_owned(), mono(T_TEXT), INK_FAINT);
         job.wrap.max_width = max_fw;
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
@@ -6062,11 +6277,14 @@ fn artcraft_numbered_row(
     let max_name_w = (rect.max.x - right_pad - name_x).max(1.0);
     let name_col = lerp_color(INK_PRIMARY, INK_STRONG, ht);
     let mut name_job =
-        egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_CONTROL), name_col);
+        egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_TEXT), name_col);
     name_job.wrap.max_width = max_name_w;
     name_job.wrap.max_rows = 1;
     name_job.wrap.break_anywhere = true;
     let name_galley = painter.layout_job(name_job);
+    if name_galley.elided {
+        resp.clone().artcraft_tip(label);
+    }
     painter.galley(
         pos2(name_x, rect.center().y - name_galley.size().y * 0.5),
         name_galley,
@@ -6077,7 +6295,7 @@ fn artcraft_numbered_row(
             pos2(rect.max.x - LANDING_PAD, rect.center().y),
             Align2::RIGHT_CENTER,
             "LOADING…",
-            mono(T_LABEL),
+            mono(T_TEXT),
             INK_STRONG,
         );
     } else {
@@ -6089,7 +6307,7 @@ fn artcraft_numbered_row(
             pos2(rect.max.x - LANDING_PAD, rect.center().y),
             Align2::RIGHT_CENTER,
             "↗",
-            mono(T_CONTROL),
+            mono(T_TEXT),
             lerp_color(INK_FAINT, INK_STRONG, ht),
         );
     }
@@ -6099,7 +6317,7 @@ fn artcraft_numbered_row(
 fn draw_artcraft_progress(ui: &mut egui::Ui, width: f32, fraction: f32, label: &str) {
     ui.label(
         egui::RichText::new(label)
-            .size(T_LABEL)
+            .size(T_TEXT)
             .family(FontFamily::Monospace)
             .color(INK_PRIMARY),
     );
@@ -6135,7 +6353,8 @@ fn flat_icon_btn(
     let resp = ui
         .interact(rect, Id::new(id), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ease_hover(ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(anim_bool(
+        ui.ctx(),
         Id::new(("flat_ico_h", id)),
         resp.hovered() || resp.has_focus(),
         ICON_HOVER_SECS,
@@ -6267,7 +6486,7 @@ pub(crate) mod landing_tests {
                 let painter = ui.painter();
                 let width = |text: &str| {
                     painter
-                        .layout_no_wrap(text.to_owned(), mono(T_CONTROL), INK_PRIMARY)
+                        .layout_no_wrap(text.to_owned(), mono(T_TEXT), INK_PRIMARY)
                         .size()
                         .x
                 };
@@ -6529,6 +6748,46 @@ pub(crate) mod landing_tests {
     }
 
     #[test]
+    fn settings_only_scroll_where_they_have_to() {
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let mut state = AppState::for_ui_test();
+        state.open_settings(None);
+        state.settings_alpha = 1.0;
+        state.settings_tab_alpha = 1.0;
+        for cat in [
+            SettingsCategory::Playback,
+            SettingsCategory::VideoAudio,
+            SettingsCategory::Subtitles,
+            SettingsCategory::WindowControls,
+            SettingsCategory::FilesHistory,
+            SettingsCategory::Export,
+        ] {
+            state.set_settings_category(cat);
+            state.settings_tab_alpha = 1.0;
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1240., 720.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        draw_ui(ctx, &mut state);
+                    },
+                );
+            }
+            let hidden: f32 = ctx
+                .data(|d| d.get_temp(Id::new("settings_hidden_height")))
+                .unwrap();
+            // Export is the one long page.
+            assert!(
+                cat == SettingsCategory::Export || hidden <= 0.0,
+                "{cat:?} scrolls by {hidden}"
+            );
+        }
+    }
+
+    #[test]
     fn popovers_fit_above_the_bar() {
         let ctx = egui::Context::default();
         apply_artcraft_theme(&ctx);
@@ -6690,6 +6949,7 @@ pub(crate) mod landing_tests {
         assert!(found_scroll, "expected live search result for 'scroll'");
 
         s.settings_open = false;
+        s.last_pointer_activity = std::time::Instant::now() - crate::state::HUD_HOLD;
         for _ in 0..80 {
             s.update_fades(0.02, false, false, false);
         }
@@ -6751,7 +7011,7 @@ pub(crate) mod landing_tests {
         }
         assert_eq!(s.rendered_popover, ActivePopover::None);
 
-        // Trim 3-dot menu: Cuts -> Quick -> Back animates smoothly with directional slide.
+        // Trim 3-dot menu: Cuts -> Quick -> Back fades and rises like any other popover.
         s.toggle_trim_mode();
         for _ in 0..15 {
             step(&mut s, 0.02);
@@ -6761,13 +7021,26 @@ pub(crate) mod landing_tests {
             step(&mut s, 0.02);
         }
         assert_eq!(s.rendered_popover, ActivePopover::Cuts);
+        // Left and bottom edge of each page on every frame of the change.
+        let mut swap = |s: &mut AppState, from: ActivePopover, to: ActivePopover| {
+            let mut seen = vec![];
+            for _ in 0..20 {
+                step(s, 0.02);
+                let r = ctx.memory(|m| m.area_rect(Id::new("osc_popover"))).unwrap();
+                // Nothing is drawn between the two.
+                if s.popover_alpha > 0.0 {
+                    seen.push((s.rendered_popover, r.left(), r.bottom()));
+                }
+            }
+            for page in [from, to] {
+                let at: Vec<_> = seen.iter().filter(|f| f.0 == page).collect();
+                assert!(at.len() > 1, "{page:?}: no frames");
+                assert!(at.iter().all(|f| f.1 == at[0].1), "{page:?}: {at:?}");
+                assert!(at.iter().any(|f| f.2 != at[0].2), "{page:?}: {at:?}");
+            }
+        };
         s.open_quick();
-        step(&mut s, 0.02);
-        assert_eq!(s.popover_nav_dir, 1);
-        assert!(s.popover_alpha < 1.0 && s.popover_alpha > 0.0);
-        for _ in 0..20 {
-            step(&mut s, 0.02);
-        }
+        swap(&mut s, ActivePopover::Cuts, ActivePopover::Quick);
         assert_eq!(s.rendered_popover, ActivePopover::Quick);
         // On 960x540 Quick Export fits without scrolling!
         let quick_scroll_id = ctx
@@ -6776,14 +7049,8 @@ pub(crate) mod landing_tests {
         let quick_scroll = egui::scroll_area::State::load(&ctx, quick_scroll_id).unwrap();
         assert_eq!(quick_scroll.offset.y, 0.0);
 
-        // Clicking Back transitions Quick -> Cuts with reverse directional slide.
         s.menu(ActivePopover::Cuts);
-        step(&mut s, 0.02);
-        assert_eq!(s.popover_nav_dir, -1);
-        assert!(s.popover_alpha < 1.0 && s.popover_alpha > 0.0);
-        for _ in 0..20 {
-            step(&mut s, 0.02);
-        }
+        swap(&mut s, ActivePopover::Quick, ActivePopover::Cuts);
         assert_eq!(s.rendered_popover, ActivePopover::Cuts);
 
         // Trim zoom animates overview scrollbar smoothly instead of snapping in 1 frame.
@@ -7191,17 +7458,31 @@ pub(crate) mod landing_tests {
     }
 
     #[test]
-    fn marks_survive_done_but_reset_on_file_switch_and_return() {
+    fn trim_survives_done_but_nothing_of_it_a_file_switch_and_return() {
         let mut s = trim_test_state();
+        let split_and_name = |s: &mut AppState| {
+            s.seek_display_lock = None;
+            s.snapshot.position_secs = 2.0;
+            s.split_segment();
+            s.cuts.renaming = Some((s.cuts.active, "Intro".into()));
+            s.finish_segment_name();
+            assert!(s.cuts.several() && s.can_undo_trim());
+        };
         let idx = s.current_index.clone();
         s.set_marks((10, 51));
         s.toggle_trim_mode();
         assert!(!s.trim_mode);
         s.toggle_trim_mode();
         assert_eq!(s.marks(), (10, 51));
+        s.set_marks((0, 299));
+        split_and_name(&mut s);
+        s.toggle_trim_mode();
+        s.toggle_trim_mode();
+        assert!(s.cuts.several());
         for path in ["next.mp4", "clip.mp4"] {
             s.open_single_file(path.into(), true, false);
-            assert!(!s.trim_handles_placed());
+            assert!(!s.trim_handles_placed() && !s.trim_mode);
+            assert!(s.cuts.segments.is_empty() && !s.can_undo_trim());
             assert!(s.cuts.viewport.is_none());
             s.snapshot.path = Some(path.into());
             s.current_index = idx.clone();
@@ -7209,7 +7490,8 @@ pub(crate) mod landing_tests {
             s.toggle_trim_mode();
             s.undo_trim(false);
             assert_eq!(s.marks(), (0, 299));
-            s.set_marks((50, 70));
+            assert!(!s.cuts.several() && s.cuts.segments[0].name.is_none());
+            split_and_name(&mut s);
         }
     }
 
@@ -7307,7 +7589,7 @@ pub(crate) mod landing_tests {
         assert_eq!(s.marks(), (150, 150));
         s.cuts.renaming = Some((s.cuts.active, " one frame ".into()));
         s.finish_segment_name();
-        assert_eq!(s.cuts.label(0), "one frame");
+        assert_eq!(s.cuts.segments[0].name.as_deref(), Some("one frame"));
         s.toggle_trim_mode();
         s.set_ab();
         s.toggle_trim_mode();
@@ -7317,7 +7599,7 @@ pub(crate) mod landing_tests {
         assert_eq!(s.marks(), (0, 299));
         s.undo_trim(false);
         assert_eq!(s.marks(), (150, 150));
-        assert_eq!(s.cuts.label(0), "one frame");
+        assert_eq!(s.cuts.segments[0].name.as_deref(), Some("one frame"));
     }
 
     #[test]

@@ -3,7 +3,8 @@ use super::*;
 use crate::state::SettingsCategory;
 use std::time::{Duration, Instant};
 
-const CATEGORIES: &[(SettingsCategory, &str)] = &[
+pub(super) const SUBTITLE_SAMPLE: &str = "SAMPLE SUBTITLE LINE";
+pub(super) const CATEGORIES: &[(SettingsCategory, &str)] = &[
     (SettingsCategory::Playback, "PLAYBACK"),
     (SettingsCategory::VideoAudio, "VIDEO & AUDIO"),
     (SettingsCategory::Subtitles, "SUBTITLES"),
@@ -220,7 +221,7 @@ const SHORTCUT_GROUPS: &[(&str, &[&str])] = &[
     (
         "PLAYBACK",
         &[
-            "Play / pause · hold for 2×",
+            crate::input::PLAY,
             "Back",
             "Forward",
             "Back further",
@@ -327,6 +328,7 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
 
     // Darkened full-screen backdrop matching Export Clip modal
     egui::Area::new(Id::new("settings_modal_backdrop"))
+        .fade_in(false)
         .fixed_pos(screen.min)
         .movable(false)
         .interactable(true)
@@ -355,17 +357,19 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
     };
     let modal_h = if compact {
         (screen.height() - 28.0).max(220.0)
-    } else if screen.height() < 560.0 {
+    } else if screen.height() < 564.0 {
         (screen.height() - 48.0).max(300.0)
     } else {
-        508.0
+        516.0
     };
 
-    let modal_rect = Rect::from_center_size(
-        screen.center() + vec2(0.0, if compact { 0.0 } else { -6.0 } + slide),
+    let modal_rect = centered_panel(
+        screen.center() - vec2(0.0, if compact { 0.0 } else { 6.0 }),
         vec2(modal_w, modal_h),
-    );
+    )
+    .translate(vec2(0.0, slide));
     let modal_resp = egui::Area::new(Id::new("settings_modal"))
+        .fade_in(false)
         .fixed_pos(modal_rect.min)
         .constrain(false)
         .movable(false)
@@ -374,7 +378,7 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
         .show(ctx, |ui| {
             ui.multiply_opacity(a);
             if !interactive {
-                ui.disable();
+                deactivate(ui);
             }
             ui.set_min_size(vec2(modal_w, modal_h));
             ui.set_max_size(vec2(modal_w, modal_h));
@@ -392,7 +396,7 @@ pub(super) fn draw_modal(ctx: &egui::Context, state: &mut AppState, screen: Rect
                 pos2(head.min.x + 18.0, head.center().y),
                 Align2::LEFT_CENTER,
                 "VIDE  /  SETTINGS",
-                mono(T_LABEL),
+                mono(T_TEXT),
                 INK_FAINT,
             );
             let close_rect = Rect::from_center_size(
@@ -533,6 +537,7 @@ fn draw_compact_body(ui: &mut egui::Ui, s: &mut AppState, body: Rect) {
             .max_rect(top_rect)
             .layout(Layout::top_down(Align::Min)),
         |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(top_rect));
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let w = top_rect.width();
             draw_search_input(ui, s, "settings_search_compact", w);
@@ -547,13 +552,14 @@ fn draw_compact_body(ui: &mut egui::Ui, s: &mut AppState, body: Rect) {
                             let active = !searching && s.settings_category == cat;
                             let tw = ui
                                 .painter()
-                                .layout_no_wrap(title.to_owned(), mono(T_LABEL), INK_PRIMARY)
+                                .layout_no_wrap(title.to_owned(), mono(T_TEXT), INK_PRIMARY)
                                 .size()
                                 .x
                                 + 16.0;
                             let (r, resp) = ui.allocate_exact_size(vec2(tw, 24.0), Sense::click());
                             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                            let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+                            let ht = ease_out_quad(anim_bool(
+                                ui.ctx(),
                                 Id::new(("compact_cat_h", cat as u8)),
                                 resp.hovered() && !active,
                                 HOVER_ANIM_SECS,
@@ -579,7 +585,7 @@ fn draw_compact_body(ui: &mut egui::Ui, s: &mut AppState, body: Rect) {
                                 r.center(),
                                 Align2::CENTER_CENTER,
                                 title,
-                                mono(T_LABEL),
+                                mono(T_TEXT),
                                 fg,
                             );
                             if resp.clicked() {
@@ -588,6 +594,8 @@ fn draw_compact_body(ui: &mut egui::Ui, s: &mut AppState, body: Rect) {
                             }
                         }
                     });
+                    // The scrollbar goes below the tabs.
+                    ui.add_space(8.0);
                 });
         },
     );
@@ -608,10 +616,10 @@ fn draw_search_input(ui: &mut egui::Ui, s: &mut AppState, id: &str, w: f32) {
         edit_rect,
         egui::TextEdit::singleline(&mut s.player.settings_search)
             .id(Id::new(("field", id)))
-            .font(mono(T_CONTROL))
+            .font(mono(T_TEXT))
             .hint_text(
                 egui::RichText::new("SEARCH SETTINGS…")
-                    .font(mono(T_CONTROL))
+                    .font(mono(T_TEXT))
                     .color(INK_FAINT),
             )
             .text_color(INK_STRONG)
@@ -623,7 +631,8 @@ fn draw_search_input(ui: &mut egui::Ui, s: &mut AppState, id: &str, w: f32) {
         resp.request_focus();
         s.player.focus_settings_search = false;
     }
-    let focus = ease_out_quad(ui.ctx().animate_bool_with_time(
+    let focus = ease_out_quad(anim_bool(
+        ui.ctx(),
         resp.id.with("active"),
         resp.has_focus(),
         HOVER_ANIM_SECS,
@@ -650,7 +659,8 @@ fn draw_search_input(ui: &mut egui::Ui, s: &mut AppState, id: &str, w: f32) {
         let cresp = ui
             .interact(cr, Id::new((id, "clear")), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        let ch = ease_out_quad(ui.ctx().animate_bool_with_time(
+        let ch = ease_out_quad(anim_bool(
+            ui.ctx(),
             Id::new((id, "clear_h")),
             cresp.hovered(),
             HOVER_ANIM_SECS,
@@ -659,7 +669,7 @@ fn draw_search_input(ui: &mut egui::Ui, s: &mut AppState, id: &str, w: f32) {
             cr.center(),
             Align2::CENTER_CENTER,
             "X",
-            mono(T_CONTROL),
+            mono(T_TEXT),
             lerp_color(INK_MUTED, INK_STRONG, ch),
         );
         if cresp.clicked() {
@@ -678,7 +688,8 @@ fn sidebar_row(
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+    let ht = ease_out_quad(anim_bool(
+        ui.ctx(),
         Id::new(("settings_nav_h", cat as u8)),
         resp.hovered() || resp.has_focus(),
         HOVER_ANIM_SECS,
@@ -710,7 +721,7 @@ fn sidebar_row(
         pos2(rect.min.x + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         title,
-        mono(T_CONTROL),
+        mono(T_TEXT),
         col,
     );
     resp.clicked()
@@ -719,7 +730,8 @@ fn sidebar_row(
 fn footer_row(ui: &mut egui::Ui, id: &str, label: &str, detail: &str, w: f32) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+    let ht = ease_out_quad(anim_bool(
+        ui.ctx(),
         Id::new(("settings_foot_h", id)),
         resp.hovered() || resp.has_focus(),
         HOVER_ANIM_SECS,
@@ -743,7 +755,7 @@ fn footer_row(ui: &mut egui::Ui, id: &str, label: &str, detail: &str, w: f32) ->
     let ref_w = p
         .layout_no_wrap(
             format!("UPDATES  /  V{}", env!("CARGO_PKG_VERSION")),
-            mono(T_CONTROL),
+            mono(T_TEXT),
             INK_PRIMARY,
         )
         .size()
@@ -755,7 +767,7 @@ fn footer_row(ui: &mut egui::Ui, id: &str, label: &str, detail: &str, w: f32) ->
             pos2(right_x, rect.center().y),
             Align2::RIGHT_CENTER,
             detail,
-            mono(T_CONTROL),
+            mono(T_TEXT),
             lerp_color(INK_FAINT, INVERT_FG, ht),
         );
         dr.left() - 6.0
@@ -767,7 +779,7 @@ fn footer_row(ui: &mut egui::Ui, id: &str, label: &str, detail: &str, w: f32) ->
         pos2(left_x, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        mono(T_CONTROL),
+        mono(T_TEXT),
         lerp_color(INK_PRIMARY, INVERT_FG, ht),
     );
     resp.clicked()
@@ -803,7 +815,7 @@ fn draw_content_pane(ui: &mut egui::Ui, s: &mut AppState, pane: Rect, gutter: f3
     }
 
     let avail_h = (animated.bottom() - ui.cursor().top()).max(20.0);
-    menu_scroll(ui, ("settings_pane", s.settings_category as u8), reset)
+    let _pane = menu_scroll(ui, ("settings_pane", s.settings_category as u8), reset)
         .auto_shrink([false, false])
         .max_height(avail_h)
         .show(ui, |ui| {
@@ -907,6 +919,11 @@ fn draw_content_pane(ui: &mut egui::Ui, s: &mut AppState, pane: Rect, gutter: f3
                 s.save_settings();
             }
         });
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        let hidden = _pane.content_size.y - _pane.inner_rect.height();
+        d.insert_temp(Id::new("settings_hidden_height"), hidden);
+    });
 }
 
 struct SectionCounter(usize);
@@ -971,7 +988,7 @@ fn draw_search_results(ui: &mut egui::Ui, s: &mut AppState, query: &str, w: f32)
         ui.vertical_centered(|ui| {
             ui.label(
                 egui::RichText::new("NO MATCHING SETTINGS")
-                    .font(mono(T_CONTROL))
+                    .font(mono(T_TEXT))
                     .color(INK_MUTED),
             );
             ui.add_space(10.0);
@@ -1254,7 +1271,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             artcraft_segmented_strip(
                 ui,
                 "set_show_controls",
-                &[(false, "ON MOUSE MOVE"), (true, "OVER THE BAR ONLY")],
+                &[(true, "OVER THE BAR ONLY"), (false, "ON MOUSE MOVE")],
                 &mut s.settings.preferences.bar_area,
                 true,
                 true,
@@ -1324,7 +1341,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
             let text_w = (w - btn_w - 16.0).max(80.0);
             let title_g =
                 ui.painter()
-                    .layout(meta.title.to_owned(), mono(T_CONTROL), INK_PRIMARY, text_w);
+                    .layout(meta.title.to_owned(), mono(T_TEXT), INK_PRIMARY, text_w);
             let row_h = (title_g.size().y + 12.0).max(H_BAR_BTN);
             let (row_r, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
             ui.painter().galley(
@@ -1379,7 +1396,7 @@ fn draw_setting(ui: &mut egui::Ui, s: &mut AppState, id: SettingId, w: f32) -> b
 fn setting_block_header(ui: &mut egui::Ui, title: &str, w: f32) {
     let title_g = ui
         .painter()
-        .layout(title.to_owned(), mono(T_CONTROL), INK_PRIMARY, w);
+        .layout(title.to_owned(), mono(T_TEXT), INK_PRIMARY, w);
     let (r, _) = ui.allocate_exact_size(vec2(w, title_g.size().y), Sense::hover());
     ui.painter().galley(r.min, title_g, INK_PRIMARY);
     ui.add_space(6.0);
@@ -1397,18 +1414,19 @@ fn draw_subtitle_preview(ui: &mut egui::Ui, s: &AppState, w: f32) {
         StrokeKind::Inside,
     );
 
+    // Stands in for the video, so it follows the chosen size and not the interface's.
     let font_px = match p.font_size {
-        0..=44 => T_LABEL,
-        45..=64 => T_CONTROL,
+        0..=44 => 10.0,
+        45..=64 => 12.0,
         65..=80 => 14.0,
-        _ => T_SHEET_TITLE,
+        _ => 16.0,
     };
     let y = match p.position {
         0..=35 => rect.min.y + 15.0,
         36..=89 => rect.max.y - 23.0,
         _ => rect.max.y - 14.0,
     };
-    let sample = "SAMPLE SUBTITLE LINE";
+    let sample = SUBTITLE_SAMPLE;
     let clipped = painter.with_clip_rect(rect.shrink(1.0));
     let galley = clipped.layout_no_wrap(sample.to_owned(), mono(font_px), INK_STRONG);
     let text_pos = pos2(
@@ -1439,7 +1457,8 @@ fn draw_subtitle_preview(ui: &mut egui::Ui, s: &AppState, w: f32) {
 }
 
 fn draw_edit_list_notice(ui: &mut egui::Ui, w: f32, active: bool) {
-    let t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+    let t = ease_out_cubic(anim_bool(
+        ui.ctx(),
         Id::new("edit_list_notice_active"),
         active,
         0.135,
@@ -1449,7 +1468,7 @@ fn draw_edit_list_notice(ui: &mut egui::Ui, w: f32, active: bool) {
     let text = "NOTE: EDIT LISTS DO NOT DELETE HIDDEN FOOTAGE. SOME PLAYERS OR EDITORS MAY STILL EXPOSE FRAMES OUTSIDE YOUR SELECTION.";
     let galley = ui
         .painter()
-        .layout(text.to_owned(), mono(T_LABEL), fg, (w - 24.0).max(80.0));
+        .layout(text.to_owned(), mono(T_TEXT), fg, (w - 24.0).max(80.0));
     let (r, _) = ui.allocate_exact_size(vec2(w, galley.size().y + 14.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(r, 0.0, BG_SUNKEN);
@@ -1477,10 +1496,8 @@ fn draw_encoder_status(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     let inner_w = (w - 24.0).max(80.0);
     let key_g = ui
         .painter()
-        .layout_no_wrap(k.to_owned(), mono(T_LABEL), INK_MUTED);
-    let val_g = ui
-        .painter()
-        .layout(v, mono(T_CONTROL), INK_PRIMARY, inner_w);
+        .layout_no_wrap(k.to_owned(), mono(T_TEXT), INK_MUTED);
+    let val_g = ui.painter().layout(v, mono(T_TEXT), INK_PRIMARY, inner_w);
     let single_line = val_g.rows.len() <= 1 && key_g.size().x + 16.0 + val_g.size().x <= inner_w;
     let total_h = if single_line {
         30.0
@@ -1627,7 +1644,8 @@ fn draw_shortcuts_list(
         ) {
             s.player.shortcuts_jumps_expanded = !s.player.shortcuts_jumps_expanded;
         }
-        let expand_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        let expand_t = ease_out_cubic(anim_bool(
+            ui.ctx(),
             Id::new("shortcuts_jumps_expand"),
             expanded,
             0.14,
@@ -1644,7 +1662,7 @@ fn draw_shortcuts_list(
             child.set_clip_rect(child.clip_rect().intersect(slot));
             child.multiply_opacity(expand_t);
             if !expanded {
-                child.disable();
+                deactivate(&mut child);
             }
             child.spacing_mut().item_spacing = vec2(0.0, 0.0);
             for (name, default) in jump_items {
@@ -1658,7 +1676,7 @@ fn draw_shortcuts_list(
         ui.vertical_centered(|ui| {
             ui.label(
                 egui::RichText::new("NO MATCHING KEYBINDS")
-                    .font(mono(T_CONTROL))
+                    .font(mono(T_TEXT))
                     .color(INK_MUTED),
             );
             ui.add_space(10.0);
@@ -1684,7 +1702,7 @@ fn draw_shortcut_row(
     let reset_w = if custom && !pick { 28.0 } else { 0.0 };
     let row_w = w - if reset_w > 0.0 { reset_w + 4.0 } else { 0.0 };
     let chord = if pick {
-        "PRESS KEY  ·  ESC TO CANCEL".into()
+        "PRESS KEY  /  ESC TO CANCEL".into()
     } else {
         crate::input::display(crate::input::binding(s, name, default)).to_uppercase()
     };
@@ -1712,7 +1730,7 @@ fn draw_shortcut_row(
             artcraft_secondary_icon_btn_at(ui, rr, &format!("reset_{name}"), true, |p, r, fg| {
                 icons::paint_undo_redo(p, r.center(), 12.0, false, fg)
             });
-        resp.clone().artcraft_tip("RESET KEYBIND TO DEFAULT");
+        resp.clone().artcraft_tip("RESET");
         if resp.clicked() {
             s.settings.preferences.bindings.remove(name);
             changed = true;

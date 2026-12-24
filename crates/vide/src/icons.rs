@@ -64,14 +64,11 @@ pub fn paint_pause(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let w = (size * 0.23).round().max(2.5);
     let h = (size * 0.86).round();
     let gap = (size * 0.16).round().max(2.0);
-    let left = Rect::from_center_size(
-        pos2(snap(center.x - gap - w * 0.5), snap(center.y)),
-        vec2(w, h),
-    );
-    let right = Rect::from_center_size(
-        pos2(snap(center.x + gap + w * 0.5), snap(center.y)),
-        vec2(w, h),
-    );
+    // Snap the middle, not each bar: an odd width would push both the same way.
+    let c = pos2(snap(center.x), snap(center.y));
+    let bar = |x: f32| Rect::from_min_size(pos2(x, c.y - h * 0.5), vec2(w, h));
+    let left = bar(c.x - gap - w);
+    let right = bar(c.x + gap);
     painter.rect_filled(left, 0.0, color);
     painter.rect_filled(right, 0.0, color);
 }

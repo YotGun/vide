@@ -100,9 +100,12 @@ fn file_name_str(path: &Path) -> String {
 
 /// Enumerate media files in `dir`, naturally sorted, skipping hidden files and subfolders.
 pub fn scan_media_folder(dir: &Path) -> Vec<PathBuf> {
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
+    try_scan_media_folder(dir).unwrap_or_default()
+}
+
+/// `scan_media_folder`, telling a folder that can't be read apart from an empty one.
+fn try_scan_media_folder(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let read_dir = std::fs::read_dir(dir)?;
     let mut items: Vec<(String, PathBuf)> = read_dir
         .filter_map(|res| res.ok())
         .filter_map(|entry| {
@@ -119,7 +122,7 @@ pub fn scan_media_folder(dir: &Path) -> Vec<PathBuf> {
         .collect();
 
     items.sort_by(|(an, _), (bn, _)| natural_cmp(an, bn));
-    items.into_iter().map(|(_, p)| p).collect()
+    Ok(items.into_iter().map(|(_, p)| p).collect())
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,7 +312,9 @@ impl FolderContext {
         let dir_clone = parent.clone();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let entries = scan_media_folder(&dir_clone);
+            let Ok(entries) = try_scan_media_folder(&dir_clone) else {
+                return;
+            };
             let _ = tx.send(FolderEvent::Enumerated {
                 dir: dir_clone,
                 entries,
@@ -399,7 +404,11 @@ impl FolderContext {
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let entries = scan_media_folder(&dir);
+            // A folder that can't be read right now (a network drive dropping out) says nothing
+            // about the files in it: keep the last listing.
+            let Ok(entries) = try_scan_media_folder(&dir) else {
+                return;
+            };
             let _ = tx.send(FolderEvent::Enumerated {
                 dir,
                 entries,
@@ -412,6 +421,8 @@ impl FolderContext {
         false
     }
 
+    /// Returns `true` when this listing is the one the current file went missing in; later ones
+    /// without it aren't news.
     fn apply_new_entries(&mut self, entries: Vec<PathBuf>) -> bool {
         let had_current = self.current.is_some();
         let prev_idx = self.cached_index;
@@ -433,7 +444,7 @@ impl FolderContext {
             self.cached_index = Some(nearest);
             self.generation = self.generation.wrapping_add(1);
         }
-        true
+        prev_idx.is_some()
     }
 
     /// Drop a file vide itself deleted, without waiting for a rescan (explicit lists are never
@@ -621,6 +632,43 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_current_file_is_reported_once_and_an_unreadable_folder_never() {
+        let root = std::env::temp_dir().join(format!("vide-removed-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("only.mp4");
+        std::fs::write(&file, b"x").unwrap();
+
+        let mut folder = FolderContext::new();
+        folder.dir = Some(root.clone());
+        folder.entries = vec![file.clone()];
+        folder.current = Some(file.clone());
+        folder.recompute_cached_index();
+        let refresh = |folder: &mut FolderContext| {
+            folder.refresh_now();
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let mut removed = 0;
+            while Instant::now() < deadline {
+                removed += folder.poll_events() as u32;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            removed
+        };
+        assert_eq!(refresh(&mut folder), 0);
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(refresh(&mut folder), 1);
+        assert_eq!(refresh(&mut folder), 0, "reported again");
+        // Put back (an editor replacing it), it is the current file again.
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(refresh(&mut folder), 0);
+        assert_eq!(folder.current_index(), Some(0));
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(refresh(&mut folder), 0, "unreadable folder");
+        assert_eq!(folder.current_index(), Some(0));
     }
 
     #[test]

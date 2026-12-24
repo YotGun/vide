@@ -17,12 +17,12 @@ fn menu_btn(
                 pos2(rect.left() + 8.0, c.y),
                 Align2::LEFT_CENTER,
                 label,
-                mono(T_LABEL),
+                mono(T_TEXT),
                 col,
             );
             icons::paint_chevron_down(p, pos2(text_r.right() + 8.4, c.y + 0.5), 6.5, 1.35, col);
         } else {
-            p.text(c, Align2::CENTER_CENTER, label, mono(T_LABEL), col);
+            p.text(c, Align2::CENTER_CENTER, label, mono(T_TEXT), col);
         }
     });
     if matches!(kind, ActivePopover::Folder | ActivePopover::Queue) && !active {
@@ -66,7 +66,7 @@ fn status_chip(
 ) -> (f32, egui::Response) {
     let text_w = ui
         .painter()
-        .layout_no_wrap(chip.label.to_owned(), mono(T_MICRO), INK_PRIMARY)
+        .layout_no_wrap(chip.label.to_owned(), mono(T_TEXT), INK_PRIMARY)
         .size()
         .x;
     let w = if chip.chevron {
@@ -81,7 +81,8 @@ fn status_chip(
     let resp = ui
         .interact(rect, Id::new(("chip", chip.id)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+    let ht = ease_out_quad(anim_bool(
+        ui.ctx(),
         Id::new(("chip_h", chip.id)),
         resp.hovered() || resp.has_focus(),
         0.10,
@@ -106,7 +107,7 @@ fn status_chip(
             pos2(rect.left() + 7.0, rect.center().y),
             Align2::LEFT_CENTER,
             chip.label,
-            mono(T_MICRO),
+            mono(T_TEXT),
             with_alpha(fg, chip.alpha),
         );
         icons::paint_chevron_down(
@@ -121,7 +122,7 @@ fn status_chip(
             rect.center(),
             Align2::CENTER_CENTER,
             chip.label,
-            mono(T_MICRO),
+            mono(T_TEXT),
             with_alpha(fg, chip.alpha),
         );
     }
@@ -132,6 +133,56 @@ fn status_chip(
     (w + 4.0, resp)
 }
 
+/// 0..1 for something in the row that comes and goes, and a `Ui` that ignores the pointer once it
+/// is leaving.
+fn presence(ui: &mut egui::Ui, id: &str, on: bool) -> (f32, egui::Ui) {
+    let t = ease_out_cubic(anim_bool(ui.ctx(), Id::new((id, "here")), on, 0.125));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+    if !on {
+        deactivate(&mut child);
+    }
+    (t, child)
+}
+
+/// What it said last, for something leaving that has nothing to say any more.
+pub(super) fn last_label(ctx: &egui::Context, id: &str, label: Option<String>) -> String {
+    let key = Id::new((id, "label"));
+    match label {
+        Some(l) => {
+            ctx.data_mut(|d| d.insert_temp(key, l.clone()));
+            l
+        }
+        None => ctx.data(|d| d.get_temp(key)).unwrap_or_default(),
+    }
+}
+
+/// A chip that slides in while it has a label and out once it has none. Its neighbours close up
+/// with it. Returns the width it takes and whether it was clicked.
+fn passing_chip(
+    ui: &mut egui::Ui,
+    s: &AppState,
+    right_center: Pos2,
+    label: Option<String>,
+    chip: Chip<'_>,
+) -> (f32, Option<egui::Response>) {
+    let (t, mut child) = presence(ui, chip.id, label.is_some());
+    let label = last_label(ui.ctx(), chip.id, label);
+    if t <= 0.01 {
+        return (0.0, None);
+    }
+    let (w, resp) = status_chip(
+        &mut child,
+        s,
+        right_center + vec2((1.0 - t) * 6.0, 0.0),
+        Chip {
+            label: &label,
+            alpha: chip.alpha * t,
+            ..chip
+        },
+    );
+    (w * t, resp.clicked().then_some(resp))
+}
+
 fn queue_badge(
     ui: &mut egui::Ui,
     s: &mut AppState,
@@ -140,9 +191,12 @@ fn queue_badge(
     height: f32,
     alpha: f32,
 ) -> f32 {
-    if !s.queue.visible() {
+    let on = s.queue.visible();
+    let (t, mut child) = presence(ui, "jobs", on);
+    if t <= 0.01 {
         return 0.;
     }
+    let (ui, alpha) = (&mut child, alpha * t);
     let pending = s.queue.waiting.len();
     let issue = s.queue.error.is_some()
         || s.queue
@@ -166,15 +220,16 @@ fn queue_badge(
     } else {
         format!("JOBS {}", s.queue.results.len())
     };
+    let label = last_label(ui.ctx(), "jobs", on.then_some(label));
     let w = (ui
         .painter()
-        .layout_no_wrap(label.clone(), mono(T_LABEL), INK_PRIMARY)
+        .layout_no_wrap(label.clone(), mono(T_TEXT), INK_PRIMARY)
         .size()
         .x
         + 16.0)
         .ceil()
         .max(64.0);
-    let rect = Rect::from_center_size(pos2(right - w * 0.5, y), vec2(w, height));
+    let rect = Rect::from_center_size(pos2(right - w * 0.5 + (1.0 - t) * 6.0, y), vec2(w, height));
     menu_btn(ui, s, rect, "jobs", &label, ActivePopover::Queue, alpha);
     if let Some(p) = &s.export_progress {
         let f = smooth_scrubber(ui.ctx(), Id::new("queue_value"), p.fraction, 0.065, false);
@@ -194,7 +249,40 @@ fn queue_badge(
             );
         }
     }
-    w + 4.
+    (w + 4.) * t
+}
+
+/// The queue's progress along the bottom of the `…` button, where its badge doesn't fit.
+fn queue_strip(ui: &egui::Ui, s: &AppState, dots: Rect, on: bool) {
+    let ctx = ui.ctx();
+    let t = ease_out_cubic(anim_bool(ctx, Id::new("queue_strip"), on, 0.125));
+    // Leaving, it keeps the length and colour it had; coming up from nothing, it starts with them.
+    let last = Id::new("queue_strip_last");
+    let (was, mut progress, mut failed) = ctx
+        .data(|d| d.get_temp::<(f32, f32, bool)>(last))
+        .unwrap_or_default();
+    if on {
+        progress = s
+            .export_progress
+            .as_ref()
+            .map_or(1., |p| p.fraction.clamp(0., 1.));
+        failed = s.queue.error.is_some();
+    }
+    ctx.data_mut(|d| d.insert_temp(last, (t, progress, failed)));
+    let fresh = was <= 0.01;
+    let f = smooth_scrubber(ctx, Id::new("queue_strip_value"), progress, 0.065, fresh);
+    let secs = if fresh { 0.0 } else { 0.125 };
+    let red = anim_bool(ctx, Id::new("queue_strip_red"), failed, secs);
+    if t > 0.01 {
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                dots.left_bottom() - vec2(0., 2.),
+                vec2(dots.width() * f, 2.),
+            ),
+            0.,
+            with_alpha(lerp_color(ACCENT, DANGER_RED, red), t),
+        );
+    }
 }
 
 pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> f32 {
@@ -207,7 +295,7 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
     // Reserve symmetric 8px left/right padding + 5.5px gap + 6.5px chevron.
     let width = (ui
         .painter()
-        .layout_no_wrap(folder.clone(), mono(T_LABEL), INK_PRIMARY)
+        .layout_no_wrap(folder.clone(), mono(T_TEXT), INK_PRIMARY)
         .size()
         .x
         + 27.)
@@ -244,11 +332,7 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
             ui.ctx(),
             &pin,
             "pin_win",
-            if pinned {
-                "UNPIN WINDOW"
-            } else {
-                "PIN WINDOW ON TOP"
-            },
+            if pinned { "UNPIN" } else { "PIN ON TOP" },
         );
         if pin.clicked() {
             s.player.pinned = !s.player.pinned;
@@ -264,7 +348,7 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
         let chev = flat_icon_btn(ui, chev_rect, "capture_menu", a, frame_open, |p, c, col| {
             icons::paint_chevron_down(p, c + vec2(0., 0.5), 6.5, 1.35, col);
         });
-        artcraft_hover_tip(s, ui.ctx(), &chev, "capture_menu", "SAVE FRAME AS PNG");
+        artcraft_hover_tip(s, ui.ctx(), &chev, "capture_menu", "SAVE FRAME");
         if chev.clicked() {
             if s.active_popover != ActivePopover::Frame {
                 s.player.trigger = Some(chev.id);
@@ -273,27 +357,26 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
             s.frame_menu();
         }
 
-        let checked = s
+        let ctx = ui.ctx().clone();
+        let left = s
             .previews
             .captured
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(950));
-        if checked && let Some(t) = s.previews.captured {
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(950).saturating_sub(t.elapsed()))
+            .filter(|c| !c.failed)
+            .map(|c| Duration::from_millis(950).saturating_sub(c.at.elapsed()))
+            .filter(|left| !left.is_zero());
+        if let Some(left) = left {
+            ctx.request_repaint_after(left)
         }
+        let anim = |id: &str, on, secs| anim_bool(&ctx, Id::new(("capture", id)), on, secs);
+        let tick = anim("tick", left.is_some(), 0.16);
+        let busy = anim("busy", s.previews.capturing, 0.1);
+        let failed = anim("failed", s.player.capture_error.is_some(), 0.1);
         let resp = flat_icon_btn(ui, cam_rect, "capture", a, frame_open, |p, c, col| {
-            icons::paint_capture(
-                p,
-                c,
-                if s.player.capture_error.is_some() {
-                    DANGER_RED
-                } else if s.previews.capturing {
-                    INK_FAINT
-                } else {
-                    col
-                },
-                checked,
-            );
+            let col = lerp_color(col, with_alpha(INK_FAINT, a), busy);
+            let col = lerp_color(col, with_alpha(DANGER_RED, a), failed);
+            // One icon goes before the other comes.
+            let shown = (tick * 2.0 - 1.0).abs();
+            icons::paint_capture(p, c, with_alpha(col, shown), tick > 0.5);
         });
         if resp.clicked() {
             s.capture(FrameDestination::Clipboard)
@@ -318,144 +401,97 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
     x -= queue_badge(ui, s, x, y, 22.0, a);
 
     // Clickable Chapters chip when video has chapters and bar has breathing room
-    if !s.snapshot.chapters.is_empty() && x - r.left() > 210. {
+    let room = |x: f32, w: f32| x - r.left() > w;
+    let chapters = (!s.snapshot.chapters.is_empty() && room(x, 210.)).then(|| {
         let cur = s
             .snapshot
             .chapters
             .partition_point(|c| c.start_secs <= s.display_position_secs() + 0.001)
             .max(1);
-        let lbl = format!("CH {cur}/{}", s.snapshot.chapters.len());
-        let (used, resp) = status_chip(
-            ui,
-            s,
-            pos2(x, y),
-            Chip {
-                id: "chapters_chip",
-                label: &lbl,
-                tip: "CHAPTERS",
-                accent: s.active_popover == ActivePopover::Chapters,
-                chevron: true,
-                height: 22.0,
-                alpha: a,
-            },
-        );
-        if resp.clicked() {
-            if s.active_popover != ActivePopover::Chapters {
-                s.player.trigger = Some(resp.id);
-                s.player.trigger_rect = Some(resp.rect);
-            }
-            s.menu(ActivePopover::Chapters);
+        format!("CH {cur}/{}", s.snapshot.chapters.len())
+    });
+    let (used, clicked) = passing_chip(
+        ui,
+        s,
+        pos2(x, y),
+        chapters,
+        Chip {
+            id: "chapters_chip",
+            label: "",
+            tip: "CHAPTERS",
+            accent: s.active_popover == ActivePopover::Chapters,
+            chevron: true,
+            height: 22.0,
+            alpha: a,
+        },
+    );
+    if let Some(resp) = clicked {
+        if s.active_popover != ActivePopover::Chapters {
+            s.player.trigger = Some(resp.id);
+            s.player.trigger_rect = Some(resp.rect);
         }
-        x -= used;
+        s.menu(ActivePopover::Chapters);
     }
+    x -= used;
 
     // Active status chips: Sleep Timer, Rotation, A–B Repeat, Loop (only shown when non-default!)
-    if let Some(until) = s.player.sleep
-        && x - r.left() > 190.
-    {
-        let mins = until
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .div_ceil(60);
-        if mins > 0 {
-            ui.ctx().request_repaint_after(Duration::from_secs(60));
-            let lbl = format!("SLEEP {mins}M");
-            let (used, resp) = status_chip(
-                ui,
-                s,
-                pos2(x, y),
-                Chip {
-                    id: "sleep_chip",
-                    label: &lbl,
-                    tip: "CLICK TO CANCEL SLEEP TIMER",
-                    accent: true,
-                    chevron: false,
-                    height: 22.0,
-                    alpha: a,
-                },
-            );
-            if resp.clicked() {
-                s.player.sleep = None;
-                s.player.sleep_minutes = 0;
-            }
-            x -= used;
-        }
+    let status = |id, tip| Chip {
+        id,
+        label: "",
+        tip,
+        accent: true,
+        chevron: false,
+        height: 22.0,
+        alpha: a,
+    };
+    let left = s
+        .player
+        .sleep
+        .map(|until| until.saturating_duration_since(Instant::now()))
+        .filter(|left| !left.is_zero() && room(x, 190.));
+    let sleep = left.map(|left| {
+        let mins = left.as_secs_f64().div_euclid(60.0) as u64 + 1;
+        // Wake up when the number changes.
+        ui.ctx()
+            .request_repaint_after(left.saturating_sub(Duration::from_secs((mins - 1) * 60)));
+        format!("SLEEP {mins}M")
+    });
+    let chip = status("sleep_chip", "CLICK TO CANCEL SLEEP TIMER");
+    let (used, clicked) = passing_chip(ui, s, pos2(x, y), sleep, chip);
+    if clicked.is_some() {
+        s.player.sleep = None;
+        s.player.sleep_minutes = 0;
     }
+    x -= used;
 
-    if s.player.rotation != 0 && x - r.left() > 180. {
-        let lbl = format!("{}°", s.player.rotation);
-        let (used, resp) = status_chip(
-            ui,
-            s,
-            pos2(x, y),
-            Chip {
-                id: "rot_chip",
-                label: &lbl,
-                tip: "CLICK TO RESET ROTATION TO 0°",
-                accent: true,
-                chevron: false,
-                height: 22.0,
-                alpha: a,
-            },
-        );
-        if resp.clicked() {
-            let delta = -s.player.rotation;
-            s.rotate_by(delta);
-        }
-        x -= used;
+    let turned =
+        (s.player.rotation != 0 && room(x, 180.)).then(|| format!("{}°", s.player.rotation));
+    let chip = status("rot_chip", "CLICK TO RESET ROTATION TO 0°");
+    let (used, clicked) = passing_chip(ui, s, pos2(x, y), turned, chip);
+    if clicked.is_some() {
+        s.rotate_by(-s.player.rotation);
     }
+    x -= used;
 
-    if s.player.repeat[0].is_some() && x - r.left() > 170. {
-        let lbl = if s.player.repeat[1].is_some() {
-            "A–B"
-        } else {
-            "A…"
-        };
-        let tip = if s.player.repeat[1].is_some() {
-            "CLICK TO CLEAR A–B REPEAT"
-        } else {
-            "CLICK TO SET B POINT"
-        };
-        let (used, resp) = status_chip(
-            ui,
-            s,
-            pos2(x, y),
-            Chip {
-                id: "ab_chip",
-                label: lbl,
-                tip,
-                accent: true,
-                chevron: false,
-                height: 22.0,
-                alpha: a,
-            },
-        );
-        if resp.clicked() {
-            s.set_ab();
-        }
-        x -= used;
+    let (ab, tip) = if s.player.repeat[1].is_some() {
+        ("A–B", "CLICK TO CLEAR A–B REPEAT")
+    } else {
+        ("A…", "CLICK TO SET B POINT")
+    };
+    let ab = (s.player.repeat[0].is_some() && room(x, 170.)).then(|| ab.to_owned());
+    let (used, clicked) = passing_chip(ui, s, pos2(x, y), ab, status("ab_chip", tip));
+    if clicked.is_some() {
+        s.set_ab();
     }
+    x -= used;
 
-    if s.settings.loop_video && x - r.left() > 170. {
-        let (used, resp) = status_chip(
-            ui,
-            s,
-            pos2(x, y),
-            Chip {
-                id: "loop_chip",
-                label: "LOOP",
-                tip: "LOOP FILE ON  /  CLICK TO DISABLE",
-                accent: true,
-                chevron: false,
-                height: 22.0,
-                alpha: a,
-            },
-        );
-        if resp.clicked() {
-            s.toggle_loop();
-        }
-        x -= used;
+    let looped = (s.settings.loop_video && room(x, 170.)).then(|| "LOOP".to_owned());
+    let chip = status("loop_chip", "LOOP FILE ON  /  CLICK TO DISABLE");
+    let (used, clicked) = passing_chip(ui, s, pos2(x, y), looped, chip);
+    if clicked.is_some() {
+        s.toggle_loop();
     }
+    x -= used;
 
     r.right() - x
 }
@@ -478,7 +514,7 @@ fn quick_export_summary(s: &AppState) -> String {
             .map(|n| n.to_string_lossy().to_uppercase())
             .unwrap_or_else(|| "FIXED FOLDER".into())
     };
-    format!("QUICK EXPORT → {mode}, {dest}")
+    format!("{mode}, {dest}")
 }
 
 pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexing: bool) -> f32 {
@@ -506,7 +542,8 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
     let more = ui
         .interact(dots, Id::new(("sec_btn", "cut_actions")), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let t = ease_out_quad(ui.ctx().animate_bool_with_time(
+    let t = ease_out_quad(anim_bool(
+        ui.ctx(),
         Id::new(("sec_btn_h", "cut_actions")),
         more.hovered() || more.has_focus(),
         0.10,
@@ -532,13 +569,7 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
     ui.painter()
         .rect_stroke(dots, 0.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
     icons::paint_more(ui.painter(), dots.center(), fg);
-    artcraft_hover_tip(
-        s,
-        ui.ctx(),
-        &more,
-        "cut_actions",
-        "TRIM TOOLS: SEGMENTS, ZOOM, QUEUE",
-    );
+    artcraft_hover_tip(s, ui.ctx(), &more, "cut_actions", "TRIM TOOLS");
     if more.clicked() {
         note_control_click(ui.ctx());
         if active {
@@ -550,130 +581,102 @@ pub(super) fn trim_metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, indexi
         }
     }
 
-    let mut used = r.right() - quick.left() + S_SM;
+    let mut used = r.right() - quick.left() + TRIM_BTN_GAP;
 
-    // How many segments there are; opens their list. Drops the word where IN and OUT need the room.
+    // Opens the list of segments. A list icon where IN and OUT need the room.
     let several = s.cuts.several();
-    let chip_a = ease_out_cubic(ui.ctx().animate_bool_with_time(
-        Id::new("segments_chip_a"),
-        several,
-        0.125,
-    ));
-    if chip_a > 0.01 {
-        let n = s.cuts.segments.len().max(2);
-        let lbl = if r.width() < 560. {
-            n.to_string()
-        } else {
-            segments::count(n)
-        };
-        let open = s.active_popover == ActivePopover::Segments;
-        let (cw, resp) = status_chip(
-            ui,
-            s,
-            pos2(r.right() - used + (1. - chip_a) * 6., y),
-            Chip {
-                id: "segments_chip",
-                label: &lbl,
-                tip: "SHOW, NAME AND EXPORT SEGMENTS",
-                accent: open,
-                chevron: true,
-                height: 24.0,
-                alpha: chip_a,
-            },
-        );
-        if several && resp.clicked() {
-            if !open {
-                s.player.trigger = Some(resp.id);
-                s.player.trigger_rect = Some(resp.rect);
-            }
-            s.menu(ActivePopover::Segments);
+    let label = several.then(|| if r.width() < 560. { "≡" } else { "SEGMENTS" }.to_owned());
+    let open = s.active_popover == ActivePopover::Segments;
+    let (cw, clicked) = passing_chip(
+        ui,
+        s,
+        pos2(r.right() - used, y),
+        label,
+        Chip {
+            id: "segments_chip",
+            label: "",
+            tip: "SEGMENT LIST",
+            accent: open,
+            chevron: true,
+            height: 24.0,
+            alpha: 1.0,
+        },
+    );
+    if let Some(resp) = clicked {
+        if !open {
+            s.player.trigger = Some(resp.id);
+            s.player.trigger_rect = Some(resp.rect);
         }
-        used += cw * chip_a;
+        s.menu(ActivePopover::Segments);
     }
+    used += cw;
     // Room left for typing IN and OUT once something of this width is added.
     let fits = |used: f32, w: f32| !several || r.width() - used - w >= 230.;
 
-    if r.width() >= 460. && fits(used, 68.) {
+    let badge = r.width() >= 460. && fits(used, 68.);
+    if badge {
         used += queue_badge(ui, s, r.right() - used, y, 24.0, 1.);
-    } else if s.queue.visible() {
-        let progress = s
-            .export_progress
-            .as_ref()
-            .map_or(1., |p| p.fraction.clamp(0., 1.));
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                dots.left_bottom() - vec2(0., 2.),
-                vec2(dots.width() * progress, 2.),
-            ),
-            0.,
-            if s.queue.error.is_some() {
-                DANGER_RED
-            } else {
-                ACCENT
-            },
-        );
     }
+    queue_strip(ui, s, dots, !badge && s.queue.visible());
 
     // Zoom reset chip whenever timeline is zoomed
-    if let Some((lo, hi)) = s.cuts.viewport
-        && let Some(idx) = &s.current_index
-        && r.width() >= 520.
-        && fits(used, 96.)
-    {
-        let total = idx.len().saturating_sub(1).max(1) as f32;
-        let zoom = (total / (hi - lo).max(1.0)).clamp(1.1, 999.0);
-        let lbl = format!("{zoom:.1}×  RESET");
-        let (cw, resp) = status_chip(
-            ui,
-            s,
-            pos2(r.right() - used, y),
-            Chip {
-                id: "trim_zoom_chip",
-                label: &lbl,
-                tip: "RESET FULL TIMELINE",
-                accent: true,
-                chevron: false,
-                height: 24.0,
-                alpha: 1.0,
-            },
-        );
-        if resp.clicked() {
-            s.cuts.viewport = None;
-        }
-        used += cw;
+    let zoom = s
+        .cuts
+        .viewport
+        .zip(s.current_index.as_ref())
+        .filter(|_| r.width() >= 520. && fits(used, 96.))
+        .map(|((lo, hi), idx)| {
+            let total = idx.len().saturating_sub(1).max(1) as f32;
+            let zoom = (total / (hi - lo).max(1.0)).clamp(1.1, 999.0);
+            format!("{zoom:.1}×  RESET")
+        });
+    let (cw, clicked) = passing_chip(
+        ui,
+        s,
+        pos2(r.right() - used, y),
+        zoom,
+        Chip {
+            id: "trim_zoom_chip",
+            label: "",
+            tip: "RESET ZOOM",
+            accent: true,
+            chevron: false,
+            height: 24.0,
+            alpha: 1.0,
+        },
+    );
+    if clicked.is_some() {
+        s.cuts.viewport = None;
     }
+    used += cw;
 
     // Compact Undo / Redo icon buttons on wider windows (24px tall matching Row 1, 4px gap)
-    if r.width() >= 680. && fits(used, 60.) && (s.can_undo_trim() || s.can_redo_trim()) {
-        let redo_rect = Rect::from_center_size(pos2(r.right() - used - 12., y), vec2(24., 24.));
-        let undo_rect = Rect::from_center_size(pos2(redo_rect.left() - 16., y), vec2(24., 24.));
-        let can_redo = s.can_redo_trim();
-        let can_undo = s.can_undo_trim();
-        let rr = flat_icon_btn(
-            ui,
-            redo_rect,
-            "trim_redo_btn",
-            if can_redo { 1.0 } else { 0.35 },
-            false,
-            |p, c, col| icons::paint_undo_redo(p, c, 14.0, true, col),
-        );
-        artcraft_hover_tip(s, ui.ctx(), &rr, "trim_redo_btn", "REDO TRIM");
-        if can_redo && rr.clicked() {
-            s.undo_trim(true);
+    let (can_undo, can_redo) = (s.can_undo_trim(), s.can_redo_trim());
+    let on = r.width() >= 680. && fits(used, 60.) && (can_undo || can_redo);
+    let (t, mut child) = presence(ui, "trim_history", on);
+    if t > 0.01 {
+        let mut cx = r.right() - used - 12. + (1.0 - t) * 6.0;
+        for (id, tip, redo, can) in [
+            ("trim_redo_btn", "REDO TRIM", true, can_redo),
+            ("trim_undo_btn", "UNDO TRIM", false, can_undo),
+        ] {
+            let rect = Rect::from_center_size(pos2(cx, y), vec2(24., 24.));
+            let lit = anim_bool(child.ctx(), Id::new((id, "can")), can, HOVER_ANIM_SECS);
+            let mut slot = child.new_child(egui::UiBuilder::new().max_rect(rect));
+            if !can {
+                deactivate(&mut slot);
+            }
+            let alpha = t * egui::lerp(0.35..=1.0, lit);
+            let resp = flat_icon_btn(&mut slot, rect, id, alpha, false, |p, c, col| {
+                icons::paint_undo_redo(p, c, 14.0, redo, col)
+            });
+            artcraft_hover_tip(s, slot.ctx(), &resp, id, tip);
+            if resp.clicked() {
+                s.undo_trim(redo);
+            }
+            cx -= 28.0;
         }
-        let ur = flat_icon_btn(
-            ui,
-            undo_rect,
-            "trim_undo_btn",
-            if can_undo { 1.0 } else { 0.35 },
-            false,
-            |p, c, col| icons::paint_undo_redo(p, c, 14.0, false, col),
-        );
-        artcraft_hover_tip(s, ui.ctx(), &ur, "trim_undo_btn", "UNDO TRIM");
-        if can_undo && ur.clicked() {
-            s.undo_trim(false);
-        }
-        used += 60.0;
+        used += 60.0 * t;
     }
 
     used
@@ -746,7 +749,7 @@ pub(super) fn thumbnail(
                 badge.center(),
                 Align2::CENTER_CENTER,
                 "KEYFRAME",
-                mono(T_MICRO),
+                mono(T_TEXT),
                 with_alpha(Color32::WHITE, alpha),
             );
         }
@@ -757,7 +760,7 @@ pub(super) fn thumbnail(
                 middle,
                 Align2::CENTER_CENTER,
                 "FRAME UNAVAILABLE",
-                mono(T_MICRO),
+                mono(T_TEXT),
                 with_alpha(INK_MUTED, alpha),
             );
         } else {
@@ -773,10 +776,10 @@ pub(super) fn thumbnail(
     }
     let footer_top = r.top() + image_h;
     if let Some(t) = title {
-        let time_g = p.layout_no_wrap(time, mono(T_LABEL), with_alpha(INK_PRIMARY, alpha));
+        let time_g = p.layout_no_wrap(time, mono(T_TEXT), with_alpha(INK_PRIMARY, alpha));
         let mut title_job = egui::text::LayoutJob::simple_singleline(
             t.to_uppercase(),
-            mono(T_LABEL),
+            mono(T_TEXT),
             with_alpha(INK_MUTED, alpha),
         );
         title_job.wrap.max_width = w - 16.0;
@@ -802,7 +805,7 @@ pub(super) fn thumbnail(
             pos2(center, footer_top + text_h * 0.5),
             Align2::CENTER_CENTER,
             time,
-            mono(T_LABEL),
+            mono(T_TEXT),
             with_alpha(INK_PRIMARY, alpha),
         );
     }
@@ -818,18 +821,20 @@ pub(super) fn compact(ctx: &egui::Context, s: &mut AppState, screen: Rect) -> bo
     if a <= 0.01 {
         return false;
     }
-    let r = Rect::from_center_size(
-        pos2(screen.center().x, screen.bottom() - 28. + (1. - a) * 6.),
+    let r = centered_panel(
+        pos2(screen.center().x, screen.bottom() - 28.),
         vec2(156., 36.),
-    );
+    )
+    .translate(vec2(0., (1. - a) * 6.));
     egui::Area::new(Id::new("compact"))
+        .fade_in(false)
         .fixed_pos(r.min)
         .interactable(s.player.compact)
         .order(Order::Middle)
         .show(ctx, |ui| {
             ui.multiply_opacity(a);
             if !s.player.compact {
-                ui.disable();
+                deactivate(ui);
             }
             let _ = ui.allocate_exact_size(r.size(), Sense::hover());
             ui.painter().rect_filled(r, 0., BG_RAISED);

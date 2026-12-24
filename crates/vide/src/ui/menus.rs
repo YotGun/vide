@@ -17,7 +17,8 @@ pub(super) fn row(
     if resp.gained_focus() {
         resp.scroll_to_me(None);
     }
-    let ht = ease_hover(ui.ctx().animate_bool_with_time(
+    let ht = ease_hover(anim_bool(
+        ui.ctx(),
         Id::new(("tool", id)),
         resp.hovered() || resp.has_focus(),
         HOVER_ANIM_SECS,
@@ -44,7 +45,7 @@ pub(super) fn row(
             rect.right_center() - vec2(10., 0.),
             Align2::RIGHT_CENTER,
             detail,
-            mono(T_LABEL),
+            mono(T_TEXT),
             if selected {
                 ACCENT
             } else {
@@ -56,8 +57,7 @@ pub(super) fn row(
     let text_x = rect.min.x + 10.0;
     let max_label_w = (detail_rect.left() - 8.0 - text_x).max(1.0);
     let label_col = lerp_color(INK_PRIMARY, INK_STRONG, ht);
-    let mut job =
-        egui::text::LayoutJob::simple_singleline(upper.clone(), mono(T_CONTROL), label_col);
+    let mut job = egui::text::LayoutJob::simple_singleline(upper.clone(), mono(T_TEXT), label_col);
     job.wrap.max_width = max_label_w;
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -88,7 +88,7 @@ pub(super) fn delay(ui: &mut egui::Ui, s: &mut AppState, w: f32, audio: bool) {
         r.left_center(),
         Align2::LEFT_CENTER,
         format!("{what} DELAY  {current:+.1}S"),
-        mono(T_LABEL),
+        mono(T_TEXT),
         INK_PRIMARY,
     );
     for (i, (label, step)) in [("-0.1", -0.1), ("0", 0.), ("+0.1", 0.1)]
@@ -237,7 +237,7 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                     rect.center(),
                     Align2::CENTER_CENTER,
                     "SORTING…",
-                    mono(T_CONTROL),
+                    mono(T_TEXT),
                     INK_MUTED,
                 );
             } else if s.folder_sort_fading_out && !s.player.folder_sort_snapshot.is_empty() {
@@ -247,7 +247,7 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(snap_rect));
                     child.set_clip_rect(child.clip_rect().intersect(rect));
                     child.multiply_opacity(sort_alpha);
-                    child.disable();
+                    deactivate(&mut child);
                     child.spacing_mut().item_spacing.y = S_XS;
                     for (idx, (name, is_current)) in
                         s.player.folder_sort_snapshot.iter().enumerate()
@@ -266,7 +266,7 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                     rect.center(),
                     Align2::CENTER_CENTER,
                     "NO MATCHES",
-                    mono(T_CONTROL),
+                    mono(T_TEXT),
                     INK_MUTED,
                 );
             } else {
@@ -279,7 +279,7 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                 child.set_clip_rect(child.clip_rect().intersect(scroll_rect));
                 child.multiply_opacity(sort_alpha);
                 if s.folder_sort_fading_out {
-                    child.disable();
+                    deactivate(&mut child);
                 }
                 child.spacing_mut().item_spacing.y = S_XS;
                 let reset_scroll = refresh
@@ -308,7 +308,7 @@ pub(super) fn menu(ui: &mut egui::Ui, s: &mut AppState, w: f32, kind: ActivePopo
                                 StrokeKind::Inside,
                             );
                         }
-                        if resp.artcraft_tip(&name).clicked() {
+                        if resp.clicked() {
                             pick = Some(i)
                         }
                     }
@@ -512,7 +512,7 @@ pub(super) fn page_header(
         pos2(r.max.x, r.center().y),
         Align2::RIGHT_CENTER,
         label,
-        mono(T_LABEL),
+        mono(T_TEXT),
         INK_FAINT,
     );
     ui.add_space(S_MD);
@@ -543,7 +543,7 @@ fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         "cuts_undo",
         s.can_undo_trim(),
         |p, r, fg| {
-            let g = p.layout_no_wrap("UNDO".to_owned(), mono(T_CONTROL), fg);
+            let g = p.layout_no_wrap("UNDO".to_owned(), mono(T_TEXT), fg);
             let total = 12.0 + 6.0 + g.size().x;
             let x0 = r.center().x - total * 0.5;
             icons::paint_undo_redo(p, pos2(x0 + 6.0, r.center().y), 12.0, false, fg);
@@ -563,7 +563,7 @@ fn cuts(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         "cuts_redo",
         s.can_redo_trim(),
         |p, r, fg| {
-            let g = p.layout_no_wrap("REDO".to_owned(), mono(T_CONTROL), fg);
+            let g = p.layout_no_wrap("REDO".to_owned(), mono(T_TEXT), fg);
             let total = 12.0 + 6.0 + g.size().x;
             let x0 = r.center().x - total * 0.5;
             icons::paint_undo_redo(p, pos2(x0 + 6.0, r.center().y), 12.0, true, fg);
@@ -599,10 +599,10 @@ pub(super) fn queue_header_title(s: &AppState) -> String {
     let queued = s.queue.waiting.len();
     let done = s.queue.results.len();
     match (running, queued, done) {
-        (r, q, _) if r > 0 && q > 0 => format!("EXPORT QUEUE  ·  {r} RUNNING, {q} QUEUED"),
-        (r, 0, _) if r > 0 => format!("EXPORT QUEUE  ·  {r} RUNNING"),
-        (0, q, _) if q > 0 => format!("EXPORT QUEUE  ·  {q} QUEUED"),
-        (0, 0, d) if d > 0 => format!("EXPORT QUEUE  ·  {d} DONE"),
+        (r, q, _) if r > 0 && q > 0 => format!("EXPORT QUEUE  /  {r} RUNNING, {q} QUEUED"),
+        (r, 0, _) if r > 0 => format!("EXPORT QUEUE  /  {r} RUNNING"),
+        (0, q, _) if q > 0 => format!("EXPORT QUEUE  /  {q} QUEUED"),
+        (0, 0, d) if d > 0 => format!("EXPORT QUEUE  /  {d} DONE"),
         _ => "EXPORT QUEUE".into(),
     }
 }
@@ -619,7 +619,7 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(err.to_uppercase())
-                    .font(mono(T_LABEL))
+                    .font(mono(T_TEXT))
                     .color(DANGER_RED),
             )
             .wrap(),
@@ -655,9 +655,10 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         let path = &job.options.output_path;
         let canceling = i == 0 && s.export_cancelling();
         let file_rect = Rect::from_min_max(line.min, line.max - vec2(100., 0.));
-        forms::path_label(ui, file_rect, &name(path), T_CONTROL, INK_PRIMARY);
-        ui.interact(file_rect, Id::new(("queued_file", path)), Sense::hover())
-            .artcraft_tip(path.display());
+        if forms::path_label(ui, file_rect, &name(path), T_TEXT, INK_PRIMARY) {
+            ui.interact(file_rect, Id::new(("queued_file", path)), Sense::hover())
+                .artcraft_tip(name(path));
+        }
         if artcraft_secondary_btn_at(
             ui,
             Rect::from_min_size(line.right_top() - vec2(92., 0.), vec2(92., H_BAR_BTN)),
@@ -709,9 +710,10 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
             ui.add_space(8.);
         }
         let (filename, _) = ui.allocate_exact_size(vec2(w, 16.), Sense::hover());
-        forms::path_label(ui, filename, &name(&r.path), T_CONTROL, INK_PRIMARY);
-        ui.interact(filename, Id::new(("result_file", &r.path)), Sense::hover())
-            .artcraft_tip(r.path.display().to_string().to_uppercase());
+        if forms::path_label(ui, filename, &name(&r.path), T_TEXT, INK_PRIMARY) {
+            ui.interact(filename, Id::new(("result_file", &r.path)), Sense::hover())
+                .artcraft_tip(name(&r.path));
+        }
         ui.add_space(4.);
         caption(ui, &r.range, INK_MUTED);
         ui.add_space(4.);
@@ -724,7 +726,7 @@ fn queue(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(r.status.to_uppercase())
-                    .font(mono(T_LABEL))
+                    .font(mono(T_TEXT))
                     .color(ink),
             )
             .wrap(),

@@ -74,8 +74,6 @@ pub struct QuickExport {
     pub pattern: String,
     pub custom: bool,
     pub quality: media_core::CustomSettings,
-    /// Several segments export as one file instead of one file each.
-    pub join: bool,
 }
 
 impl Default for QuickExport {
@@ -87,7 +85,6 @@ impl Default for QuickExport {
             pattern: "{name}_clip_{index:03}".into(),
             custom: false,
             quality: Default::default(),
-            join: true,
         }
     }
 }
@@ -124,7 +121,7 @@ impl Default for Preferences {
             boost: false,
             click_pause: false,
             scroll_seek: false,
-            bar_area: false,
+            bar_area: true,
             subtitles: String::new(),
             font_size: 55,
             position: 100,

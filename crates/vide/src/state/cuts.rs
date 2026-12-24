@@ -34,7 +34,6 @@ pub struct CutEditor {
     last: Option<Edit>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
-    saved: bool,
     /// The segment whose name is being edited, and the text so far.
     pub renaming: Option<(u32, String)>,
     pub viewport: Option<(f32, f32)>,
@@ -93,13 +92,6 @@ impl CutEditor {
         gaps
     }
 
-    pub fn label(&self, i: usize) -> String {
-        match &self.segments[i].name {
-            Some(name) => name.clone(),
-            None => format!("SEGMENT {}", i + 1),
-        }
-    }
-
     /// Segments that play and export, in order. The only one always counts.
     pub fn included(&self) -> impl Iterator<Item = &Segment> {
         let all = !self.several();
@@ -154,57 +146,6 @@ impl AppState {
         (lo, hi)
     }
 
-    // Each open starts with the full video. An edit with several segments or a name survives a
-    // switch; one plain selection does not.
-    pub(super) fn restore_cuts(&mut self) {
-        self.reset_trim_bounds();
-        if let (Some(path), Some(fp), Some(lib), Some(index)) = (
-            &self.snapshot.path,
-            self.current_fingerprint,
-            &self.library,
-            &self.current_index,
-        ) && let Some(saved) = lib.load_cuts(path, fp)
-        {
-            // Rows written before segments existed hold named ranges only.
-            let mut parts = saved.segments;
-            if parts.is_empty() {
-                parts = saved
-                    .ranges
-                    .into_iter()
-                    .map(|(name, first, last)| media_library::SavedSegment {
-                        name: Some(name),
-                        first,
-                        last,
-                        include: true,
-                    })
-                    .collect();
-            }
-            let frames = index.len();
-            let mut active = None;
-            let mut segments = Vec::new();
-            for (i, p) in parts.into_iter().enumerate() {
-                if p.first > p.last || p.last >= frames {
-                    continue;
-                }
-                let mut s = self.cuts.new_segment(p.first, p.last);
-                s.name = p.name;
-                s.include = p.include;
-                if i == saved.active {
-                    active = Some(s.id);
-                }
-                segments.push(s);
-            }
-            segments.sort_by_key(|s| (s.first, s.last));
-            if let Some(first) = segments.first() {
-                let id = active.unwrap_or(first.id);
-                self.cuts.saved = true;
-                self.cuts.segments = segments;
-                self.activate(id);
-            }
-        }
-        self.cuts.last = Some(self.edit());
-    }
-
     /// The state the first undo goes back to.
     pub(super) fn note_first_edit(&mut self) {
         if self.cuts.last.is_none() {
@@ -217,43 +158,6 @@ impl AppState {
             segments: self.cuts.segments.clone(),
             active: self.cuts.active,
         }
-    }
-
-    pub fn persist_cuts(&mut self) {
-        let (Some(path), Some(fp), true) = (
-            self.snapshot.path.clone(),
-            self.current_fingerprint,
-            self.trim_bounds_set,
-        ) else {
-            return;
-        };
-        let keep = self.cuts.several() || self.cuts.segments.iter().any(|s| s.name.is_some());
-        if !keep && !self.cuts.saved {
-            return;
-        }
-        self.cuts.saved = keep;
-        let saved = if keep {
-            self.saved_cuts()
-        } else {
-            Default::default()
-        };
-        self.persist.save_cuts(path, fp, saved);
-    }
-
-    fn saved_cuts(&self) -> media_library::Cuts {
-        let mut saved = media_library::Cuts::default();
-        for (i, s) in self.cuts.segments.iter().enumerate() {
-            // Older versions read the ranges.
-            saved.ranges.push((self.cuts.label(i), s.first, s.last));
-            saved.segments.push(media_library::SavedSegment {
-                name: s.name.clone(),
-                first: s.first,
-                last: s.last,
-                include: s.include,
-            });
-        }
-        saved.active = self.cuts.position(self.cuts.active).unwrap_or(0);
-        saved
     }
 
     /// Record a finished change as one undo step. A drag is recorded when it ends.
@@ -271,7 +175,6 @@ impl AppState {
             self.cuts.undo.push(last);
             self.cuts.redo.clear();
             self.cuts.error = None;
-            self.persist_cuts();
         }
     }
 
@@ -317,7 +220,6 @@ impl AppState {
         self.cuts.segments = edit.segments;
         self.activate(edit.active);
         self.cuts.last = Some(self.edit());
-        self.persist_cuts();
         self.recompute_export_plan();
     }
 
@@ -566,19 +468,12 @@ impl AppState {
             .collect()
     }
 
-    /// Frames, length in microseconds, and number of files an export would write.
-    pub fn export_totals(&self) -> (usize, i64, usize) {
-        let mut parts = self.export_selections();
-        let mut files = parts.len();
-        if self.settings.quick.join {
-            parts = ffmpeg_worker::merge_spans(&parts);
-            files = files.min(1);
-        }
-        (
-            parts.iter().map(|s| s.frame_count()).sum(),
-            parts.iter().map(|s| s.duration_us()).sum(),
-            files,
-        )
+    /// Length in microseconds of the file an export would write.
+    pub fn export_us(&self) -> i64 {
+        ffmpeg_worker::merge_spans(&self.export_selections())
+            .iter()
+            .map(|s| s.duration_us())
+            .sum()
     }
 
     pub fn jump_mark(&mut self, out: bool) {
@@ -713,7 +608,6 @@ mod tests {
         assert_eq!(s.marks(), (100, 199));
         s.remove_segment(s.cuts.active);
         assert_eq!(parts(&s), [(0, 99), (200, 299)]);
-        assert_eq!(s.cuts.label(1), "SEGMENT 2");
         assert_eq!(s.next_gap(), Some((100, 199)));
         s.fill_next_gap();
         assert_eq!(parts(&s), [(0, 99), (100, 199), (200, 299)]);
@@ -781,11 +675,9 @@ mod tests {
         assert_eq!(parts(&s), [(20, 80), (120, 160), (161, 299)]);
         // Touching parts play through.
         assert_eq!(s.kept_ranges(), [(20, 80), (120, 299)]);
-        s.settings.quick.join = true;
-        assert_eq!(s.export_totals(), (61 + 180, 241 * 1_000_000 / 30, 1));
-        s.settings.quick.join = false;
-        assert_eq!(s.export_totals().2, 3);
-        assert_eq!(s.longest_export_us(), 139 * 1_000_000 / 30);
+        assert_eq!(s.export_us(), 241 * 1_000_000 / 30);
+        let plan = s.cached_plan.as_ref().unwrap();
+        assert_eq!(plan.expected_frame_count, 61 + 180);
         s.include_segment(s.cuts.segments[1].id, false);
         assert_eq!(s.kept_ranges(), [(20, 80), (161, 299)]);
         assert_eq!(s.export_selections().len(), 2);
@@ -794,48 +686,5 @@ mod tests {
         s.remove_segment(s.cuts.segments[0].id);
         assert_eq!(s.export_selections().len(), 1);
         assert!(s.cuts.segments[0].include);
-    }
-
-    #[test]
-    fn segments_persist_and_older_saved_ranges_load() {
-        let lib = MediaLibrary::open_in_memory().unwrap();
-        let path = PathBuf::from("clip.mp4");
-        let fp = FileFingerprint {
-            size: 1,
-            modified_unix_secs: 2,
-        };
-        let mut s = state();
-        s.current_fingerprint = Some(fp);
-        s.set_marks((20, 80));
-        s.fill_next_gap();
-        s.cuts.renaming = Some((s.cuts.segments[0].id, "Intro".into()));
-        s.finish_segment_name();
-        s.include_segment(s.cuts.segments[0].id, false);
-        lib.save_clip_state(&path, fp, Some(&s.saved_cuts()), None)
-            .unwrap();
-        let mut again = state();
-        again.current_fingerprint = Some(fp);
-        again.library = Some(lib);
-        again.restore_cuts();
-        assert_eq!(parts(&again), [(20, 80), (81, 299)]);
-        assert_eq!(again.marks(), (81, 299));
-        assert_eq!(again.cuts.label(0), "Intro");
-        assert!(!again.cuts.segments[0].include);
-        assert!(!again.can_undo_trim());
-
-        // Ranges from 0.4 may overlap; they load as they were.
-        let old: media_library::Cuts =
-            serde_json::from_str(r#"{"ranges":[["b",50,150],["a",10,99],["broken",9,900]]}"#)
-                .unwrap();
-        again
-            .library
-            .as_ref()
-            .unwrap()
-            .save_clip_state(&path, fp, Some(&old), None)
-            .unwrap();
-        again.restore_cuts();
-        assert_eq!(parts(&again), [(10, 99), (50, 150)]);
-        assert_eq!(again.kept_ranges(), [(10, 150)]);
-        assert_eq!(again.cuts.label(0), "a");
     }
 }

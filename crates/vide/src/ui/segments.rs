@@ -7,6 +7,8 @@ const CLOSE_SECS: f32 = 0.12;
 /// Narrower gaps have no room for the add plate next to the handles.
 const MIN_PLATE_GAP: f32 = 40.0;
 const ROWS_VISIBLE: f32 = 7.0;
+/// Everything below the rows in the list.
+const LIST_FOOTER_H: f32 = 3.0 * S_XS + 3.0 * H_BAR_BTN + 21.0;
 
 /// How a segment is painted right now. One that was removed stays here until it has faded.
 #[derive(Clone)]
@@ -87,7 +89,7 @@ impl Looks {
     }
 
     fn advance(&mut self, ctx: &egui::Context, s: &AppState, hover: Hover) {
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.033);
+        let dt = frame_dt(ctx, 0.033);
         let max = s
             .current_index
             .as_ref()
@@ -319,7 +321,8 @@ pub(super) fn paint(
         let fits = project(b) > 0.0
             && at < 1.0
             && room >= 26.0 + if l.active > 0.5 { handle_w } else { 0.0 };
-        let fit = painter.ctx().animate_bool_with_time(
+        let fit = anim_bool(
+            painter.ctx(),
             Id::new(("segment_number", l.seg.id)),
             fits && l.live,
             HOVER_ANIM_SECS,
@@ -332,7 +335,7 @@ pub(super) fn paint(
                 INK_FAINT
             };
             let text =
-                painter.layout_no_wrap(l.number.to_string(), mono(T_MICRO), with_alpha(ink, alpha));
+                painter.layout_no_wrap(l.number.to_string(), mono(T_TEXT), with_alpha(ink, alpha));
             let plate = Rect::from_min_size(
                 pos2((x(a) + 2.0 + beside_handle).round(), track.min.y + 4.0),
                 vec2((text.size().x + 6.0).max(12.0).ceil(), 12.0),
@@ -377,7 +380,8 @@ pub(super) fn add_plates(
             continue;
         };
         let hovered = open.is_some_and(|r| r.hovered() && r.rect.center() == rect.center());
-        let t = ease_hover(ui.ctx().animate_bool_with_time(
+        let t = ease_hover(anim_bool(
+            ui.ctx(),
             Id::new(("add_plate_h", gap)),
             hovered,
             HOVER_ANIM_SECS,
@@ -405,7 +409,7 @@ pub(super) fn add_plates(
         );
     }
     if let Some(resp) = open {
-        resp.clone().artcraft_tip("NEW SEGMENT FROM THIS FOOTAGE");
+        resp.clone().artcraft_tip("NEW SEGMENT");
         if resp.clicked()
             && let Some((gap, _)) = looks
                 .plates
@@ -436,25 +440,36 @@ fn times(s: &AppState, seg: &Segment) -> String {
     }
 }
 
-pub(super) fn count(n: usize) -> String {
-    format!("{n} SEGMENT{}", if n == 1 { "" } else { "S" })
-}
-
 pub(super) fn list(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
-    let (_, us, files) = s.export_totals();
-    let title = format!(
-        "{}  ·  {}",
-        count(s.cuts.segments.len()),
-        format_micros_hms_ms(us)
-    );
+    let us = s.export_us();
+    let title = format!("SEGMENTS  /  {}", format_micros_hms_ms(us));
     menus::page_header(ui, s, &title, w, ActivePopover::Cuts);
 
     let looks = Looks::update(ui.ctx(), s, None);
     let pitch = H_BAR_BTN + S_XS;
-    menu_scroll(ui, "segment_rows", false)
-        .auto_shrink([false, true])
-        .max_height(pitch * ROWS_VISIBLE)
-        .show(ui, |ui| {
+    // The rows alone scroll, in the gutter beside them; on a short window fewer are in view, and
+    // on a very short one the whole page scrolls instead.
+    let rows: f32 = looks
+        .list
+        .iter()
+        .map(|l| pitch * ease_out_cubic(l.row))
+        .sum();
+    let room = ui.available_height() - LIST_FOOTER_H;
+    let height = if room < pitch * 2.0 {
+        rows
+    } else {
+        rows.min(pitch * (room / pitch).floor().min(ROWS_VISIBLE))
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+    let lane = Rect::from_min_size(rect.min, vec2(w + SCROLL_GUTTER, height));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lane));
+    // A scroll area shows 3 px more than its height, which would be the edge of the next row.
+    child.set_clip_rect(child.clip_rect().intersect(lane));
+    menu_scroll(&child, "segment_rows", false)
+        .auto_shrink([false, false])
+        .max_height(height)
+        .min_scrolled_height(height)
+        .show(&mut child, |ui| {
             ui.set_max_width(w);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             for look in &looks.list {
@@ -475,18 +490,14 @@ pub(super) fn list(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         s.can_split(),
         icons::paint_split,
     )
-    .artcraft_tip("CUT THE SEGMENT IN TWO AT THE PLAYHEAD")
+    .artcraft_tip("SPLIT AT PLAYHEAD")
     .clicked()
     {
         s.split_segment();
     }
     let gap = s.next_gap().is_some();
     if labelled(ui, add, "list_add", "NEW SEGMENT", gap, icons::paint_plus)
-        .artcraft_tip(if gap {
-            "KEEP ANOTHER PART OF THE VIDEO"
-        } else {
-            "NOTHING IS REMOVED YET. TRIM FIRST."
-        })
+        .artcraft_tip(if gap { "FILL NEXT GAP" } else { "TRIM FIRST" })
         .clicked()
     {
         s.fill_next_gap();
@@ -495,38 +506,16 @@ pub(super) fn list(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
     ui.add_space(10.0);
     draw_hairline(ui, w);
     ui.add_space(10.0);
-    join_strip(ui, s, "segments_join");
-    ui.add_space(10.0);
-    let label = format!(
-        "QUICK EXPORT  /  {files} FILE{}",
-        if files == 1 { "" } else { "S" }
-    );
-    if artcraft_primary_btn(ui, &label, files > 0, vec2(w, H_BAR_BTN)).clicked() {
+    if artcraft_primary_btn(ui, "QUICK EXPORT", us > 0, vec2(w, H_BAR_BTN)).clicked() {
         s.active_popover = ActivePopover::None;
         s.quick_export();
     }
     ui.add_space(S_XS);
     if artcraft_secondary_btn(ui, "START OVER", s.can_start_over(), vec2(w, H_BAR_BTN))
-        .artcraft_tip("ONE SEGMENT OVER THE WHOLE VIDEO")
+        .artcraft_tip("KEEP WHOLE VIDEO")
         .clicked()
     {
         s.start_over();
-    }
-}
-
-/// One file with every segment, or a file for each.
-pub(super) fn join_strip(ui: &mut egui::Ui, s: &mut AppState, id: &str) {
-    let mut join = s.settings.quick.join;
-    let several = s.cuts.included().count() > 1;
-    if artcraft_segmented_strip(
-        ui,
-        id,
-        &[(true, "JOINED"), (false, "SEPARATE FILES")],
-        &mut join,
-        several && !s.export_running,
-        true,
-    ) {
-        s.set_join(join);
     }
 }
 
@@ -539,7 +528,7 @@ fn labelled(
     icon: fn(&egui::Painter, Pos2, Color32),
 ) -> egui::Response {
     artcraft_secondary_icon_btn_at(ui, rect, id, enabled, |p, r, fg| {
-        let g = p.layout_no_wrap(label.to_owned(), mono(T_CONTROL), fg);
+        let g = p.layout_no_wrap(label.to_owned(), mono(T_TEXT), fg);
         let x0 = r.center().x - (16.0 + 6.0 + g.size().x) * 0.5;
         icon(p, pos2(x0 + 8.0, r.center().y), fg);
         p.galley(pos2(x0 + 22.0, r.center().y - g.size().y * 0.5), g, fg);
@@ -559,7 +548,7 @@ fn row(ui: &mut egui::Ui, s: &mut AppState, look: &Look, w: f32, pitch: f32) {
     ui.set_clip_rect(ui.clip_rect().intersect(slot));
     ui.multiply_opacity(grown);
     if !look.live {
-        ui.disable();
+        deactivate(ui);
     }
     let seg = &look.seg;
     let several = s.cuts.several();
@@ -580,11 +569,7 @@ fn row(ui: &mut egui::Ui, s: &mut AppState, look: &Look, w: f32, pitch: f32) {
         if on { "✓" } else { "" },
         several,
     )
-    .artcraft_tip(if on {
-        "PLAYS AND EXPORTS"
-    } else {
-        "SKIPPED IN PLAYBACK AND EXPORT"
-    });
+    .artcraft_tip(if on { "INCLUDED" } else { "SKIPPED" });
     if check.clicked() {
         s.include_segment(seg.id, !seg.include);
     }
@@ -611,11 +596,7 @@ fn row(ui: &mut egui::Ui, s: &mut AppState, look: &Look, w: f32, pitch: f32) {
             inner.width(),
             H_BAR_BTN,
         )
-        .artcraft_tip(if active {
-            "CLICK TO RENAME".to_owned()
-        } else {
-            format!("EDIT  ·  {} FRAMES", seg.last - seg.first + 1)
-        });
+        .artcraft_tip(if active { "RENAME" } else { "EDIT" });
         if resp.clicked() {
             if active {
                 s.cuts.renaming = Some((seg.id, seg.name.clone().unwrap_or_default()));
@@ -636,11 +617,7 @@ fn row(ui: &mut egui::Ui, s: &mut AppState, look: &Look, w: f32, pitch: f32) {
         "X",
         several,
     )
-    .artcraft_tip(if several {
-        "DELETE SEGMENT"
-    } else {
-        "THE ONLY SEGMENT CANNOT BE DELETED"
-    });
+    .artcraft_tip("DELETE SEGMENT");
     if gone.clicked() {
         s.remove_segment(seg.id);
     }
@@ -660,10 +637,10 @@ fn rename(ui: &mut egui::Ui, s: &mut AppState, hint: &str, w: f32, focus: Id) {
         r.shrink2(vec2(10.0, 2.0)),
         egui::TextEdit::singleline(text)
             .id(Id::new("segment_name"))
-            .font(mono(T_CONTROL))
+            .font(mono(T_TEXT))
             .hint_text(
                 egui::RichText::new(hint)
-                    .font(mono(T_CONTROL))
+                    .font(mono(T_TEXT))
                     .color(INK_FAINT),
             )
             .text_color(INK_STRONG)
@@ -696,23 +673,33 @@ mod tests {
     use super::super::landing_tests::trim_test_state;
     use super::*;
 
+    /// Its name and how to open it.
+    type Page = (String, Box<dyn Fn(&mut Rig)>);
+    type Filled = Vec<(Rect, Color32)>;
+
     struct Rig {
         ctx: egui::Context,
         s: AppState,
         t: f64,
         screen: Rect,
+        shapes: Vec<egui::epaint::ClippedShape>,
     }
 
     impl Rig {
         fn new(w: f32) -> Self {
+            Self::sized(w, 540.0)
+        }
+
+        fn sized(w: f32, h: f32) -> Self {
             let ctx = egui::Context::default();
             apply_artcraft_theme(&ctx);
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, 540.0));
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
             let mut rig = Self {
                 ctx,
                 s: trim_test_state(),
                 t: 0.0,
                 screen,
+                shapes: vec![],
             };
             rig.settle();
             rig
@@ -734,6 +721,7 @@ mod tests {
                 },
             );
             self.s.seek_display_lock = None;
+            self.shapes = out.shapes;
             out.viewport_output[&egui::ViewportId::ROOT]
                 .repaint_delay
                 .is_zero()
@@ -782,6 +770,151 @@ mod tests {
                 .map(|s| (s.first, s.last))
                 .collect()
         }
+    }
+
+    /// Every tip waits out the dwell, rises once, holds, and fades when the pointer leaves, on the
+    /// first visit and on later ones.
+    #[test]
+    fn hover_tips_never_flash_and_always_fade_out() {
+        let mut r = Rig::new(960.0);
+        r.s.set_marks((100, 299));
+        r.settle();
+        let shown = |r: &Rig| {
+            r.ctx
+                .data(|d| d.get_temp::<Tips>(Id::new("hover_tips")))
+                .map_or(0.0, |t| t.list.iter().map(|t| t.shown).fold(0.0, f32::max))
+        };
+        let away = pos2(480.0, 150.0);
+        let plate = r.track_x(50);
+        r.frame(vec![egui::Event::PointerMoved(plate)]);
+        r.frame(vec![]);
+        for (what, pos) in [
+            ("track", r.track_x(220)),
+            ("duration", r.rect(Id::new("trim_dur")).center()),
+            (
+                "time field",
+                r.rect(Id::new(("trim_time", 0usize))).center(),
+            ),
+            ("button", r.button("trim_split").center()),
+            ("add plate", r.rect(Id::new("trim_add_segment")).center()),
+        ] {
+            for visit in 0..3 {
+                r.frame(vec![egui::Event::PointerMoved(away)]);
+                for _ in 0..40 {
+                    r.frame(vec![]);
+                }
+                assert_eq!(shown(&r), 0.0, "{what} {visit}: gone");
+
+                r.frame(vec![egui::Event::PointerMoved(pos)]);
+                for _ in 0..46 {
+                    assert_eq!(shown(&r), 0.0, "{what} {visit}: flashed before the dwell");
+                    r.frame(vec![]);
+                }
+                let mut last = 0.0;
+                for _ in 0..20 {
+                    assert!(shown(&r) >= last, "{what} {visit}: dipped");
+                    last = shown(&r);
+                    r.frame(vec![]);
+                }
+                assert_eq!(last, 1.0, "{what} {visit}: open");
+
+                r.frame(vec![egui::Event::PointerMoved(away)]);
+                r.frame(vec![]);
+                let fading = shown(&r);
+                assert!((0.1..1.0).contains(&fading), "{what} {visit}: {fading}");
+            }
+        }
+        // A click puts the tip away until the pointer has left.
+        r.click(r.button("trim_set_in").center());
+        for _ in 0..80 {
+            r.frame(vec![]);
+        }
+        assert_eq!(shown(&r), 0.0);
+    }
+
+    #[test]
+    fn the_buttons_beside_quick_export_stand_one_gap_apart() {
+        let mut r = Rig::new(1280.0);
+        r.s.snapshot.position_secs = 5.0;
+        r.s.split_segment();
+        r.s.queue.results = [crate::state::ResultRow {
+            path: "clip.mp4".into(),
+            status: "Exported".into(),
+            retry: Option::None,
+            range: String::new(),
+        }]
+        .into();
+        r.settle();
+        let row = [
+            r.rect(Id::new("jobs")),
+            r.rect(Id::new(("chip", "segments_chip"))),
+            r.button("quick_export"),
+            r.button("cut_actions"),
+        ];
+        for pair in row.windows(2) {
+            assert_eq!(pair[1].left() - pair[0].right(), TRIM_BTN_GAP, "{row:?}");
+        }
+    }
+
+    /// The side arrows and the volume wait like every other tip, and less right after another one. A value being changed does not.
+    #[test]
+    fn arrows_and_volume_use_the_same_tips() {
+        let mut r = Rig::new(960.0);
+        r.s.trim_mode = false;
+        r.s.trim_anim = 0.0;
+        r.s.next_tooltip_upper = Some("NEXT.MP4".into());
+        r.s.right_arrow_alpha = 1.0;
+        r.settle();
+        let tip = |r: &Rig| {
+            let tips = r.ctx.data(|d| d.get_temp::<Tips>(Id::new("hover_tips")));
+            let open = tips.map_or(vec![], |t| t.list);
+            open.iter().find(|t| t.shown > 0.0).map(|t| t.text.clone())
+        };
+        for (id, text, wait) in [
+            ("edge_next_btn", "NEXT.MP4", 46),
+            ("osc_vol_slider", "%", 10),
+        ] {
+            let pos = r.rect(Id::new(id)).center();
+            r.frame(vec![egui::Event::PointerMoved(pos)]);
+            for _ in 0..wait {
+                assert_eq!(tip(&r), None, "{id}: before the dwell");
+                r.frame(vec![]);
+            }
+            for _ in 0..12 {
+                r.frame(vec![]);
+            }
+            assert!(tip(&r).is_some_and(|t| t.ends_with(text)), "{id}: open");
+            r.frame(vec![egui::Event::PointerMoved(pos2(480.0, 150.0))]);
+            for _ in 0..20 {
+                r.frame(vec![]);
+            }
+            assert_eq!(tip(&r), None, "{id}: gone");
+        }
+        let volume = r.rect(Id::new("osc_vol_slider")).center();
+        r.frame(vec![egui::Event::PointerMoved(volume)]);
+        r.frame(vec![]);
+        r.frame(vec![egui::Event::PointerButton {
+            pos: volume,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        r.frame(vec![]);
+        assert!(tip(&r).is_some(), "volume being dragged");
+    }
+
+    /// A highlight left lit when the bar went away must not replay when it comes back.
+    #[test]
+    fn hidden_controls_come_back_settled() {
+        let mut r = Rig::new(960.0);
+        let id = Id::new("test_highlight");
+        assert_eq!(anim_bool(&r.ctx, id, true, 0.1), 1.0);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert_eq!(anim_bool(&r.ctx, id, false, 0.1), 0.0);
+        r.frame(vec![]);
+        let rising = anim_bool(&r.ctx, id, true, 0.1);
+        assert!((0.01..1.0).contains(&rising), "{rising}");
     }
 
     /// Everything segments can do, with the mouse alone.
@@ -835,6 +968,439 @@ mod tests {
             r.click(r.button(&format!("segment-on-{first}")).center());
             assert!(!r.s.cuts.segments[0].include);
             r.settle();
+        }
+    }
+
+    /// Panels painted in one frame, and every text with its brightness.
+    fn painted(r: &mut Rig) -> (Filled, Vec<(String, f32)>) {
+        fn walk(s: &egui::Shape, rects: &mut Filled, text: &mut Vec<(String, f32)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, rects, text)),
+                egui::Shape::Rect(r) if r.fill.a() > 0 => rects.push((r.rect, r.fill)),
+                egui::Shape::Text(t) => {
+                    let vertices = t.galley.rows.iter().flat_map(|r| &r.visuals.mesh.vertices);
+                    let ink = vertices.map(|v| v.color.g()).max().unwrap_or(0);
+                    text.push((t.galley.job.text.clone(), ink as f32 * t.opacity_factor));
+                }
+                _ => {}
+            }
+        }
+        let (mut rects, mut text) = Default::default();
+        r.t += 1.0 / 60.0;
+        r.s.update_fades(1.0 / 60.0, true, false, false);
+        let out = r.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(r.screen),
+                time: Some(r.t),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            },
+            |ctx| {
+                draw_ui(ctx, &mut r.s);
+            },
+        );
+        for s in &out.shapes {
+            walk(&s.shape, &mut rects, &mut text);
+        }
+        (rects, text)
+    }
+
+    #[test]
+    fn popovers_never_dip_while_growing_and_close_without_going_dark() {
+        let mut r = Rig::new(960.0);
+        for _ in 0..20 {
+            painted(&mut r);
+        }
+        let bar_top = 540.0 - 136.0 - S_LG;
+        let panel = |rects: &[(Rect, Color32)]| {
+            let mut tall = rects.iter().map(|r| r.0).filter(|q| q.height() > 60.0);
+            tall.find(|q| (380.0..=400.0).contains(&q.width()) && q.max.x < 959.0)
+                .expect("popover")
+        };
+        r.s.menu(ActivePopover::Segments);
+        for _ in 0..20 {
+            painted(&mut r);
+        }
+        assert_eq!(panel(&painted(&mut r).0).bottom(), bar_top - S_SM);
+        r.s.snapshot.position_secs = 5.0;
+        r.s.split_segment();
+        let mut tops = Vec::new();
+        for _ in 0..20 {
+            let q = panel(&painted(&mut r).0);
+            assert!((q.bottom() - (bar_top - S_SM)).abs() < 0.2, "{q:?}");
+            tops.push(q.top());
+        }
+        assert!(tops[0] > tops[19] + 10.0, "grew upwards: {tops:?}");
+
+        let ink = |r: &mut Rig| {
+            let (_, text) = painted(r);
+            text.into_iter().find(|(t, _)| t == "SPLIT HERE").unwrap().1
+        };
+        let open = ink(&mut r);
+        r.s.active_popover = ActivePopover::None;
+        let closing = ink(&mut r);
+        assert!(closing < open && closing > open * 0.9, "{open} {closing}");
+    }
+
+    /// What closes, or is covered by something opening, fades from where it is.
+    #[test]
+    fn nothing_leaves_or_turns_around_in_one_step() {
+        let mut r = Rig::new(1200.0);
+        r.s.trim_mode = false;
+        for _ in 0..30 {
+            painted(&mut r);
+        }
+        let ink = |r: &mut Rig, label: &str| {
+            let (_, text) = painted(r);
+            text.into_iter()
+                .find(|(t, _)| t == label)
+                .map_or(0.0, |t| t.1)
+        };
+        // Chips.
+        r.s.settings.loop_video = true;
+        let rising = ink(&mut r, "LOOP");
+        for _ in 0..20 {
+            painted(&mut r);
+        }
+        let full = ink(&mut r, "LOOP");
+        assert!(rising < full * 0.7, "{rising} {full}");
+        r.s.settings.loop_video = false;
+        painted(&mut r);
+        let falling = ink(&mut r, "LOOP");
+        assert!(falling > 0.0 && falling < full, "{falling} {full}");
+
+        // A dismissed toast.
+        r.s.show_toast("HELLO".into(), false, None);
+        let toast = r.s.toast.as_mut().unwrap();
+        toast.created_at -= std::time::Duration::from_secs(1);
+        assert_eq!(toast.alpha(), 1.0);
+        painted(&mut r);
+        r.s.dismiss_toast();
+        let toast = r.s.toast.as_ref().unwrap();
+        assert!(toast.closing() && toast.alpha() > 0.9);
+        assert!(ink(&mut r, "HELLO") > 0.0);
+
+        // Side arrows, when the settings open over them.
+        r.s.next_tooltip_upper = Some("NEXT.MP4".into());
+        for _ in 0..20 {
+            r.s.update_fades(1.0 / 60.0, false, false, true);
+        }
+        assert_eq!(r.s.right_arrow_alpha, 1.0);
+        r.s.settings_open = true;
+        painted(&mut r);
+        let arrow = r.ctx.read_response(Id::new("edge_next_btn"));
+        assert!(r.s.right_arrow_alpha > 0.5 && arrow.is_some());
+
+        // Any fade that turns around halfway.
+        for _ in 0..5 {
+            painted(&mut r);
+        }
+        let before = r.s.settings_alpha;
+        r.s.settings_open = false;
+        r.s.update_fades(0.001, true, false, false);
+        assert!((r.s.settings_alpha - before).abs() < 0.03, "{before}");
+        let before = r.s.settings_alpha;
+        r.s.settings_open = true;
+        r.s.update_fades(0.001, true, false, false);
+        assert!((r.s.settings_alpha - before).abs() < 0.03, "{before}");
+    }
+
+    /// Saving or copying a frame is confirmed where DUR stands: one text at a time, fading, with
+    /// nothing else in the row moving, and only while it is news.
+    #[test]
+    fn a_captured_frame_is_confirmed_in_place_of_the_duration() {
+        const SLOT: [&str; 9] = [
+            "DUR",
+            "FRAME SAVED",
+            "SAVED",
+            "FRAME COPIED",
+            "COPIED",
+            "COULDN'T SAVE FRAME",
+            "FAILED",
+            "TIME IS INSIDE ANOTHER SEGMENT",
+            "INVALID",
+        ];
+        fn slot(r: &mut Rig) -> Vec<(String, f32)> {
+            let mut text = painted(r).1;
+            text.retain(|(t, ink)| *ink > 0.0 && SLOT.contains(&t.as_str()));
+            text
+        }
+        fn run(r: &mut Rig) -> (Vec<String>, Vec<f32>) {
+            let mut said = Vec::new();
+            let mut ink = Vec::new();
+            for _ in 0..20 {
+                let now = slot(r);
+                assert!(now.len() <= 1, "{now:?}");
+                for (t, i) in now {
+                    ink.push(i);
+                    if said.last() != Some(&t) {
+                        said.push(t);
+                    }
+                }
+            }
+            (said, ink)
+        }
+        let expire = |r: &mut Rig, ms| {
+            r.s.previews.captured.as_mut().unwrap().at -= std::time::Duration::from_millis(ms);
+        };
+        let mut r = Rig::new(1200.0);
+        run(&mut r);
+        let marks = |r: &Rig| [0, 1].map(|i| r.rect(Id::new(("trim_time", i))));
+        let at = marks(&r);
+
+        r.s.capture_ended(false, None);
+        let (said, ink) = run(&mut r);
+        assert_eq!(said, ["DUR", "FRAME SAVED"]);
+        assert!(ink.iter().any(|i| *i < 60.0), "faded: {ink:?}");
+        assert_eq!(marks(&r), at);
+        expire(&mut r, 1200);
+        assert_eq!(run(&mut r).0, ["FRAME SAVED", "DUR"]);
+
+        r.s.capture_ended(true, None);
+        assert_eq!(run(&mut r).0, ["DUR", "FRAME COPIED"]);
+        // Over an error about the marks, which is there again afterwards.
+        r.s.cuts.error = Some("Time is inside another segment".into());
+        run(&mut r);
+        expire(&mut r, 1200);
+        assert_eq!(
+            run(&mut r).0,
+            ["FRAME COPIED", "TIME IS INSIDE ANOTHER SEGMENT"]
+        );
+        r.s.cuts.error = None;
+        assert_eq!(run(&mut r).0, ["TIME IS INSIDE ANOTHER SEGMENT", "DUR"]);
+
+        r.s.capture_ended(false, Some("Disk full".into()));
+        assert_eq!(run(&mut r).0, ["DUR", "COULDN'T SAVE FRAME"]);
+        expire(&mut r, 3000);
+        assert_eq!(run(&mut r).0, ["COULDN'T SAVE FRAME"]);
+        expire(&mut r, 1000);
+        assert_eq!(run(&mut r).0, ["COULDN'T SAVE FRAME", "DUR"]);
+
+        // Old news when the bar comes back.
+        r.s.capture_ended(false, None);
+        expire(&mut r, 1200);
+        assert_eq!(run(&mut r).0, ["DUR"]);
+
+        // Shorter where there is less room, and an icon where a word would be cut off.
+        for (width, words) in [(540.0, &["SAVED"][..]), (480.0, &[])] {
+            let mut r = Rig::new(width);
+            if width == 540.0 {
+                r.s.snapshot.position_secs = 5.0;
+                r.s.split_segment();
+            }
+            run(&mut r);
+            r.s.capture_ended(false, None);
+            assert_eq!(run(&mut r).0, words, "{width}");
+        }
+    }
+
+    /// The export sheet's error opens its line and closes it again, still saying what it said.
+    #[test]
+    fn the_export_error_opens_and_closes_its_line() {
+        let mut r = Rig::new(960.0);
+        r.s.save_sheet_open = true;
+        for _ in 0..30 {
+            painted(&mut r);
+        }
+        let look = |r: &mut Rig| {
+            let (rects, text) = painted(r);
+            let sheet = rects.iter().map(|r| r.0);
+            let sheet = sheet.filter(|q| q.height() > 60.0 && (480.0..540.0).contains(&q.width()));
+            let ink = text.iter().find(|(t, _)| t == "DISK FULL");
+            (
+                sheet.map(|q| q.height()).fold(0.0, f32::max),
+                ink.map_or(0.0, |t| t.1),
+            )
+        };
+        let (closed, none) = look(&mut r);
+        assert!(closed > 60.0 && none == 0.0, "{closed} {none}");
+        r.s.sheet_error = Some("Disk full".into());
+        look(&mut r);
+        let rising = look(&mut r);
+        for _ in 0..20 {
+            painted(&mut r);
+        }
+        let open = look(&mut r);
+        assert!(open.0 > closed + 10.0, "{open:?} {closed}");
+        assert!(rising.0 < open.0 - 1.0 && rising.1 < open.1, "{rising:?}");
+        r.s.sheet_error = None;
+        look(&mut r);
+        let falling = look(&mut r);
+        assert!(falling.0 > closed && falling.0 < open.0, "{falling:?}");
+        assert!(falling.1 > 0.0 && falling.1 < open.1, "{falling:?}");
+        for _ in 0..20 {
+            painted(&mut r);
+        }
+        assert_eq!(look(&mut r), (closed, 0.0));
+    }
+
+    /// Where the queue badge doesn't fit, the line under `…` fades in and out in its own colour.
+    #[test]
+    fn the_narrow_queue_line_fades() {
+        let mut r = Rig::new(480.0);
+        for _ in 0..30 {
+            painted(&mut r);
+        }
+        let dots = r.button("cut_actions");
+        let line = |r: &mut Rig| {
+            let (rects, _) = painted(r);
+            rects
+                .into_iter()
+                .find(|(q, _)| q.left_bottom() == dots.left_bottom() && q.height() == 2.0)
+                .map_or((0.0, 0, false), |(q, c)| (q.width(), c.a(), c.r() > c.b()))
+        };
+        assert_eq!(line(&mut r).1, 0);
+        r.s.queue.error = Some("NO".into());
+        line(&mut r);
+        let rising = line(&mut r).1;
+        for _ in 0..20 {
+            painted(&mut r);
+        }
+        assert_eq!(line(&mut r), (dots.width(), 255, true));
+        assert!(rising > 0 && rising < 255, "{rising}");
+        r.s.queue.error = None;
+        line(&mut r);
+        let (width, alpha, red) = line(&mut r);
+        assert!(width == dots.width() && red, "{width} {red}");
+        assert!(alpha > 0 && alpha < 255, "{alpha}");
+        for _ in 0..20 {
+            painted(&mut r);
+        }
+        assert_eq!(line(&mut r).1, 0);
+    }
+
+    /// Every page that scrolls or holds text, by name.
+    fn pages() -> Vec<Page> {
+        use ActivePopover::*;
+        let mut all: Vec<Page> = vec![];
+        let popovers = [
+            Tracks, Speed, Folder, Chapters, Frame, Quick, Position, Info, Queue, Cuts, Segments,
+        ];
+        for kind in popovers {
+            all.push((format!("{kind:?}"), Box::new(move |r| r.s.menu(kind))));
+        }
+        for &(category, name) in super::super::settings::CATEGORIES {
+            all.push((
+                name.into(),
+                Box::new(move |r| r.s.open_settings(Some(category))),
+            ));
+        }
+        all.push(("sheet".into(), Box::new(|r| r.s.open_save_sheet())));
+        all.push((
+            "context".into(),
+            Box::new(|r| r.s.open_context_menu(pos2(40.0, 40.0))),
+        ));
+        all.push((
+            "landing".into(),
+            Box::new(|r| r.s.snapshot.path = Option::None),
+        ));
+        all
+    }
+
+    fn page(w: f32, h: f32, open: &dyn Fn(&mut Rig)) -> Rig {
+        let mut r = Rig::sized(w, h);
+        r.s.cuts.segments = (0..12)
+            .map(|i| Segment {
+                id: i,
+                first: i as usize * 20,
+                last: i as usize * 20 + 9,
+                name: None,
+                include: true,
+            })
+            .collect();
+        r.s.cuts.active = 0;
+        // The folder only takes files that exist.
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let files = vec![file; 30];
+        r.s.folder.open_explicit_list(files.clone());
+        r.s.queue.results = files
+            .into_iter()
+            .map(|path| crate::state::ResultRow {
+                path,
+                status: "Exported".into(),
+                retry: Option::None,
+                range: "00:00:01.000 – 00:00:05.000".into(),
+            })
+            .collect();
+        open(&mut r);
+        for _ in 0..40 {
+            r.s.update_fades(1.0 / 60.0, true, false, false);
+            r.ctx
+                .data_mut(|d| d.remove::<Vec<Id>>(Id::new("menu_scrolls")));
+            r.frame(vec![]);
+        }
+        r
+    }
+
+    #[test]
+    fn text_comes_in_two_sizes_and_without_middle_dots() {
+        for (name, open) in pages() {
+            let r = page(960.0, 640.0, &*open);
+            for shape in &r.shapes {
+                let egui::Shape::Text(t) = &shape.shape else {
+                    continue;
+                };
+                let text = &t.galley.job.text;
+                assert!(!text.contains('\u{b7}'), "{name}: {text}");
+                for section in &t.galley.job.sections {
+                    let size = section.format.font_id.size;
+                    // The number inside the skip icons, and the subtitle sample.
+                    let drawn = text.parse::<f64>().is_ok() && size == 8.5
+                        || text == super::super::settings::SUBTITLE_SAMPLE;
+                    assert!(
+                        size == T_TEXT || size == T_TITLE || drawn,
+                        "{name}: {text} at {size}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrollbars_stay_clear_of_what_they_scroll() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (w, h) in [(960.0, 540.0), (960.0, 360.0), (480.0, 270.0)] {
+            for (name, open) in pages() {
+                let r = page(w, h, &*open);
+                let ids = r
+                    .ctx
+                    .data(|d| d.get_temp::<Vec<Id>>(Id::new("menu_scrolls")));
+                let bars: Vec<Rect> = ids
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|id| r.ctx.read_response(id.with(1usize)))
+                    .map(|bar| bar.rect.with_min_x(bar.rect.max.x - 4.0))
+                    .collect();
+                for (i, bar) in bars.iter().enumerate() {
+                    seen.insert(name.clone());
+                    assert!(
+                        bars[..i].iter().all(|b| !b.intersects(*bar)),
+                        "{name} at {w}x{h}: two scrollbars in one place"
+                    );
+                    let on = |shape: &egui::epaint::ClippedShape| {
+                        matches!(&shape.shape, egui::Shape::Rect(q)
+                            if q.fill == BG_RAISED && q.rect.contains_rect(*bar))
+                    };
+                    let panel = r.shapes.iter().rposition(on).expect("on a panel");
+                    for shape in &r.shapes[panel..] {
+                        let ink = shape.shape.visual_bounding_rect();
+                        let ink = ink.intersect(shape.clip_rect);
+                        if ink.contains_rect(*bar) {
+                            continue;
+                        }
+                        let is_bar = ink.min.x >= bar.min.x - 0.1 && ink.max.x <= bar.max.x + 0.1;
+                        assert!(
+                            is_bar || !ink.is_positive() || !ink.intersects(bar.shrink(0.1)),
+                            "{name} at {w}x{h}: {ink:?} under the scrollbar {bar:?}"
+                        );
+                    }
+                }
+            }
+        }
+        for name in [
+            "Segments", "Folder", "Queue", "Quick", "Info", "sheet", "context",
+        ] {
+            assert!(seen.contains(name), "{name} never scrolled: {seen:?}");
         }
     }
 
@@ -893,7 +1459,7 @@ mod tests {
             }
             r.s.hud_alpha
         };
-        // Paused and in Trim, both of which hold the bar in the default mode.
+        // Paused and in Trim, both of which hold the bar when any movement shows it.
         assert_eq!(over(&mut r, pos2(480.0, 200.0)), 0.0);
         assert_eq!(over(&mut r, pos2(480.0, 539.0)), 1.0, "bottom edge");
         assert_eq!(over(&mut r, pos2(900.0, 10.0)), 0.0, "window buttons");

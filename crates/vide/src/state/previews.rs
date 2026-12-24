@@ -697,7 +697,10 @@ fn preview_worker(
 pub enum Decoded {
     Thumb(u64, Sample, Result<ColorImage, String>),
     Peaks(u64, Result<Vec<u8>, String>),
-    Capture(Result<Option<ColorImage>, String>),
+    Capture {
+        copied: bool,
+        result: Result<Option<ColorImage>, String>,
+    },
     FrameFolder(Option<(PathBuf, i64, PathBuf)>),
 }
 
@@ -717,12 +720,23 @@ pub struct Previews {
     pub peaks: Vec<u8>,
     pub wave_error: Option<String>,
     pub capturing: bool,
-    pub captured: Option<Instant>,
+    pub captured: Option<Captured>,
     pub clipboard: Option<ColorImage>,
     pub requested: bool,
     pub unavailable: bool,
     ready: Option<(Sample, ColorImage)>,
 }
+
+/// How the last frame capture ended, for the bars to say. The reason for a failure is in
+/// `Player::capture_error`.
+#[derive(Debug, Clone, Copy)]
+pub struct Captured {
+    pub at: Instant,
+    /// To the clipboard instead of a file.
+    pub copied: bool,
+    pub failed: bool,
+}
+
 static REQUEST: AtomicU64 = AtomicU64::new(1);
 
 impl Previews {
@@ -1248,7 +1262,7 @@ impl AppState {
 
     fn decode_capture(&mut self, path: PathBuf, time: i64, output: Option<PathBuf>) {
         let Some(ff) = self.tools.ffmpeg.clone() else {
-            self.player.capture_error = Some("FFmpeg unavailable".into());
+            self.capture_ended(output.is_none(), Some("FFmpeg unavailable".into()));
             return;
         };
         let tx = self.bg_tx.clone();
@@ -1259,6 +1273,7 @@ impl AppState {
         self.previews.capturing = true;
         self.player.capture_error = None;
         std::thread::spawn(move || {
+            let copied = output.is_none();
             let result =
                 frame(&ff, &path, time, quality, &AtomicBool::new(false)).and_then(|img| {
                     if let Some(target) = output {
@@ -1267,9 +1282,18 @@ impl AppState {
                         Ok(Some(img))
                     }
                 });
-            let _ = tx.send(BgMessage::Preview(Decoded::Capture(result)));
+            let _ = tx.send(BgMessage::Preview(Decoded::Capture { copied, result }));
             wake()
         });
+    }
+
+    pub(crate) fn capture_ended(&mut self, copied: bool, error: Option<String>) {
+        self.previews.captured = Some(Captured {
+            at: Instant::now(),
+            copied,
+            failed: error.is_some(),
+        });
+        self.player.capture_error = error;
     }
 
     pub(super) fn receive_preview(&mut self, result: Decoded) {
@@ -1305,15 +1329,16 @@ impl AppState {
                     self.decode_capture(path, time, Some(output));
                 }
             }
-            Decoded::Capture(result) => {
+            Decoded::Capture { copied, result } => {
                 p.capturing = false;
-                match result {
+                let error = match result {
                     Ok(img) => {
                         p.clipboard = img;
-                        p.captured = Some(Instant::now());
+                        None
                     }
-                    Err(e) => self.player.capture_error = Some(e),
-                }
+                    Err(e) => Some(e),
+                };
+                self.capture_ended(copied, error);
             }
             _ => {}
         }

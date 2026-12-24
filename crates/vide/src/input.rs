@@ -1,9 +1,10 @@
 use super::*;
+pub const PLAY: &str = "Play / pause (hold for 2×)";
 // The command name is also its stable preference key. The same table powers
 // dispatch, conflict checking, and the shortcut reference.
 pub const KEYS: &[(&str, &str)] = &[
     ("Open file", "Ctrl+O"),
-    ("Play / pause · hold for 2×", "Space"),
+    (PLAY, "Space"),
     ("Back", "Left"),
     ("Forward", "Right"),
     ("Back further", "Shift+Left"),
@@ -73,6 +74,16 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Jump to 80%", "8"),
     ("Jump to 90%", "9"),
 ];
+
+/// Move a key saved under this command's name before 0.5.0 to its present one.
+pub fn rename_bindings(bindings: &mut std::collections::BTreeMap<String, String>) {
+    let old = |name: &String| name.starts_with("Play / pause") && name != PLAY;
+    if let Some(name) = bindings.keys().find(|n| old(n)).cloned()
+        && let Some(key) = bindings.remove(&name)
+    {
+        bindings.entry(PLAY.into()).or_insert(key);
+    }
+}
 
 pub fn binding<'a>(state: &'a AppState, name: &str, default: &'a str) -> &'a str {
     state
@@ -345,7 +356,7 @@ impl VideApp {
             && !matches!(
                 command,
                 "Picture in picture"
-                    | "Play / pause · hold for 2×"
+                    | PLAY
                     | "Media toggle"
                     | "Mute"
                     | "Volume up"
@@ -361,7 +372,7 @@ impl VideApp {
             s.player.compact = false
         }
         match command {
-            "Play / pause · hold for 2×" => {
+            PLAY => {
                 if s.snapshot.state == PlaybackState::Playing {
                     s.player.held_since = Some(Instant::now());
                     self.space_key = Some(code)
@@ -565,5 +576,12 @@ mod tests {
             .insert("Set IN".into(), "K".into());
         assert_eq!(label_for(&s, "Set IN").as_deref(), Some("K"));
         assert_eq!(label_for(&s, "Shortcut reference").as_deref(), Some("?"));
+
+        // Its old name had a middle dot where the brackets are now.
+        let bindings = &mut s.settings.preferences.bindings;
+        bindings.insert("Play / pause \u{b7} hold for 2×".into(), "J".into());
+        rename_bindings(bindings);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(label_for(&s, PLAY).as_deref(), Some("J"));
     }
 }

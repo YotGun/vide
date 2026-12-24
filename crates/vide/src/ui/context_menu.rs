@@ -3,7 +3,7 @@ use crate::state::SettingsCategory;
 use std::time::{Duration, Instant};
 
 const CTX_W: f32 = 256.0;
-const CTX_GUTTER: f32 = 6.0;
+const CTX_GUTTER: f32 = 8.0;
 
 pub(super) fn draw(
     ctx: &egui::Context,
@@ -23,6 +23,7 @@ pub(super) fn draw(
 
     let mut hovered = false;
     egui::Area::new(Id::new("osc_popover"))
+        .fade_in(false)
         .fixed_pos(anchor)
         .interactable(interactive)
         .order(Order::Tooltip)
@@ -30,7 +31,7 @@ pub(super) fn draw(
         .show(ctx, |ui| {
             ui.multiply_opacity(a);
             if !interactive {
-                ui.disable();
+                deactivate(ui);
             }
             let frame = egui::Frame::NONE
                 .fill(BG_RAISED)
@@ -38,7 +39,7 @@ pub(super) fn draw(
                 .corner_radius(CornerRadius::same(0))
                 .inner_margin(egui::Margin {
                     left: 8,
-                    right: 2,
+                    right: 0,
                     top: 6,
                     bottom: 6,
                 });
@@ -47,8 +48,7 @@ pub(super) fn draw(
                 ui.set_width(w + CTX_GUTTER);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 let max_h = (screen.height() - 28.0).max(120.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("context_menu_scroll")
+                menu_scroll(ui, "context_menu_scroll", false)
                     .auto_shrink([false, true])
                     .max_height(max_h)
                     .show(ui, |ui| {
@@ -75,7 +75,7 @@ fn draw_items(ui: &mut egui::Ui, s: &mut AppState, w: f32) {
         ui,
         "ctx_play",
         if is_playing { "PAUSE" } else { "PLAY" },
-        &key(s, "Play / pause · hold for 2×"),
+        &key(s, crate::input::PLAY),
         false,
         false,
         w,
@@ -388,7 +388,8 @@ fn ctx_row(
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let ht = ease_out_quad(ui.ctx().animate_bool_with_time(
+    let ht = ease_out_quad(anim_bool(
+        ui.ctx(),
         Id::new(("ctx_row_h", id)),
         resp.hovered() || resp.has_focus(),
         HOVER_ANIM_SECS,
@@ -426,7 +427,7 @@ fn ctx_row(
             rect.right_center() - vec2(10.0, 0.0),
             Align2::RIGHT_CENTER,
             hint,
-            mono(T_LABEL),
+            mono(T_TEXT),
             hint_col,
         )
     };
@@ -438,7 +439,7 @@ fn ctx_row(
     let text_x = rect.min.x + 10.0;
     let max_label_w = (hint_r.left() - 8.0 - text_x).max(1.0);
     let mut job =
-        egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_CONTROL), label_col);
+        egui::text::LayoutJob::simple_singleline(label.to_owned(), mono(T_TEXT), label_col);
     job.wrap.max_width = max_label_w;
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;

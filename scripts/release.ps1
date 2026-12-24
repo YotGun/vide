@@ -1,15 +1,17 @@
-#Requires -Version 7.4
 # Windows counterpart of scripts/release.sh: builds the same vide release packages from a Windows
 # (x64) host, with the same pinned runtime, notices, license files and source archives.
 #
-#   .\scripts\release.ps1                 # windows and linux
-#   .\scripts\release.ps1 windows         # one or more of: windows linux
+#   .\scripts\release.ps1                 # windows
+#   .\scripts\release.ps1 windows linux   # one or more of: windows linux
+#   .\scripts\release.ps1 windows-stage   # only the runnable folder; build.ps1 does this
 #
 # macOS packages need macOS tools (codesign, hdiutil, iconutil, dylibbundler): run release.sh there.
 #
 # Host requirements: rustup (x86_64-pc-windows-msvc) with the Visual Studio C++ build tools and
-# Windows SDK (rc.exe, for vide.exe's icon), git, curl and tar (built into Windows 10+),
-# 7-Zip or NanaZip (7z / 7zz), NSIS (makensis; winget install NSIS.NSIS).
+# Windows SDK (rc.exe, for vide.exe's icon), curl and tar (built into Windows 10+).
+# windows-stage needs nothing else and runs in Windows PowerShell 5.1. On Windows 10, whose tar
+# cannot open .7z, it also needs 7-Zip or NanaZip (7z / 7zz).
+# Packages need PowerShell 7.4+, git, 7-Zip or NanaZip, and NSIS (makensis; winget install NSIS.NSIS).
 # Linux packages additionally need: cargo-zigbuild, zig, rustup target x86_64-unknown-linux-gnu.
 # Windows runtime binaries (libmpv-2.dll, ffmpeg.exe, ffprobe.exe) are downloaded once into
 # target/pkg-cache/ from pinned, checksum-verified builds (WIN_* below).
@@ -24,7 +26,7 @@
 param(
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
     [ValidateSet('macos', 'windows', 'windows-stage', 'linux')]
-    [string[]]$Targets = @('windows', 'linux')
+    [string[]]$Targets = @('windows')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,6 +58,15 @@ function Find-Tool([string[]]$Names, [string[]]$Fallbacks = @()) {
     }
     foreach ($f in $Fallbacks) { if (Test-Path $f) { return $f } }
     return $null
+}
+
+# Git's tar takes C: for a host name, so always use the one that comes with Windows.
+$Tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+
+function Assert-PowerShell7 {
+    if ($PSVersionTable.PSVersion -lt [version]'7.4') {
+        Stop-Release 'packages need PowerShell 7.4 or later (winget install Microsoft.PowerShell, then run this with pwsh)'
+    }
 }
 
 function Get-SevenZip {
@@ -92,6 +103,18 @@ function Get-Pinned([string]$Url, [string]$Out, [string]$Sha256) {
     if (-not (Test-Sha256 $Out $Sha256)) {
         Remove-Item -Force -ErrorAction SilentlyContinue $Out
         Stop-Release "checksum mismatch for $Url"
+    }
+}
+
+# Extract the files matching $Patterns to $Dest without their folders, $Depth levels deep.
+function Expand-Files([string]$Archive, [string]$Dest, [int]$Depth, [string[]]$Patterns) {
+    # A tar that cannot read the archive is no error here.
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $Tar -xf $Archive -C $Dest --strip-components $Depth @Patterns 2>$null
+    if ($LASTEXITCODE) {
+        & (Get-SevenZip) e -y "-o$Dest" $Archive @Patterns | Out-Null
+        if ($LASTEXITCODE) { Stop-Release "could not extract $Archive" }
     }
 }
 
@@ -192,7 +215,7 @@ function Save-Sources([string]$Platform) {
         curl.exe -fsSL -o (Join-Path $out "mpv-winbuild-cmake-$WIN_MPV_RECIPE_COMMIT.tar.gz") "https://github.com/shinchiro/mpv-winbuild-cmake/archive/$WIN_MPV_RECIPE_COMMIT.tar.gz"
         curl.exe -fsSL -o (Join-Path $out "FFmpeg-Builds-$WIN_FFMPEG_RECIPE_COMMIT.tar.gz") "https://github.com/FFmpeg-Builds/FFmpeg-Builds/archive/$WIN_FFMPEG_RECIPE_COMMIT.tar.gz"
     }
-    tar -C $Stage -cf (Join-Path $Dist "vide-$Version-$Platform-third-party-sources.tar") "sources-$Platform"
+    & $Tar -C $Stage -cf (Join-Path $Dist "vide-$Version-$Platform-third-party-sources.tar") "sources-$Platform"
 }
 
 # ---------------------------------------------------------------- macOS
@@ -242,13 +265,13 @@ function Get-WindowsRuntime {
     # overrides or stale DLLs left in a cache by an interrupted extraction.
     $rt = Join-Path $Stage 'windows/vide'
     New-Item -ItemType Directory -Force $rt | Out-Null
-    $7z = Get-SevenZip
     Get-Pinned $WIN_VULKAN_URL "$Cache/vulkan.zip" $WIN_VULKAN_SHA256
-    & $7z e -y "-o$rt" "$Cache/vulkan.zip" '*/x64/vulkan-1.dll' '*/VulkanRT-License.txt' | Out-Null
+    Expand-Files "$Cache/vulkan.zip" $rt 2 '*/x64/vulkan-1.dll'
+    Expand-Files "$Cache/vulkan.zip" $rt 1 '*/VulkanRT-License.txt'
     Get-Pinned $WIN_MPV_URL "$Cache/mpv-dev.7z" $WIN_MPV_SHA256
     Get-Pinned $WIN_FFMPEG_URL "$Cache/ffmpeg-win64.zip" $WIN_FFMPEG_SHA256
-    & $7z e -y "-o$rt" "$Cache/mpv-dev.7z" libmpv-2.dll | Out-Null
-    & $7z e -y "-o$rt" "$Cache/ffmpeg-win64.zip" '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe' '*/bin/*.dll' | Out-Null
+    Expand-Files "$Cache/mpv-dev.7z" $rt 0 'libmpv-2.dll'
+    Expand-Files "$Cache/ffmpeg-win64.zip" $rt 2 '*/bin/ffmpeg.exe', '*/bin/ffprobe.exe', '*/bin/*.dll'
     foreach ($tool in 'ffmpeg', 'ffprobe') {
         $banner = (& "$rt/$tool.exe" -version)[0]
         if ($banner -notlike "$tool version *-g$WIN_FFMPEG_COMMIT-*") {
@@ -274,7 +297,9 @@ function Test-WindowsBundle([string]$Dir) {
 }
 
 function New-WindowsStage {
-    Get-SevenZip | Out-Null
+    if (-not (Find-Tool @('cargo'))) {
+        Stop-Release 'cargo not found (winget install Rustlang.Rustup, then open a new terminal)'
+    }
 
     # release.sh cross-builds x86_64-pc-windows-gnu, which needs no Visual C++ runtime. The native
     # equivalent is MSVC with the C runtime linked statically (+crt-static), so vide.exe still
@@ -285,8 +310,16 @@ function New-WindowsStage {
     $oldFlags = $env:RUSTFLAGS
     try {
         $env:RUSTFLAGS = (@($oldFlags, '-C target-feature=+crt-static') | Where-Object { $_ }) -join ' '
+        $PSNativeCommandUseErrorActionPreference = $false
         cargo build --release --locked -p vide --target $target
-    } finally { $env:RUSTFLAGS = $oldFlags }
+        if ($LASTEXITCODE) {
+            Stop-Release ("the build failed. If link.exe or rc.exe is missing, install the Visual Studio C++ " +
+                "Build Tools with 'Desktop development with C++'; if the target is, run: rustup target add $target")
+        }
+    } finally {
+        $PSNativeCommandUseErrorActionPreference = $true
+        $env:RUSTFLAGS = $oldFlags
+    }
     $exe = "target/$target/release/vide.exe"
 
     # crates/vide/build.rs embeds the icon and version info; without it vide.exe gets the generic
@@ -308,6 +341,7 @@ function New-WindowsStage {
 }
 
 function Build-Windows {
+    Assert-PowerShell7
     $makensis = Find-Tool @('makensis') @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")
     if (-not $makensis) { Stop-Release 'makensis not found (winget install NSIS.NSIS)' }
     New-WindowsStage
@@ -364,6 +398,7 @@ function Get-TreeEntries([string]$Dir, [string]$Prefix, [string[]]$Executables =
 }
 
 function Build-Linux {
+    Assert-PowerShell7
     if (-not (Find-Tool @('cargo-zigbuild'))) { Stop-Release 'cargo-zigbuild not found (cargo install cargo-zigbuild)' }
     if (-not (Find-Tool @('zig'))) { Stop-Release 'zig not found (winget install zig.zig)' }
     if ((rustup target list --installed) -notcontains 'x86_64-unknown-linux-gnu') {
@@ -472,5 +507,6 @@ foreach ($t in $Targets) {
         'linux' { Build-Linux }
     }
 }
+if (-not ($Targets -ne 'windows-stage')) { exit 0 }
 Write-Log "Packages in ${Dist}:"
 Get-ChildItem $Dist -File | Where-Object Name -Match 'vide' | Format-Table Name, @{ n = 'Size'; e = { '{0:N1} MB' -f ($_.Length / 1MB) } } -AutoSize

@@ -13,7 +13,6 @@ use media_core::{FileFingerprint, FrameIndex};
 use media_library::{AppSettings, MediaLibrary, SavedPlaybackPosition, SavedWindowPlacement};
 
 enum Job {
-    Cuts(PathBuf, FileFingerprint, media_library::Cuts),
     Peaks(PathBuf, FileFingerprint, Vec<u8>),
     Recent(PathBuf),
     ClearRecent,
@@ -66,7 +65,6 @@ impl Persist {
                         continue;
                     };
                     let res = match job {
-                        Job::Cuts(p, fp, cuts) => lib.save_clip_state(&p, fp, Some(&cuts), None),
                         Job::Peaks(p, fp, data) => lib.save_clip_state(&p, fp, None, Some(&data)),
                         Job::Recent(p) => lib.record_recent(&p),
                         Job::ClearRecent => lib.clear_recent_files(),
@@ -99,9 +97,6 @@ impl Persist {
         let _ = self.tx.send(job);
     }
 
-    pub fn save_cuts(&self, path: PathBuf, fp: FileFingerprint, cuts: media_library::Cuts) {
-        self.send(Job::Cuts(path, fp, cuts))
-    }
     pub fn save_waveform(&self, path: PathBuf, fp: FileFingerprint, data: Vec<u8>) {
         self.send(Job::Peaks(path, fp, data))
     }

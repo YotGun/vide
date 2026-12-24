@@ -17,6 +17,7 @@ pub(super) fn draw(
 
     // Darkened modal backdrop matching Settings and Export Clip.
     egui::Area::new(Id::new("diagnostics_backdrop"))
+        .fade_in(false)
         .fixed_pos(screen.min)
         .movable(false)
         .interactable(interactive)
@@ -36,12 +37,11 @@ pub(super) fn draw(
     let width = 640.0_f32.min(screen.width() - 32.0).max(280.0);
     let height = 492.0_f32.min(screen.height() - 40.0).max(180.0);
     let slide = (1.0 - alpha) * 8.0;
-    let rect = Rect::from_center_size(
-        screen.center() + vec2(0.0, -4.0 + slide),
-        vec2(width, height),
-    );
+    let rect = centered_panel(screen.center() - vec2(0.0, 4.0), vec2(width, height))
+        .translate(vec2(0.0, slide));
 
     let modal = egui::Area::new(Id::new("osc_popover"))
+        .fade_in(false)
         .fixed_pos(rect.min)
         .constrain(false)
         .interactable(interactive)
@@ -49,7 +49,7 @@ pub(super) fn draw(
         .show(ctx, |ui| {
             ui.multiply_opacity(alpha);
             if !interactive {
-                ui.disable();
+                deactivate(ui);
             }
             ui.set_min_size(rect.size());
             ui.set_max_size(rect.size());
@@ -69,10 +69,10 @@ pub(super) fn draw(
             let copy = close.translate(vec2(-70., 0.));
             let head_text_max_w = (copy.left() - 12.0 - left).max(60.0);
             let eyebrow_g =
-                p.layout_no_wrap("VIDE  /  INSPECT".to_owned(), mono(T_LABEL), INK_FAINT);
+                p.layout_no_wrap("VIDE  /  INSPECT".to_owned(), mono(T_TEXT), INK_FAINT);
             let mut title_job = egui::text::LayoutJob::simple_singleline(
                 "MEDIA INFO & DIAGNOSTICS".to_owned(),
-                mono(T_SHEET_TITLE),
+                mono(T_TITLE),
                 INK_STRONG,
             );
             title_job.wrap.max_width = head_text_max_w;
@@ -177,13 +177,13 @@ pub(super) fn draw(
                     for (label, value) in section.rows {
                         let text = ui.painter().layout(
                             value.to_uppercase(),
-                            mono(T_CONTROL),
+                            mono(T_TEXT),
                             INK_STRONG,
                             (w - col).max(40.),
                         );
                         let lbl = ui.painter().layout(
                             label.to_uppercase(),
-                            mono(T_LABEL),
+                            mono(T_TEXT),
                             INK_MUTED,
                             (col - 10.).max(40.),
                         );
@@ -210,7 +210,7 @@ pub(super) fn draw(
             ctx.data_mut(|d| d.insert_temp(id.with("limit"), limit));
             let scroll_hint = "↑ ↓  SCROLL";
             let scroll_hint_w = p
-                .layout_no_wrap(scroll_hint.to_owned(), mono(T_LABEL), INK_FAINT)
+                .layout_no_wrap(scroll_hint.to_owned(), mono(T_TEXT), INK_FAINT)
                 .size()
                 .x;
             if limit > 0. && copy.left() - 12.0 - scroll_hint_w > title_right + 14.0 {
@@ -218,7 +218,7 @@ pub(super) fn draw(
                     pos2(copy.left() - 12.0, head.center().y),
                     Align2::RIGHT_CENTER,
                     scroll_hint,
-                    mono(T_LABEL),
+                    mono(T_TEXT),
                     INK_FAINT,
                 );
             }

@@ -32,7 +32,7 @@ pub(super) fn draw_drag_hover(ctx: &egui::Context, state: &AppState, screen: Rec
     let card_w = (screen.width() - 48.0).clamp(180.0, 276.0);
     let card_h = 68.0;
     let slide = (1.0 - a) * 6.0;
-    let card = Rect::from_center_size(screen.center() + vec2(0.0, slide), vec2(card_w, card_h));
+    let card = centered_panel(screen.center(), vec2(card_w, card_h)).translate(vec2(0.0, slide));
     painter.rect_filled(card, 0.0, with_alpha(BG_RAISED, a));
     painter.rect_stroke(
         card,
@@ -41,9 +41,8 @@ pub(super) fn draw_drag_hover(ctx: &egui::Context, state: &AppState, screen: Rec
         StrokeKind::Inside,
     );
     let eyebrow_g =
-        painter.layout_no_wrap(eyebrow.to_owned(), mono(T_MICRO), with_alpha(INK_FAINT, a));
-    let title_g =
-        painter.layout_no_wrap(title.to_owned(), mono(T_CONTROL), with_alpha(INK_STRONG, a));
+        painter.layout_no_wrap(eyebrow.to_owned(), mono(T_TEXT), with_alpha(INK_FAINT, a));
+    let title_g = painter.layout_no_wrap(title.to_owned(), mono(T_TEXT), with_alpha(INK_STRONG, a));
     let gap = 6.0;
     let stack_h = eyebrow_g.size().y + gap + title_g.size().y;
     let top_y = card.center().y - stack_h * 0.5;

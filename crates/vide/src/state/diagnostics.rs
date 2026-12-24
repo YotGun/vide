@@ -231,12 +231,14 @@ impl AppState {
             sys.row("Playback", b.api_version());
         }
         if snap.video_width > 0 {
+            let size = format!("{} × {}", snap.video_width, snap.video_height);
             sys.row(
                 "Video",
-                format!(
-                    "{}  /  {} × {}",
-                    snap.video_codec, snap.video_width, snap.video_height
-                ),
+                if snap.video_codec.trim().is_empty() {
+                    size
+                } else {
+                    format!("{}  /  {size}", snap.video_codec)
+                },
             );
             sys.row(
                 "Decoder",
@@ -353,5 +355,11 @@ mod tests {
         assert!(text.contains("Title: Commentary"));
         assert!(text.contains("Title: Alternate"));
         assert!(!text.contains("private"));
+        // The codec isn't always known.
+        state.snapshot.video_width = 1920;
+        state.snapshot.video_height = 1080;
+        state.snapshot.video_codec = String::new();
+        let text = state.build_diagnostics_text();
+        assert!(text.contains("Video: 1920 × 1080"), "{text}");
     }
 }
