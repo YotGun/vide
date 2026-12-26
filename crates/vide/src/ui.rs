@@ -4967,6 +4967,7 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
                 ui.add_space(14.0);
                 if artcraft_mono_toggle_row(
                     ui,
+                    "gif_loop",
                     "LOOP FOREVER",
                     sheet_w,
                     &mut state.export_gif.loop_forever,
@@ -4976,6 +4977,8 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
             }
         }
     }
+
+    forms::fast_notice(ui, state, "sheet", sheet_w, sheet_fast(state));
 
     if plan_dirty {
         state.sheet_error = None;
@@ -5087,6 +5090,12 @@ fn export_form(ui: &mut egui::Ui, state: &mut AppState, sheet_w: f32) {
     }
 }
 
+/// Whether the export sheet shows a Custom export with its Fast switch on.
+fn sheet_fast(state: &AppState) -> bool {
+    ffmpeg_worker::FAST_EXPORTS
+        && matches!(state.export_requested_mode, RequestedExportMode::Custom(c) if c.fast)
+}
+
 /// The export sheet's error line: how far it is open, what it says and its full height.
 fn sheet_error(ctx: &egui::Context, state: &AppState) -> (f32, String, f32) {
     let err = state.sheet_error.as_ref().map(|e| e.to_uppercase());
@@ -5164,6 +5173,7 @@ fn draw_export_sheet(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
         + 12.0
         + 10.0
         + H_CTA
+        + forms::fast_notice_height(ctx, state, "sheet", sheet_w, sheet_fast(state))
         + err_h;
     let scroll_max_h = (max_h - H_CTA - S_LG - progress_h).max(20.0);
     let outer_w = sheet_w + S_XL * 2.0 + 2.0;
@@ -5528,6 +5538,26 @@ fn draw_toast(ctx: &egui::Context, state: &mut AppState, screen: Rect) {
 // ============================================================================
 // Reusable Swiss-Editorial ArtCraft Controls
 // ============================================================================
+
+fn notice_height(ctx: &egui::Context, w: f32, text: &str) -> f32 {
+    let wrap = (w - 24.0).max(80.0);
+    let galley = ctx.fonts(|f| f.layout(text.to_owned(), mono(T_TEXT), INK_MUTED, wrap));
+    galley.size().y + 14.0
+}
+
+/// A boxed note on what a switch entails, which turns red as `t` goes to 1.
+fn draw_notice(ui: &mut egui::Ui, w: f32, text: &str, t: f32) {
+    let fg = lerp_color(INK_MUTED, Color32::from_rgb(245, 178, 178), t);
+    let border = lerp_color(LINE_SOLID, DANGER_RED, t);
+    let galley = ui
+        .painter()
+        .layout(text.to_owned(), mono(T_TEXT), fg, (w - 24.0).max(80.0));
+    let (r, _) = ui.allocate_exact_size(vec2(w, galley.size().y + 14.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, BG_SUNKEN);
+    p.rect_stroke(r, 0.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    p.galley(r.min + vec2(12.0, 7.0), galley, fg);
+}
 
 fn draw_hairline(ui: &mut egui::Ui, width: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
@@ -6083,6 +6113,7 @@ pub(super) fn artcraft_toggle_row(
 /// Compact uppercase monospace toggle row (24px tall) using the Option 2 0px sliding switch.
 fn artcraft_mono_toggle_row(
     ui: &mut egui::Ui,
+    id_salt: &str,
     label: &str,
     total_w: f32,
     value: &mut bool,
@@ -6097,7 +6128,7 @@ fn artcraft_mono_toggle_row(
         vec2(switch_w, H_TOGGLE),
     );
     let resp = ui
-        .interact(row_rect, Id::new(("mono_toggle", label)), Sense::click())
+        .interact(row_rect, Id::new(("mono_toggle", id_salt)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     if resp.gained_focus() && !resp.is_pointer_button_down_on() {
         resp.scroll_to_me(None);
@@ -6113,7 +6144,7 @@ fn artcraft_mono_toggle_row(
     let focused = ui.memory(|m| m.has_focus(resp.id));
     let ht = ease_out_quad(anim_bool(
         ui.ctx(),
-        Id::new(("mono_toggle_h", label)),
+        Id::new(("mono_toggle_h", id_salt)),
         resp.hovered() || focused,
         HOVER_ANIM_SECS,
     ));
@@ -6125,7 +6156,7 @@ fn artcraft_mono_toggle_row(
         mono(T_TEXT),
         lerp_color(INK_PRIMARY, INK_STRONG, ht),
     );
-    paint_sliding_switch(ui.ctx(), p, label, toggle_rect, *value, ht, focused);
+    paint_sliding_switch(ui.ctx(), p, id_salt, toggle_rect, *value, ht, focused);
     changed
 }
 
@@ -7894,6 +7925,93 @@ pub(crate) mod landing_tests {
                 .unwrap()
                 .enabled()
         );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn fast_switch_opens_its_note_and_says_when_there_is_no_card() {
+        fn texts(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => out.push_str(t.galley.text()),
+                egui::Shape::Vec(all) => all.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        apply_artcraft_theme(&ctx);
+        let mut s = trim_test_state();
+        s.available_hw_encoders = vec!["h264_amf".into()];
+        s.set_marks((5, 50));
+        s.export_requested_mode = RequestedExportMode::Custom(s.custom);
+        s.open_save_sheet();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 640.));
+        let mut time = 0.;
+        let mut run = |s: &mut AppState, events| {
+            time += 0.05;
+            s.update_fades(0.1, false, false, false);
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_ui(ctx, s);
+                },
+            );
+            let mut all = String::new();
+            out.shapes.iter().for_each(|c| texts(&c.shape, &mut all));
+            all
+        };
+        let sheet = || {
+            ctx.memory(|m| m.area_rect(Id::new("export_sheet_modal")))
+                .unwrap()
+        };
+        let mut seen = String::new();
+        for _ in 0..8 {
+            seen = run(&mut s, vec![]);
+        }
+        assert!(seen.contains("FAST GPU ENCODING") && !seen.contains("NOTE:"));
+        let closed = sheet();
+        let toggle = |s: &mut AppState, run: &mut dyn FnMut(&mut AppState, _) -> String| {
+            let id = Id::new(("mono_toggle", "sheet-fast"));
+            let pos = ctx.read_response(id).unwrap().rect.center();
+            for pressed in [true, false] {
+                let click = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                run(s, vec![egui::Event::PointerMoved(pos), click]);
+            }
+            (0..8).map(|_| run(s, vec![])).last().unwrap()
+        };
+        let seen = toggle(&mut s, &mut run);
+        assert!(s.custom.fast);
+        assert_eq!(
+            s.export_requested_mode,
+            RequestedExportMode::Custom(s.custom)
+        );
+        let encoder = |s: &AppState| s.cached_plan.as_ref().unwrap().video_encoder.clone();
+        assert_eq!(encoder(&s).as_deref(), Some("h264_amf"));
+        assert!(seen.contains("MAY BE LARGER"), "{seen}");
+        assert!(sheet().height() > closed.height() + 30.);
+        assert!(screen.contains_rect(sheet()));
+        // The sheet's own switch outranks the general preference.
+        s.settings.quality_first_encoding = true;
+        s.recompute_export_plan();
+        assert_eq!(encoder(&s).as_deref(), Some("h264_amf"));
+
+        s.available_hw_encoders = vec!["h264_mf".into()];
+        s.recompute_export_plan();
+        assert_eq!(encoder(&s).as_deref(), Some("libx264"));
+        assert!(run(&mut s, vec![]).contains("NO GRAPHICS CARD ENCODER"));
+
+        let seen = toggle(&mut s, &mut run);
+        assert!(!s.custom.fast && !seen.contains("NOTE:"));
+        assert_eq!(sheet(), closed);
     }
 
     #[test]

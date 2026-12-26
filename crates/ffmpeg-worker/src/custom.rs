@@ -1,5 +1,6 @@
 //! Custom always decodes the selected interval. The FPS selector can discard
 //! frames, never synthesize them. All attempts use the same range and filters.
+use crate::encoders::{custom_encoder, is_hardware_encoder};
 use crate::executor::{
     ExportError, ExportProgress, ExportResult, decodes_on_gpu, publish_export,
     spawn_ffmpeg_with_progress, staging_dir, with_software_retry,
@@ -52,22 +53,22 @@ fn output_times<'a>(plan: &'a ExportPlan, index: &'a FrameIndex) -> impl Iterato
     })
 }
 
-/// Joined parts are timed in whole microseconds, so a frame can sit a hair before its bucket.
-fn bucket_eps(plan: &ExportPlan) -> f64 {
-    if plan.spans.is_empty() {
-        0.00001
-    } else {
-        0.001
-    }
-}
+/// Frames are timed in whole microseconds, so one can sit a hair before its bucket.
+const BUCKET_EPS: f64 = 0.001;
 
-pub(crate) fn configure(plan: &mut ExportPlan, s: CustomSettings, index: &FrameIndex) {
+/// `hardware` is the graphics card's encoder for a Fast export, if there is one.
+pub(crate) fn configure(
+    plan: &mut ExportPlan,
+    s: CustomSettings,
+    index: &FrameIndex,
+    hardware: Option<&str>,
+) {
     let rate = reduced_rate(plan, s);
     if let Some(fps) = rate {
         let mut last = -1.;
         plan.expected_frame_count = output_times(plan, index)
             .filter(|t| {
-                let bucket = (t * fps as f64 + bucket_eps(plan)).floor();
+                let bucket = (t * fps as f64 + BUCKET_EPS).floor();
                 let keep = bucket > last;
                 last = bucket;
                 keep
@@ -82,11 +83,11 @@ pub(crate) fn configure(plan: &mut ExportPlan, s: CustomSettings, index: &FrameI
         .unwrap_or((0, 0));
     let seconds = plan.expected_duration_us as f64 / 1e6;
     let audio = plan.streams.iter().any(|a| a.kind == "audio");
-    let (crf, bpp) = match s.preset {
-        Preset::High => (17, 0.17),
-        Preset::Medium => (23, 0.09),
-        Preset::Low => (30, 0.04),
-        Preset::Target => (20, 0.11),
+    let bpp = match s.preset {
+        Preset::High => 0.17,
+        Preset::Medium => 0.09,
+        Preset::Low => 0.04,
+        Preset::Target => 0.11,
     };
     plan.estimated_size_bytes = s.limit().unwrap_or_else(|| {
         let video = w as f64 * h as f64 * bpp * plan.expected_frame_count as f64;
@@ -98,24 +99,63 @@ pub(crate) fn configure(plan: &mut ExportPlan, s: CustomSettings, index: &FrameI
         ((video + sound) * 1.03 / 8.0) as u64 + 2048
     });
     plan.ui_label = format!("RE-ENCODE / MP4 / {w}×{h}");
-    plan.video_encoder = Some("libx264".into());
     plan.container = "mp4".into();
-    plan.encoder_args = vec!["-crf".into(), crf.to_string()];
+    set_encoder(plan, s, hardware);
+}
+
+fn set_encoder(plan: &mut ExportPlan, s: CustomSettings, hardware: Option<&str>) {
+    let (encoder, args) = custom_encoder(hardware, s.preset);
     for stream in &mut plan.streams {
         stream.action = StreamAction::Reencode {
             encoder: if stream.kind == "video" {
-                "libx264"
+                encoder.clone()
             } else {
                 stream.map_spec = "0:a:0?".into();
-                "aac"
-            }
-            .into(),
+                "aac".into()
+            },
         };
     }
+    plan.video_encoder = Some(encoder);
+    plan.encoder_args = args;
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    input: &Path,
+    dest: &Path,
+    plan: &ExportPlan,
+    index: &FrameIndex,
+    s: CustomSettings,
+    tx: Option<&Sender<ExportProgress>>,
+    cancel: &AtomicBool,
+) -> Result<ExportResult, ExportError> {
+    let err = match run_with(ffmpeg, ffprobe, input, dest, plan, index, s, tx, cancel) {
+        Err(
+            e @ (ExportError::FfmpegFailed { .. }
+            | ExportError::VerificationFailed(_)
+            | ExportError::TargetTooSmall),
+        ) if !cancel.load(Ordering::Acquire) => e,
+        done => return done,
+    };
+    let failed = plan.video_encoder.as_deref().unwrap_or_default();
+    if !is_hardware_encoder(failed) {
+        return Err(err);
+    }
+    tracing::warn!("encoder {failed} failed ({err}); retrying with libx264");
+    let mut software = plan.clone();
+    set_encoder(&mut software, s, None);
+    let mut done = run_with(
+        ffmpeg, ffprobe, input, dest, &software, index, s, tx, cancel,
+    )?;
+    done.fallback_note = Some(format!("Encoder {failed} failed; used libx264"));
+    Ok(done)
+}
+
+/// Export with the plan's encoder.
+#[allow(clippy::too_many_arguments)]
+fn run_with(
     ffmpeg: &Path,
     ffprobe: &Path,
     input: &Path,
@@ -179,7 +219,7 @@ fn encode(
             .enumerate()
             .last()
             .unwrap_or_default();
-        let eps = bucket_eps(plan);
+        let eps = BUCKET_EPS;
         let bucket = (last * fps as f64 + eps).floor() as i64;
         // Keep IN and, when there is a second output sample, make the final
         // bucket show OUT. Never extend the selection to fill an empty bucket.
@@ -227,9 +267,7 @@ fn encode(
             "-enc_time_base",
             "1:1000000",
             "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
+            plan.video_encoder.as_deref().unwrap_or("libx264"),
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -237,6 +275,7 @@ fn encode(
         ]
         .map(OsString::from),
     );
+    base.extend(plan.encoder_args.iter().map(OsString::from));
     if let Some(end) = plan.spans.last() {
         // Joining loses the frame rate, and FFmpeg 5 then gives frames no length. The MP4 ends
         // too early for its last frame to show.
@@ -275,8 +314,6 @@ fn encode(
                 "-bufsize".into(),
                 (rate * 4).to_string().into(),
             ] as [OsString; 6]);
-        } else {
-            args.extend(plan.encoder_args.iter().map(OsString::from));
         }
         args.push(tmp.clone().into_os_string());
         spawn_ffmpeg_with_progress(

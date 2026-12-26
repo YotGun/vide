@@ -421,6 +421,7 @@ const fn custom(preset: Preset, fps: u32) -> RequestedExportMode {
         fps,
         resolution: 0,
         target_kb: 700,
+        fast: false,
     })
 }
 

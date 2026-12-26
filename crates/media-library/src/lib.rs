@@ -751,6 +751,15 @@ mod tests {
     }
 
     #[test]
+    fn quick_export_saved_before_the_fast_switch_still_loads() {
+        let old = r#"{"configured":true,"beside_source":false,"folder":"clips","pattern":"{name}",
+            "custom":true,"quality":{"preset":"Target","fps":30,"resolution":720,"target_kb":8000}}"#;
+        let q: QuickExport = serde_json::from_str(old).unwrap();
+        assert!(q.configured && q.custom && !q.quality.fast);
+        assert_eq!((q.quality.target_kb, q.quality.fps), (8000, 30));
+    }
+
+    #[test]
     fn frame_index_cache_round_trips_and_reads_legacy_json() {
         let lib = MediaLibrary::open_in_memory().unwrap();
         let path = Path::new("/nonexistent/clip.ts");

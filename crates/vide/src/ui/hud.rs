@@ -499,10 +499,12 @@ pub(super) fn metadata(ui: &mut egui::Ui, s: &mut AppState, r: Rect, a: f32) -> 
 fn quick_export_summary(s: &AppState) -> String {
     let q = &s.settings.quick;
     let mode = if q.custom {
-        match q.quality.preset {
+        let mode = match q.quality.preset {
             media_core::Preset::Target => format!("{} MB MP4", q.quality.target_kb as f64 / 1000.),
             p => format!("{p:?} MP4").to_uppercase(),
-        }
+        };
+        let fast = if q.quality.fast { ", FAST GPU" } else { "" };
+        mode + fast
     } else {
         "NATIVE".into()
     };

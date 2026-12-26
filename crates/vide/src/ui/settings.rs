@@ -1463,17 +1463,8 @@ fn draw_edit_list_notice(ui: &mut egui::Ui, w: f32, active: bool) {
         active,
         0.135,
     ));
-    let fg = lerp_color(INK_MUTED, Color32::from_rgb(245, 178, 178), t);
-    let border = lerp_color(LINE_SOLID, DANGER_RED, t);
     let text = "NOTE: EDIT LISTS DO NOT DELETE HIDDEN FOOTAGE. SOME PLAYERS OR EDITORS MAY STILL EXPOSE FRAMES OUTSIDE YOUR SELECTION.";
-    let galley = ui
-        .painter()
-        .layout(text.to_owned(), mono(T_TEXT), fg, (w - 24.0).max(80.0));
-    let (r, _) = ui.allocate_exact_size(vec2(w, galley.size().y + 14.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(r, 0.0, BG_SUNKEN);
-    p.rect_stroke(r, 0.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-    p.galley(r.min + vec2(12.0, 7.0), galley, fg);
+    draw_notice(ui, w, text, t);
 }
 
 fn draw_encoder_status(ui: &mut egui::Ui, s: &mut AppState, w: f32) {

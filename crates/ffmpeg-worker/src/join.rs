@@ -4,7 +4,7 @@
 //! into intermediates that are then joined without touching them again. Audio can't be copied
 //! across a cut without a gap or a click, so every part is decoded to exactly its own length,
 //! faded for 5 ms at each join, and encoded once for the whole clip.
-use crate::encoders::{is_hardware_encoder, pick_encoder};
+use crate::encoders::{fast_encoder, is_hardware_encoder, pick_encoder};
 use crate::executor::{
     ExportError, ExportProgress, ExportResult, execute_export, execute_export_spans,
     format_us_seconds, input_seek_arg, keyframe_seek_point, render_segment, report,
@@ -180,7 +180,11 @@ pub fn plan_export_spans(
     plan.in_process = parts.iter().all(|p| p.in_process);
     let n = spans.len();
     if let RequestedExportMode::Custom(settings) = options.requested_mode {
-        crate::custom::configure(&mut plan, settings, index);
+        let hardware = settings
+            .fast
+            .then(|| fast_encoder(encoders, available_hw))
+            .flatten();
+        crate::custom::configure(&mut plan, settings, index, hardware);
         return plan;
     }
     if options.requested_mode == RequestedExportMode::Gif {

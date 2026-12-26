@@ -567,7 +567,7 @@ impl AppState {
             &opts,
             &self.capabilities,
             &self.encoders,
-            self.export_hw_encoders(),
+            self.export_hw_encoders(opts.requested_mode),
         );
         (plan.mode == media_core::ExportMode::Copy).then_some((marks, da, db))
     }

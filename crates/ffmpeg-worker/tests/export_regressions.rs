@@ -730,6 +730,7 @@ fn custom_presets_enforce_budget_and_inclusive_bounds() {
             fps,
             resolution: if n == 2 { 120 } else { 720 },
             target_kb: 220,
+            fast: false,
         };
         let opts = ExportOptions {
             requested_mode: RequestedExportMode::Custom(s),
@@ -773,6 +774,144 @@ fn custom_presets_enforce_budget_and_inclusive_bounds() {
     }
 }
 
+/// Every preset on this machine's graphics card, and on one that isn't there.
+#[test]
+fn fast_custom_exports_hold_the_same_frames_and_fall_back_to_software() {
+    use media_core::{CustomSettings, Preset};
+    let env = Env::new("custom_fast");
+    let src = env.h264_fixture("clip.mp4", &["-s", "1280x720"]);
+    let (probe, index) = env.analyse(&src);
+    let encoders = EncoderProfileTable::default();
+    let found = ffmpeg_worker::detect_hardware_encoders(&env.ffmpeg, &encoders);
+    let missing = ["h264_nvenc", "h264_qsv", "h264_amf"]
+        .into_iter()
+        .find(|e| !found.iter().any(|f| f.starts_with(e)))
+        .unwrap();
+    let mut runs = vec![(vec![missing.to_string()], true, Preset::Medium, 0)];
+    if ffmpeg_worker::fast_encoder(&encoders, &found).is_some() {
+        for preset in [Preset::High, Preset::Medium, Preset::Low, Preset::Target] {
+            runs.push((found.clone(), false, preset, 0));
+        }
+        runs.push((found.clone(), false, Preset::Target, 15));
+    } else {
+        eprintln!("no graphics card encoder here");
+    }
+    let (start, end) = (9, 128);
+    let selection = TrimSelection {
+        source_path: src.clone(),
+        fingerprint: FileFingerprint::from_path(&src).unwrap(),
+        in_frame: FrameRef {
+            index: start,
+            ts: index.timestamp(start).unwrap(),
+        },
+        out_frame: FrameRef {
+            index: end,
+            ts: index.timestamp(end).unwrap(),
+        },
+        out_exclusive: index.exclusive_end(end).unwrap(),
+    };
+    for (n, (hardware, falls_back, preset, fps)) in runs.into_iter().enumerate() {
+        let settings = CustomSettings {
+            preset,
+            fps,
+            resolution: 0,
+            target_kb: 1000,
+            fast: true,
+        };
+        let opts = ExportOptions {
+            requested_mode: RequestedExportMode::Custom(settings),
+            gif: Default::default(),
+            output_path: env.dir.join(format!("fast-{n}.mp4")),
+            edit_list: false,
+            hardware_decode: true,
+        };
+        let done = execute_export(
+            &env.ffmpeg,
+            &env.ffprobe,
+            &selection,
+            &index,
+            Some(&probe),
+            &opts,
+            &Default::default(),
+            &encoders,
+            &hardware,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            done.fallback_note.is_some(),
+            falls_back,
+            "{preset:?}: {:?}",
+            done.fallback_note
+        );
+        let bytes = done.output_path.metadata().unwrap().len();
+        eprintln!("{preset:?} at {fps} fps: {bytes} bytes");
+        if let Some(limit) = settings.limit() {
+            assert!(bytes <= limit && bytes > limit / 3, "{bytes} of {limit}");
+        }
+        let (info, frames) = env.analyse(&done.output_path);
+        assert_eq!(info.video.unwrap().codec_name, "h264");
+        assert_eq!(info.audio_streams.len(), 1);
+        let all = end - start + 1;
+        assert_eq!(frames.len(), if fps == 0 { all } else { all / 2 });
+    }
+}
+
+/// A third of a second is no whole number of microseconds, which put some frames in the bucket
+/// before theirs: two at one time, then a gap.
+#[test]
+fn halving_the_rate_leaves_frames_evenly_spaced() {
+    let env = Env::new("custom_halved");
+    let src = env.h264_fixture("clip.mp4", &["-r", "60"]);
+    let (probe, index) = env.analyse(&src);
+    let (start, end) = (7, 246);
+    let selection = TrimSelection {
+        source_path: src.clone(),
+        fingerprint: FileFingerprint::from_path(&src).unwrap(),
+        in_frame: FrameRef {
+            index: start,
+            ts: index.timestamp(start).unwrap(),
+        },
+        out_frame: FrameRef {
+            index: end,
+            ts: index.timestamp(end).unwrap(),
+        },
+        out_exclusive: index.exclusive_end(end).unwrap(),
+    };
+    let opts = ExportOptions {
+        requested_mode: RequestedExportMode::Custom(media_core::CustomSettings {
+            fps: 30,
+            ..Default::default()
+        }),
+        gif: Default::default(),
+        output_path: env.dir.join("halved.mp4"),
+        edit_list: false,
+        hardware_decode: true,
+    };
+    let done = execute_export(
+        &env.ffmpeg,
+        &env.ffprobe,
+        &selection,
+        &index,
+        Some(&probe),
+        &opts,
+        &Default::default(),
+        &Default::default(),
+        &[],
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let (_, frames) = env.analyse(&done.output_path);
+    assert_eq!(frames.len(), 120);
+    for i in 1..frames.len() {
+        let us = |i| frames.timestamp(i).unwrap().to_micros();
+        let gap = us(i) - us(i - 1);
+        assert!((gap - 33_333).abs() < 200, "frame {i}: {gap} us");
+    }
+}
+
 #[test]
 fn custom_variable_rate_preserves_samples_and_rejects_impossible_limit() {
     use media_core::{CustomSettings, Preset};
@@ -808,6 +947,7 @@ fn custom_variable_rate_preserves_samples_and_rejects_impossible_limit() {
             fps,
             resolution: 0,
             target_kb: kb,
+            fast: false,
         };
         let opts = ExportOptions {
             requested_mode: RequestedExportMode::Custom(settings),

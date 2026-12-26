@@ -1,4 +1,4 @@
-use crate::encoders::pick_encoder;
+use crate::encoders::{fast_encoder, pick_encoder};
 use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportMode, ExportOptions, ExportPlan,
     ExportSegment, FrameIndex, MediaProbeInfo, NATIVE_AUDIO_BITRATE, NATIVE_REENCODE_SIZE_FACTOR,
@@ -532,7 +532,11 @@ fn plan_export_inner(
 
     if let RequestedExportMode::Custom(settings) = options.requested_mode {
         let mut plan = build_full("CUSTOM");
-        crate::custom::configure(&mut plan, settings, index);
+        let hardware = settings
+            .fast
+            .then(|| fast_encoder(encoders, available_hw))
+            .flatten();
+        crate::custom::configure(&mut plan, settings, index, hardware);
         return plan;
     }
 

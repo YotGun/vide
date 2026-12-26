@@ -1,5 +1,9 @@
 use super::*;
+use ffmpeg_worker::FAST_EXPORTS;
 use media_core::{CustomSettings, MediaProbeInfo, Preset};
+
+/// Height of the Native and Custom panels of Quick Export.
+const QUICK_PANEL_H: f32 = if FAST_EXPORTS { 152. } else { 124. };
 
 pub(super) fn caption(ui: &mut egui::Ui, text: &str, color: Color32) {
     // egui's truncated Label adds its own tooltip. Paint a single line ourselves
@@ -108,6 +112,48 @@ pub(super) fn custom_error(
     None
 }
 
+fn fast_note(s: &AppState) -> &'static str {
+    if s.fast_unavailable() {
+        "NOTE: NO GRAPHICS CARD ENCODER WAS FOUND. EXPORTS WILL USE THE PROCESSOR, AS WITH THIS TURNED OFF."
+    } else {
+        "NOTE: ENCODES FASTER ON YOUR GRAPHICS CARD, BUT FILES MAY BE LARGER OR LOOK SLIGHTLY WORSE."
+    }
+}
+
+/// How far the note under the Fast switch is open, from 0 to 1.
+fn fast_notice_open(ctx: &egui::Context, prefix: &str, on: bool) -> f32 {
+    ease_hover(anim_bool(ctx, Id::new((prefix, "fast_notice")), on, 0.14))
+}
+
+/// Height of [`fast_notice`] right now, with the gap above it.
+pub(super) fn fast_notice_height(
+    ctx: &egui::Context,
+    s: &AppState,
+    prefix: &str,
+    w: f32,
+    on: bool,
+) -> f32 {
+    (10. + notice_height(ctx, w, fast_note(s))) * fast_notice_open(ctx, prefix, on)
+}
+
+/// What the Fast switch costs. Opens below the form while the switch is on.
+pub(super) fn fast_notice(ui: &mut egui::Ui, s: &mut AppState, prefix: &str, w: f32, on: bool) {
+    if on {
+        s.ensure_encoders();
+    }
+    let t = fast_notice_open(ui.ctx(), prefix, on);
+    if t <= 0. {
+        return;
+    }
+    let h = fast_notice_height(ui.ctx(), s, prefix, w, on);
+    let (slot, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let inner = Rect::from_min_max(slot.min + vec2(0., 10. - (1. - t) * 6.), slot.max);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.set_clip_rect(child.clip_rect().intersect(slot));
+    child.multiply_opacity(t);
+    draw_notice(&mut child, w, fast_note(s), 1.);
+}
+
 pub(super) fn quality(
     ui: &mut egui::Ui,
     w: f32,
@@ -145,6 +191,27 @@ pub(super) fn quality(
         .and_then(|v| v.avg_frame_rate.or(v.r_frame_rate))
         .map_or(0., |r| r.as_f64());
     let target = s.preset == Preset::Target;
+    let output = if let Some(v) = video {
+        let (x, y) = s.dimensions(v);
+        let fps = if s.fps == 0 {
+            source
+        } else if source == 0. {
+            s.fps as f64
+        } else {
+            source.min(s.fps as f64)
+        };
+        let rate = if fps <= 0. {
+            "SOURCE".to_owned()
+        } else {
+            format!("{fps:.2} FPS")
+        };
+        format!("{x}×{y}  /  {rate}")
+    } else {
+        "SOURCE LIMITS APPLY".to_owned()
+    };
+    // The sheet's last row holds the Fast switch, or without one what will come out.
+    let summary_below = !quick && !FAST_EXPORTS;
+    let summary_beside = !quick && FAST_EXPORTS;
     let fade = ease_hover(anim_bool(
         ui.ctx(),
         Id::new(id("reveal")),
@@ -166,10 +233,15 @@ pub(super) fn quality(
             mono(T_TEXT),
             with_alpha(INK_MUTED, 1. - fade),
         );
+        let result = if summary_below || quick {
+            "MP4  /  RE-ENCODE".to_owned()
+        } else {
+            format!("{output}  /  MP4 RE-ENCODE")
+        };
         ui.painter().text(
             slot.right_center(),
             Align2::RIGHT_CENTER,
-            "MP4  /  RE-ENCODE",
+            result,
             mono(T_TEXT),
             with_alpha(INK_MUTED, 1. - fade),
         );
@@ -189,7 +261,11 @@ pub(super) fn quality(
                     .map(|(_, buf)| buf)
                     .unwrap_or_else(|| (s.target_kb as f64 / 1000.).to_string());
                 let warning = custom_error(*s, dur, probe);
-                let input_width = if warning.is_some() { 84. } else { w - 78. };
+                let input_width = if summary_beside || warning.is_some() {
+                    84.
+                } else {
+                    w - 78.
+                };
                 let resp = field(ui, &id("mb"), &mut buf, "10", input_width);
                 if let Some(msg) = warning {
                     let label = if s.target_kb == 0 {
@@ -207,6 +283,15 @@ pub(super) fn quality(
                     );
                     ui.interact(r, key.with("error"), Sense::hover())
                         .artcraft_tip(msg);
+                } else if summary_beside {
+                    let r = Rect::from_min_max(pos2(slot.left() + 174., slot.top()), slot.max);
+                    ui.painter().with_clip_rect(r).text(
+                        r.right_center(),
+                        Align2::RIGHT_CENTER,
+                        &output,
+                        mono(T_TEXT),
+                        INK_MUTED,
+                    );
                 }
                 if resp.changed() {
                     s.target_kb = buf
@@ -256,46 +341,34 @@ pub(super) fn quality(
         }
         artcraft_segmented_strip(ui, &id("res"), &options, &mut s.resolution, true, true)
     });
-    if quick {
-        return old != *s;
+    // The sheet is 4×28 + 3×10 + 14 + 24 = exact 180px, pixel-aligned with GIF and Native tabs!
+    if FAST_EXPORTS {
+        ui.add_space(if quick { gap } else { 14. });
+        artcraft_mono_toggle_row(ui, &id("fast"), "FAST GPU ENCODING", w, &mut s.fast);
+    } else if summary_below {
+        ui.add_space(14.);
+        let method = if target && video.is_some() {
+            "  /  MP4 RE-ENCODE"
+        } else {
+            ""
+        };
+        let (sum_r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+        ui.painter().text(
+            sum_r.left_center(),
+            Align2::LEFT_CENTER,
+            "OUTPUT",
+            mono(T_TEXT),
+            INK_FAINT,
+        );
+        let val_r = Rect::from_min_max(pos2(sum_r.min.x + 78.0, sum_r.min.y), sum_r.max);
+        ui.painter().with_clip_rect(val_r).text(
+            val_r.right_center(),
+            Align2::RIGHT_CENTER,
+            format!("{output}{method}"),
+            mono(T_TEXT),
+            INK_MUTED,
+        );
     }
-    // 4×28 + 3×10 + 14 + 24 = exact 180px, pixel-aligned with GIF and Native tabs!
-    ui.add_space(14.0);
-    let summary = if let Some(v) = video {
-        let (x, y) = s.dimensions(v);
-        let fps = if s.fps == 0 {
-            source
-        } else if source == 0. {
-            s.fps as f64
-        } else {
-            source.min(s.fps as f64)
-        };
-        let rate = if fps <= 0. {
-            "SOURCE".to_owned()
-        } else {
-            format!("{fps:.2} FPS")
-        };
-        let method = if target { "  /  MP4 RE-ENCODE" } else { "" };
-        format!("{x}×{y}  /  {rate}{method}")
-    } else {
-        "SOURCE LIMITS APPLY".to_owned()
-    };
-    let (sum_r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
-    ui.painter().text(
-        sum_r.left_center(),
-        Align2::LEFT_CENTER,
-        "OUTPUT",
-        mono(T_TEXT),
-        INK_FAINT,
-    );
-    let val_r = Rect::from_min_max(pos2(sum_r.min.x + 78.0, sum_r.min.y), sum_r.max);
-    ui.painter().with_clip_rect(val_r).text(
-        val_r.right_center(),
-        Align2::RIGHT_CENTER,
-        &summary,
-        mono(T_TEXT),
-        INK_MUTED,
-    );
     old != *s
 }
 
@@ -353,7 +426,7 @@ fn native_summary(ui: &mut egui::Ui, s: &AppState, w: f32, dur: i64) {
     draw_artcraft_spec_table(
         ui,
         w,
-        31.,
+        QUICK_PANEL_H / 4.,
         &[
             ("FORMAT", format),
             ("RESOLUTION", size),
@@ -649,7 +722,8 @@ fn quick_fields(
         )
     });
     ui.add_space(10.);
-    // Keep the mode switch and save action stationary. Both panels occupy four rows.
+    // Keep the mode switch and save action stationary. Both panels are as tall as four rows and
+    // the Fast switch, 4×28 + 4×4 + 24 = 152px. Only the note on Fast adds to that.
     let id = Id::new(if id_prefix == "quick" {
         "quick_mode_transition"
     } else {
@@ -662,7 +736,7 @@ fn quick_fields(
     if id_prefix == "quick" {
         ui.ctx().data_mut(|d| d.insert_temp(id, mix));
     }
-    let (panel, _) = ui.allocate_exact_size(vec2(w, 124.), Sense::hover());
+    let (panel, _) = ui.allocate_exact_size(vec2(w, QUICK_PANEL_H), Sense::hover());
     for (custom, alpha) in [(false, 1. - mix), (true, mix)] {
         if alpha < 0.001 {
             continue;
@@ -687,6 +761,8 @@ fn quick_fields(
             native_summary(&mut child, s, w, dur);
         }
     }
+    let fast = FAST_EXPORTS && q.custom && q.quality.fast;
+    fast_notice(ui, s, id_prefix, w, fast);
     if q.custom && dur > 0 && custom_error(q.quality, dur, s.current_probe.as_ref()).is_some() {
         valid = false;
     }

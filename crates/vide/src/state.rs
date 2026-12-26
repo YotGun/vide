@@ -1890,10 +1890,12 @@ impl AppState {
 
     pub fn recompute_export_plan(&mut self) {
         self.commit_marks();
-        if self.trim_mode
-            && !self.settings.quality_first_encoding
-            && self.export_requested_mode == RequestedExportMode::Native
-        {
+        let wants_card = match self.export_requested_mode {
+            RequestedExportMode::Native => !self.settings.quality_first_encoding,
+            RequestedExportMode::Custom(s) => s.fast,
+            RequestedExportMode::Gif => false,
+        };
+        if self.trim_mode && wants_card {
             self.ensure_encoders();
         }
         if self.dragging_trim_handle && !self.save_sheet_open {
@@ -1916,7 +1918,7 @@ impl AppState {
                 &opts,
                 &self.capabilities,
                 &self.encoders,
-                self.export_hw_encoders(),
+                self.export_hw_encoders(opts.requested_mode),
                 false,
             )
         });
@@ -2941,6 +2943,12 @@ impl AppState {
         self.recent_files.truncate(10);
     }
 
+    /// Whether a Fast Custom export has nothing to run on but the processor.
+    pub fn fast_unavailable(&self) -> bool {
+        !self.probing_encoders
+            && ffmpeg_worker::fast_encoder(&self.encoders, &self.available_hw_encoders).is_none()
+    }
+
     /// Probe once, off the UI thread. A fresh install that only plays media
     /// shouldn't have to start a sequence of unrelated test encodes.
     pub fn ensure_encoders(&mut self) {
@@ -2962,9 +2970,11 @@ impl AppState {
         });
     }
 
-    /// Hardware encoders exports may use: none when the user chose quality first.
-    fn export_hw_encoders(&self) -> &[String] {
-        if self.settings.quality_first_encoding {
+    /// Hardware encoders an export may use: none when the user chose quality first, unless its
+    /// own Fast switch asks for them.
+    fn export_hw_encoders(&self, mode: RequestedExportMode) -> &[String] {
+        let fast = matches!(mode, RequestedExportMode::Custom(s) if s.fast);
+        if self.settings.quality_first_encoding && !fast {
             &[]
         } else {
             &self.available_hw_encoders

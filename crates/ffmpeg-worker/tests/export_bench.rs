@@ -52,12 +52,14 @@ fn benchmark_exports() {
     println!("encoder detection {:.0} ms: {hw:?}", ms(t));
 
     let caps = CodecCapabilityTable::default();
+    let fast = std::env::var_os("VIDE_BENCH_FAST").is_some();
     let custom = |preset, resolution, fps| {
         RequestedExportMode::Custom(CustomSettings {
             preset,
             resolution,
             fps,
             target_kb: 10_000,
+            fast,
         })
     };
     let fps = index.entries.len() as f64 * 1e6 / index.total_duration_us() as f64;

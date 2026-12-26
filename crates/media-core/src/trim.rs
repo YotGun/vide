@@ -61,6 +61,9 @@ pub struct CustomSettings {
     pub resolution: u32,
     /// Decimal kilobytes, so a 10 MB upload limit means exactly 10,000,000 bytes.
     pub target_kb: u32,
+    /// Encode on the graphics card, if it can.
+    #[serde(default)]
+    pub fast: bool,
 }
 
 impl Default for CustomSettings {
@@ -70,6 +73,7 @@ impl Default for CustomSettings {
             fps: 0,
             resolution: 0,
             target_kb: 10_000,
+            fast: false,
         }
     }
 }

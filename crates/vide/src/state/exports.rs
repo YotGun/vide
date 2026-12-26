@@ -293,7 +293,12 @@ impl AppState {
             return;
         }
         let q = self.settings.quick.clone();
-        if !q.custom && !self.settings.quality_first_encoding {
+        let wants_card = if q.custom {
+            q.quality.fast
+        } else {
+            !self.settings.quality_first_encoding
+        };
+        if wants_card {
             self.ensure_encoders();
         }
         let picked = self.export_selections();
@@ -352,12 +357,13 @@ impl AppState {
             return;
         };
         self.queue.error = None;
+        let hardware = self.export_hw_encoders(options.requested_mode).to_vec();
         self.queue.waiting.push_back(Job {
             spans,
             options,
             index,
             probe: self.current_probe.clone(),
-            hardware: self.export_hw_encoders().to_vec(),
+            hardware,
         });
         self.run_next();
     }
@@ -601,6 +607,7 @@ mod tests {
                 fps: 30,
                 resolution: 720,
                 target_kb: 10000,
+                fast: false,
             },
             ..Default::default()
         };

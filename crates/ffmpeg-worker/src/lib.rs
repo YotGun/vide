@@ -11,7 +11,7 @@ pub mod planner;
 pub mod verify;
 
 pub use discovery::{ToolPaths, discover_tools};
-pub use encoders::{detect_hardware_encoders, pick_encoder};
+pub use encoders::{FAST_EXPORTS, detect_hardware_encoders, fast_encoder, pick_encoder};
 pub use executor::{
     ExportError, ExportProgress, ExportResult, HWACCEL, can_prepare, execute_export,
     execute_export_spans, frames_to_encode, prepare_export,

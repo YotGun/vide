@@ -1,7 +1,7 @@
 use media_core::{
     EncoderProfileTable, NATIVE_AMF_AV1_CQP, NATIVE_AMF_CQP, NATIVE_HW_CQ, NATIVE_MF_QUALITY,
     NATIVE_SVT_CRF, NATIVE_VP9_CRF, NATIVE_VT_H264_QUALITY, NATIVE_VT_HEVC_QUALITY,
-    NATIVE_X264_CRF, NATIVE_X265_CRF,
+    NATIVE_X264_CRF, NATIVE_X265_CRF, Preset,
 };
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -194,6 +194,76 @@ pub fn pick_encoder(
     (chosen, args)
 }
 
+/// Whether Custom exports offer the graphics card. Not on macOS: Apple's H.264 encoder does 195
+/// frames of 1080p a second on an M1 Pro, whatever its settings, and x264 does 240 to 270.
+pub const FAST_EXPORTS: bool = !cfg!(target_os = "macos");
+
+/// The graphics card's H.264 encoder for a Fast Custom export, as it is listed in `available_hw`.
+///
+/// Not Media Foundation: it may well encode on the processor, only worse than x264. Not
+/// VideoToolbox either, see [`FAST_EXPORTS`].
+pub fn fast_encoder<'a>(
+    table: &EncoderProfileTable,
+    available_hw: &'a [String],
+) -> Option<&'a str> {
+    let wanted = &table.config_for("h264")?.hardware_priority;
+    wanted
+        .iter()
+        .filter(|hw| !hw.ends_with("_mf") && !hw.ends_with("_videotoolbox"))
+        .find_map(|hw| available_hw.iter().find(|e| hw_encoder_id(e) == hw))
+        .map(String::as_str)
+}
+
+/// The encoder and its settings for a Custom export. `hardware` comes from [`fast_encoder`].
+/// Without a preset's quality, a bitrate has to follow.
+pub(crate) fn custom_encoder(hardware: Option<&str>, preset: Preset) -> (String, Vec<String>) {
+    // The same picture at about the same size as x264's CRF.
+    let q = |high: u8, medium: u8, low: u8| match preset {
+        Preset::High => Some(high.to_string()),
+        Preset::Medium => Some(medium.to_string()),
+        Preset::Low => Some(low.to_string()),
+        Preset::Target => None,
+    };
+    let tagged = hardware.unwrap_or("libx264");
+    let encoder = hw_encoder_id(tagged);
+    let mut args: Vec<&str> = Vec::new();
+    let quality;
+    if encoder.ends_with("_nvenc") {
+        let legacy = tagged.ends_with("@legacy");
+        args.extend([
+            "-preset",
+            if legacy { "medium" } else { "p4" },
+            "-rc",
+            "vbr",
+        ]);
+        quality = q(19, 25, 32);
+        if let Some(q) = &quality {
+            args.extend(["-cq", q, "-b:v", "0"]);
+        }
+    } else if encoder.ends_with("_amf") {
+        quality = q(25, 31, 38);
+        args.extend(["-quality", "balanced", "-rc"]);
+        match &quality {
+            Some(q) => args.extend(["cqp", "-qp_i", q, "-qp_p", q]),
+            None => args.push("vbr_peak"),
+        }
+    } else if encoder.ends_with("_qsv") {
+        quality = q(19, 25, 32);
+        args.extend(["-preset", "veryfast"]);
+        if let Some(q) = &quality {
+            args.extend(["-global_quality", q]);
+        }
+    } else {
+        quality = q(17, 23, 30);
+        args.extend(["-preset", "veryfast"]);
+        if let Some(q) = &quality {
+            args.extend(["-crf", q]);
+        }
+    }
+    let args = args.into_iter().map(String::from).collect();
+    (encoder.to_owned(), args)
+}
+
 /// The software encoder to use after a hardware encoder failed.
 pub fn degrade_encoder(
     table: &EncoderProfileTable,
@@ -381,6 +451,35 @@ mod tests {
         assert_eq!(software, "libx264");
         assert_eq!(pair(&args, "-crf"), Some("15"));
         assert!(degrade_encoder(&table(), "libx264").is_none());
+    }
+
+    #[test]
+    fn fast_exports_take_the_card_and_never_media_foundation() {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let found = list(&["hevc_amf", "h264_mf", "h264_qsv", "h264_nvenc@legacy"]);
+        assert_eq!(fast_encoder(&table(), &found), Some("h264_nvenc@legacy"));
+        assert_eq!(
+            fast_encoder(&table(), &list(&["h264_videotoolbox", "h264_mf"])),
+            None
+        );
+
+        let (encoder, args) = custom_encoder(Some("h264_nvenc@legacy"), Preset::Medium);
+        assert_eq!(encoder, "h264_nvenc");
+        assert_eq!(pair(&args, "-preset"), Some("medium"));
+        assert_eq!(pair(&args, "-b:v"), Some("0"));
+        for hw in ["h264_nvenc", "h264_amf", "h264_qsv"] {
+            let (encoder, args) = custom_encoder(Some(hw), Preset::Target);
+            assert_eq!(encoder, hw);
+            // The bitrate that follows would be ignored or refused next to a quality.
+            for quality in ["-cq", "-qp_i", "-global_quality", "-b:v"] {
+                assert!(pair(&args, quality).is_none(), "{hw} {quality}");
+            }
+        }
+        let (encoder, args) = custom_encoder(None, Preset::Low);
+        assert_eq!(
+            (encoder.as_str(), pair(&args, "-crf")),
+            ("libx264", Some("30"))
+        );
     }
 
     #[test]
