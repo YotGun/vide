@@ -825,8 +825,8 @@ impl MpvBackend {
     /// The cores that do not play, with their numbers.
     fn others(&self) -> impl Iterator<Item = (usize, &Core)> {
         let playing = self.playing_core();
-        let cores = self.cores.iter().enumerate();
-        cores.filter_map(move |(n, core)| Some((n, core.get()?)).filter(|_| n != playing))
+        let others = (self.cores.iter().enumerate()).filter(move |(n, _)| *n != playing);
+        others.filter_map(|(n, core)| Some((n, core.get()?)))
     }
 
     /// The one with a file opened ahead.
