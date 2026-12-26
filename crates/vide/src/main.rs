@@ -1312,8 +1312,9 @@ impl VideApp {
         // The resume position and settings must reach the disk before the process exits.
         self.state.persist.flush(Duration::from_secs(3));
         // Taking apart mpv, its decoders and the graphics driver piece by piece takes 300 ms, and
-        // a vide started meanwhile has to wait. Windows frees all of it with the process.
-        #[cfg(windows)]
+        // 500 on macOS. A vide started meanwhile has to wait. The system frees all of it with the
+        // process. Not on Linux, where text copied from vide is passed on at the very end.
+        #[cfg(any(windows, target_os = "macos"))]
         platform::end_process();
         if let Some(backend) = &self.state.backend {
             backend.destroy_gl_render();

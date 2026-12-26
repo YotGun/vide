@@ -1319,6 +1319,16 @@ pub fn end_process() {
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
+/// End this process without waiting for its threads or running any library's clean-up code.
+#[cfg(target_os = "macos")]
+pub fn end_process() {
+    unsafe extern "C" {
+        fn _exit(status: std::ffi::c_int) -> !;
+    }
+    // SAFETY: may be called at any time, and nothing runs after it.
+    unsafe { _exit(0) }
+}
+
 /// Reveal an exported file in the native OS file manager (`explorer.exe /select,<path>` on Windows).
 pub fn show_in_folder(path: &Path) {
     #[cfg(windows)]
