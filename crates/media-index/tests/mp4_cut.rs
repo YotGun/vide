@@ -17,6 +17,8 @@ const RATE: f64 = 48_000.0;
 struct Env {
     dir: PathBuf,
     encoders: String,
+    /// FFmpeg 6.1 shows what an edit list hides when dav1d decodes AV1.
+    libaom: bool,
 }
 
 /// A video with everything it shows and plays.
@@ -29,10 +31,11 @@ struct Source {
 
 impl Env {
     fn new(name: &str) -> Option<Self> {
-        let Ok(out) = Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output()
-        else {
+        let list = |what| {
+            let out = Command::new("ffmpeg").args(["-hide_banner", what]).output();
+            Some(String::from_utf8_lossy(&out.ok()?.stdout).into_owned())
+        };
+        let (Some(encoders), Some(decoders)) = (list("-encoders"), list("-decoders")) else {
             eprintln!("ffmpeg not found; skipped");
             return None;
         };
@@ -41,7 +44,8 @@ impl Env {
         std::fs::create_dir_all(&dir).unwrap();
         Some(Self {
             dir,
-            encoders: String::from_utf8_lossy(&out.stdout).into_owned(),
+            encoders,
+            libaom: decoders.contains("libaom-av1"),
         })
     }
 
@@ -87,9 +91,14 @@ impl Env {
 
     /// Checksum of every picture, in the order shown.
     fn pictures(&self, file: &Path) -> Vec<String> {
-        let args = ["-i", file.to_str().unwrap(), "-map", "0:v:0"];
+        let file = file.to_str().unwrap();
+        let decoder: &[&str] = match self.libaom && file.contains("av1") {
+            true => &["-c:v", "libaom-av1"],
+            false => &[],
+        };
+        let args = ["-i", file, "-map", "0:v:0"];
         let format = ["-fps_mode", "passthrough", "-f", "framemd5", "-"];
-        String::from_utf8(self.run(&[&args[..], &format].concat()))
+        String::from_utf8(self.run(&[decoder, &args, &format].concat()))
             .unwrap()
             .lines()
             .filter(|l| !l.starts_with('#'))
@@ -182,9 +191,11 @@ fn check(env: &Env, source: &Source, shown: Range<usize>, out: &Path, what: &str
     assert_eq!(clip.sounds.len(), source.sounds.len(), "{what}: tracks");
     for (track, (got, all)) in clip.sounds.iter().zip(&source.sounds).enumerate() {
         let kept = &all[from..(from + length).min(all.len())];
-        // FFmpeg plays the last packet to its end if the track begins with silence.
+        // FFmpeg plays the last packet to its end if the track begins with silence, and
+        // version 6.1 always.
+        let packet = if what.starts_with("flac") { 4608 } else { 1024 };
         assert!(
-            (kept.len()..=kept.len() + 1024).contains(&got.len()),
+            (kept.len()..=kept.len() + packet).contains(&got.len()),
             "{what}: {} samples of track {track} instead of {}",
             got.len(),
             kept.len()
