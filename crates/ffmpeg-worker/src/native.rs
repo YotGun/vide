@@ -551,9 +551,9 @@ fn compare(
             "the encoded frames could not be compared with the source",
         ));
     }
-    let pairs = source
-        .chunks_exact(LOOK_BYTES)
-        .zip(out.stdout.chunks_exact(LOOK_BYTES));
+    let (source, _) = source.as_chunks::<LOOK_BYTES>();
+    let (output, _) = out.stdout.as_chunks::<LOOK_BYTES>();
+    let pairs = source.iter().zip(output);
     for (i, (source, output)) in pairs.enumerate() {
         alike(source, output, || {
             format!("encoded picture {} of {count}", i + 1)
