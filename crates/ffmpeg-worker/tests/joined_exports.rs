@@ -1,6 +1,8 @@
 //! Several kept parts exported as one clip: every output frame must be the right source frame,
 //! at the right time, with its own sound.
-use ffmpeg_worker::{discover_tools, execute_export_spans, plan_export_spans};
+use ffmpeg_worker::{
+    PartCache, discover_tools, execute_export_spans, plan_export_spans, prepare_export,
+};
 use media_core::{
     CodecCapabilityTable, CustomSettings, EncoderProfileTable, ExportMode, ExportOptions,
     ExportPlan, FileFingerprint, FrameIndex, FrameRef, GifSettings, MediaProbeInfo, Preset,
@@ -33,6 +35,25 @@ struct Joined {
     plan: ExportPlan,
     mode: ExportMode,
     note: Option<String>,
+    /// What the export said it was doing.
+    stages: Vec<String>,
+}
+
+impl Joined {
+    /// Whether this process put the file together. FFmpeg only gives the media of large files a
+    /// size of 64 bits.
+    fn in_process(&self) -> bool {
+        let file = std::fs::read(&self.path).unwrap();
+        let mut at = 0;
+        while let Some((size, kind)) = file.get(at..at + 8).map(|head| head.split_at(4)) {
+            let size = u32::from_be_bytes(size.try_into().unwrap());
+            if kind == b"mdat" {
+                return size == 1;
+            }
+            at += size as usize;
+        }
+        false
+    }
 }
 
 impl Env {
@@ -109,6 +130,27 @@ impl Env {
         ])
     }
 
+    /// Checksum of every decoded picture.
+    fn hashes(&self, path: &Path) -> Vec<String> {
+        let input = ["-i", path.to_str().unwrap(), "-map", "0:v"];
+        let output = ["-fps_mode", "passthrough", "-f", "framemd5", "pipe:1"];
+        String::from_utf8(self.run(&[&input[..], &output].concat()))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+            .collect()
+    }
+
+    fn has_encoder(&self, name: &str) -> bool {
+        let list = String::from_utf8(self.run(&["-encoders"])).unwrap();
+        let found = list.contains(name);
+        if !found {
+            eprintln!("no {name} in this FFmpeg; skipped");
+        }
+        found
+    }
+
     fn sound(&self, path: &Path, track: usize) -> Vec<f32> {
         self.run(&[
             "-i",
@@ -138,6 +180,18 @@ impl Env {
         parts: &[(usize, usize)],
         mode: RequestedExportMode,
         name: &str,
+    ) -> Joined {
+        self.join_with(src, parts, mode, name, None)
+    }
+
+    /// Joins with a cache that has been prepared for it.
+    fn join_with(
+        &self,
+        src: &Source,
+        parts: &[(usize, usize)],
+        mode: RequestedExportMode,
+        name: &str,
+        prepared: Option<&PartCache>,
     ) -> Joined {
         let spans: Vec<TrimSelection> = parts
             .iter()
@@ -177,6 +231,19 @@ impl Env {
             &[],
             false,
         );
+        if let Some(cache) = prepared {
+            prepare_export(
+                &self.ffmpeg,
+                &self.ffprobe,
+                &src.path,
+                &plan,
+                &src.index,
+                cache,
+                &AtomicBool::new(false),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let (tx, progress) = crossbeam_channel::unbounded();
         let done = execute_export_spans(
             &self.ffmpeg,
             &self.ffprobe,
@@ -187,7 +254,8 @@ impl Env {
             &caps,
             &encs,
             &[],
-            None,
+            prepared.unwrap_or(&PartCache::default()),
+            Some(&tx),
             &AtomicBool::new(false),
         )
         .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -208,6 +276,7 @@ impl Env {
             plan,
             mode: done.actual_mode,
             note: done.fallback_note,
+            stages: progress.try_iter().map(|p| p.stage).collect(),
         }
     }
 
@@ -335,6 +404,17 @@ const X264: &[&str] = &[
 /// Edges inside GOPs, one part inside a single GOP, and a one-frame part.
 const PARTS: &[(usize, usize)] = &[(10, 99), (125, 134), (171, 171), (200, 280)];
 
+const AV1: &[&str] = &[
+    "-c:v",
+    "libsvtav1",
+    "-g",
+    "30",
+    "-preset",
+    "10",
+    "-c:a",
+    "aac",
+];
+
 const fn custom(preset: Preset, fps: u32) -> RequestedExportMode {
     RequestedExportMode::Custom(CustomSettings {
         preset,
@@ -355,29 +435,12 @@ fn h264_joins_copy_whole_gops_and_encode_only_the_edges() {
         "{}",
         out.plan.ui_label
     );
+    assert!(out.in_process());
     env.check_video(&src, &out, PARTS);
     env.check_sound(&src, &out, PARTS, 0);
 
     // The frames between the keyframes are the original packets, bit for bit.
-    let hashes = |p: &Path| -> Vec<String> {
-        String::from_utf8(env.run(&[
-            "-i",
-            p.to_str().unwrap(),
-            "-map",
-            "0:v",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "framemd5",
-            "pipe:1",
-        ]))
-        .unwrap()
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
-        .collect()
-    };
-    let (a, b) = (hashes(&src.path), hashes(&out.path));
+    let (a, b) = (env.hashes(&src.path), env.hashes(&out.path));
     assert_eq!(a[30..90], b[20..80]);
 
     // On keyframes nothing is encoded at all.
@@ -388,10 +451,137 @@ fn h264_joins_copy_whole_gops_and_encode_only_the_edges() {
         "{}",
         out.plan.ui_label
     );
-    let b = hashes(&out.path);
+    assert!(out.in_process());
+    let b = env.hashes(&out.path);
     assert_eq!(a[30..90], b[..60]);
     assert_eq!(a[150..210], b[60..]);
     env.check_sound(&src, &out, &aligned, 0);
+}
+
+#[test]
+fn exact_cuts_of_one_selection_encode_only_the_edges() {
+    let env = Env::new();
+    let ordered = [X264, &["-bf", "0"]].concat();
+    // Like the AMD encoders write it: every frame is decoded two frames early, in order.
+    let early = [AV1, &["-bsf:v", "setts=dts=DTS-2"]].concat();
+    let mut sources = vec![("b.mp4", X264), ("plain.mp4", &ordered)];
+    if env.has_encoder("libsvtav1") {
+        sources.extend([("av1.mp4", AV1), ("early.mp4", &early)]);
+    }
+    for (name, args) in sources {
+        let src = env.source(name, args);
+        assert_eq!(src.index.has_reordering, name == "b.mp4", "{name}");
+        let all = env.hashes(&src.path);
+        // Between two GOPs, from a keyframe into a GOP, and inside one GOP.
+        for (a, b, mode) in [
+            (10, 99, ExportMode::Smart),
+            (60, 157, ExportMode::Smart),
+            (125, 134, ExportMode::Full),
+        ] {
+            let what = format!("{name} {a}-{b}");
+            let out = env.join(
+                &src,
+                &[(a, b)],
+                RequestedExportMode::Native,
+                &format!("{a}.{name}"),
+            );
+            println!("{what}: {:?} {}", out.mode, out.plan.ui_label);
+            // Without B-frames a copy can stop anywhere.
+            let copy = a == 60 && !src.index.has_reordering;
+            let mode = if copy { ExportMode::Copy } else { mode };
+            assert_eq!((out.mode, &out.note), (mode, &None), "{what}");
+            assert!(out.in_process(), "{what}");
+            env.check_video(&src, &out, &[(a, b)]);
+            env.check_sound(&src, &out, &[(a, b)], 0);
+            // All frames from the first keyframe on are the original ones, up to the last GOP if
+            // there are B-frames.
+            let start = a.next_multiple_of(30);
+            let end = if src.index.has_reordering {
+                b / 30 * 30
+            } else {
+                b + 1
+            };
+            if start < end {
+                let got = env.hashes(&out.path);
+                assert_eq!(got[start - a..end - a], all[start..end], "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prepared_parts_are_not_encoded_again() {
+    let env = Env::new();
+    let src = env.source("a.mp4", X264);
+    let encoded = |out: &Joined| out.stages.iter().any(|s| s.starts_with("Encoding"));
+    for (name, parts) in [("one", &PARTS[..1]), ("joined", PARTS)] {
+        let plain = env.join(
+            &src,
+            parts,
+            RequestedExportMode::Native,
+            &format!("{name}.mp4"),
+        );
+        assert!(encoded(&plain) && plain.in_process(), "{name}");
+        let cache = PartCache::default();
+        for run in ["prepared", "again"] {
+            let name = format!("{name}.{run}.mp4");
+            let out = env.join_with(
+                &src,
+                parts,
+                RequestedExportMode::Native,
+                &name,
+                Some(&cache),
+            );
+            assert!(!encoded(&out), "{name}: {:?}", out.stages);
+            assert!(out.in_process(), "{name}");
+            env.check_video(&src, &out, parts);
+            env.check_sound(&src, &out, parts, 0);
+        }
+    }
+}
+
+/// Some recorders name the colour range, which x264 doesn't do by itself. FFmpeg starts its filters
+/// again where that changes, so an exported clip has to be the same throughout, and exports of
+/// clips that aren't have to go on.
+#[test]
+fn clips_of_two_encoders_can_be_exported_again() {
+    let env = Env::new();
+    let ranged = ["-bf", "0", "-x264-params", "videoformat=component"];
+    let src = env.source("ranged.mp4", &[X264, &ranged].concat());
+    let clip = env.join(&src, &[(10, 99)], RequestedExportMode::Native, "clip.mp4");
+    assert_eq!((clip.mode, clip.in_process()), (ExportMode::Smart, true));
+    let show = ["-select_streams", "v:0", "-show_entries"];
+    let ranges = [&show[..], &["frame=color_range", "-of", "csv=p=0"]].concat();
+    let ranges = env.probe_text(&clip.path, &ranges);
+    assert_eq!(ranges.lines().count(), 90);
+    assert!(ranges.lines().all(|l| l.starts_with("tv")), "{ranges}");
+
+    // The same video with the range named from its third second on.
+    let plain = env.source("plain.mp4", &[X264, &["-bf", "0", "-an"]].concat());
+    let file = |name: &str| env.dir.path().join(name).to_str().unwrap().to_owned();
+    let (from, to) = (file("plain.mp4"), [file("a.ts"), file("b.ts")]);
+    let named = "h264_metadata=video_full_range_flag=0";
+    env.run(&["-i", &from, "-c", "copy", "-t", "2", &to[0]]);
+    env.run(&[
+        "-ss", "2", "-i", &from, "-c", "copy", "-bsf:v", named, &to[1],
+    ]);
+    let list = file("list.txt");
+    std::fs::write(&list, "file 'a.ts'\nfile 'b.ts'\n").unwrap();
+    let mixed = file("mixed.mp4");
+    env.run(&["-f", "concat", "-i", &list, "-c", "copy", &mixed]);
+    let mixed = env.open(Path::new(&mixed));
+    assert_eq!(mixed.frames.len(), plain.frames.len());
+    let parts = [(40, 100), (150, 180)];
+    let frames = 61 + 31;
+    for (count, parts) in [(61, &parts[..1]), (frames, &parts)] {
+        let name = format!("{count}.mp4");
+        let out = env.join(&mixed, parts, custom(Preset::High, 0), &name);
+        env.check_video(&plain, &out, parts);
+        let name = format!("{count}.gif");
+        let out = env.join(&mixed, parts, RequestedExportMode::Gif, &name);
+        let shown = env.gray(&out.path).len() / (W * H);
+        assert!(shown.abs_diff(count / 2) <= 1, "{shown} of {count}");
+    }
 }
 
 #[test]
@@ -412,7 +602,6 @@ fn touching_parts_export_like_one_selection() {
 #[test]
 fn other_codecs_and_containers_join() {
     let env = Env::new();
-    let encoders = String::from_utf8(env.run(&["-encoders"])).unwrap();
     for (name, args) in [
         (
             "hevc.mp4",
@@ -457,13 +646,13 @@ fn other_codecs_and_containers_join() {
                 "flac",
             ],
         ),
+        ("av1.mp4", AV1),
         ("prores.mov", &["-c:v", "prores_ks", "-c:a", "pcm_s16le"]),
         ("h264.mkv", X264),
         ("h264.ts", X264),
     ] {
         // AV1 is always encoded with SVT-AV1, which small FFmpeg builds leave out.
-        if name == "av1.mkv" && !encoders.contains("libsvtav1") {
-            eprintln!("{name}: no libsvtav1 in this FFmpeg; skipped");
+        if name.starts_with("av1") && !env.has_encoder("libsvtav1") {
             continue;
         }
         let src = env.source(name, args);
@@ -477,9 +666,11 @@ fn other_codecs_and_containers_join() {
                 &format!("{name}.{kind}.{ext}"),
             );
             println!("  {:?} {} {:?}", out.mode, out.plan.ui_label, out.note);
-            if kind == "aligned" {
+            if kind == "aligned" || name == "av1.mp4" {
                 assert_eq!((out.mode, &out.note), (ExportMode::Smart, &None), "{name}");
             }
+            let cut = ext == "mp4" && (kind == "aligned" || name == "av1.mp4");
+            assert_eq!(out.in_process(), cut, "{name} {kind}");
             env.check_video(&src, &out, parts);
             env.check_sound(&src, &out, parts, 0);
             if name == "hevc.mp4" {

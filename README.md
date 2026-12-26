@@ -63,14 +63,16 @@ Click **IN** or **OUT** to enter seconds or a timestamp such as `01:23.500`. Pre
 |---|---|---|
 | Stream copy | The index, codec and both boundaries allow copying. With reordered frames, the frame after OUT generally needs to be a keyframe or the clip must reach the end. | Original compressed video |
 | Edit list | Optional for compatible MP4/MOV files, including HEVC. Enable **Exact cut via MP4/MOV edit list** in **Settings → Export**. | Original compressed video, with extra frames hidden |
-| Smart Render | Eligible H.264 cuts with a middle section that can be copied safely | Re-encoded edges and original middle |
+| Smart Render | H.264 cuts, and AV1 cuts in MP4 and MOV, with a middle section that can be copied safely. Videos without reordered frames, such as most screen recordings, only need the frames before the first keyframe encoded. | Re-encoded edges and original middle |
 | Full encode | Other cuts, including incompatible open GOPs, or fallback after a failed copy or smart render | Re-encoded throughout |
 
 Joined exports copy the untouched video between cuts where the format allows it, re-encode only around each cut, and re-encode the sound once with a 5 ms fade at every join. They never use edit lists and leave out subtitles.
 
 **Edit lists do not remove hidden footage.** Players and editors that ignore them can expose frames outside the selection. Leave this setting off when the excluded footage must be removed.
 
-vide stages each clip in its own temporary folder. It verifies the clip before publishing it and refuses to overwrite an existing destination. For native exports with source video metadata, it compares decoded previews of the first and last frames with the selection and checks smart-render joins. A fallback to full encoding can reduce quality. The **CPU encoding** setting selects software encoding for full re-encodes. Subtitle, audio and metadata handling depends on the output format.
+**Cuts of MP4 and MOV files take about as long as copying the clip.** vide puts them together itself instead of running FFmpeg for every step. While you are still in Trim it also encodes the few frames an exact cut needs, as soon as the marks have rested for a moment. The processor does that for up to a second of 1080p, and the graphics card for any length once the video is paused. Anything else waits for the export window to open.
+
+vide stages each clip in its own temporary folder. It verifies the clip before publishing it and refuses to overwrite an existing destination. Copied video and sound must match the source byte for byte. Encoded frames must have the times of the source, and pictures of them are compared with it. Where FFmpeg writes the clip, vide compares decoded previews of the first and last frames with the selection and checks smart-render joins. A fallback to full encoding can reduce quality. The **CPU encoding** setting selects software encoding for everything that is re-encoded. Subtitle, audio and metadata handling depends on the output format.
 
 **Custom** re-encodes to MP4. High, Medium and Low balance detail against size. Target sets a maximum in decimal MB for the complete file, including audio and container overhead. FPS and resolution start at Source and only reduce the source. A failed size check leaves the destination untouched.
 
@@ -251,12 +253,12 @@ The Windows 0.2.0 check covered playback through libmpv's null video output, sin
 ```text
 crates/
 ├── media-core      # Rational timestamps (i128), FrameIndex, TrimSelection, ExportPlan, PlaybackBackend trait
-├── media-index     # MP4/MOV header and MKV/WebM block index, streaming cancellable ffprobe packet indexer & stream prober
+├── media-index     # MP4/MOV header and MKV/WebM block index, MP4/MOV cutter, streaming cancellable ffprobe packet indexer & stream prober
 ├── navigation      # Implicit folder playlist, Explorer natural sort, debounced notify folder watcher
 ├── media-library   # Bundled SQLite store (resume positions, recents, cached frame indexes, settings, HW encoders)
 ├── ffmpeg-worker   # Tool discovery, HW encoder probing, Native, Custom and GIF planning, encoding and verification
-├── playback-mpv    # Dynamic libmpv-2.dll loader, lock-free position reads, coalesced seeking, OpenGL FBO renderer
-└── vide            # Desktop GUI shell (winit + glutin + glow + egui), Win32 DWM/aspect-lock, ArtCraft HUD
+├── playback-mpv    # Dynamic libmpv-2.dll loader, lock-free position reads, coalesced seeking, OpenGL FBO renderer, spare players that open files ahead
+└── vide            # Desktop GUI shell (winit + glow + egui, WGL on Windows and glutin elsewhere), Win32 DWM/aspect-lock, ArtCraft HUD
 ```
 
 ---

@@ -1,5 +1,7 @@
+pub mod bitstream;
 pub mod mkv;
 pub mod mp4;
+pub mod mp4_cut;
 use media_core::{
     AudioStreamInfo, DataStreamInfo, FrameEntry, FrameIndex, Hdr10Metadata, MediaProbeInfo,
     Rational, SubtitleStreamInfo, VideoStreamInfo,
@@ -108,7 +110,6 @@ pub fn safe_input_arg(path: &Path) -> std::ffi::OsString {
 struct ParsedPacket {
     entry: FrameEntry,
     pts_missing: bool,
-    dts_differs: bool,
     discard: bool,
 }
 
@@ -139,7 +140,6 @@ fn parse_packet_csv(rest: &str) -> Option<ParsedPacket> {
             size: parse_size_field(size_s),
         },
         pts_missing,
-        dts_differs: dts.is_some_and(|d| d != pts),
         discard: flags_s.contains('D'),
     })
 }
@@ -226,6 +226,7 @@ pub fn build_frame_index_ffprobe(
     let mut time_base: Option<Rational> = None;
     let mut start_time: Option<i64> = None;
     let mut has_reordering = false;
+    let mut last_pts = i64::MIN;
     let mut missing_pts_count = 0usize;
     let mut total_packets = 0usize;
 
@@ -250,9 +251,10 @@ pub fn build_frame_index_ffprobe(
                 if parsed.pts_missing {
                     missing_pts_count += 1;
                 }
-                if parsed.dts_differs {
-                    has_reordering = true;
-                }
+                // Packets come in decode order. Decode times say less: an encoder can put them all
+                // a few frames early without reordering anything.
+                has_reordering |= parsed.entry.pts < last_pts;
+                last_pts = parsed.entry.pts;
                 // Packets an edit list hides are decoded but never shown: not frames.
                 if !parsed.discard {
                     entries.push(parsed.entry);
@@ -909,7 +911,7 @@ mod tests {
         let delta = parse_packet_csv("3600,0,512,800,_").expect("delta");
         assert!(!delta.entry.keyframe);
         assert_eq!(delta.entry.size, 800);
-        assert!(delta.dts_differs);
+        assert_eq!(delta.entry.pts, 3600);
     }
 
     #[test]

@@ -2,17 +2,17 @@ use crate::encoders::pick_encoder;
 use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportMode, ExportOptions, ExportPlan,
     ExportSegment, FrameIndex, MediaProbeInfo, NATIVE_AUDIO_BITRATE, NATIVE_REENCODE_SIZE_FACTOR,
-    NATIVE_X264_CRF, RequestedExportMode, SegmentKind, StreamAction, StreamPlan, TrimSelection,
+    RequestedExportMode, SegmentKind, StreamAction, StreamPlan, TrimSelection,
 };
 use std::path::{Path, PathBuf};
 
-/// `eps`-adjusted PTS of the keyframe at or before `idx` (where a decoding seek must start).
-fn keyframe_seek(index: &FrameIndex, idx: usize, eps: i64) -> i64 {
+/// A time just after the start of the keyframe that frame `idx` is decoded from. Anything earlier
+/// makes a demuxer go to the keyframe before it, and decode a whole GOP for nothing.
+fn keyframe_seek(index: &FrameIndex, idx: usize) -> i64 {
     let kf = index.last_keyframe_at_or_before(idx).unwrap_or(idx);
     index
         .timestamp(kf)
-        .map(|t| (t.to_micros() - eps).max(0))
-        .unwrap_or(0)
+        .map_or(0, |t| t.to_micros() + compute_eps_us(index, kf, kf))
 }
 
 /// Compute `eps = min(1 ms, 10% of the shorter neighbouring frame interval)` in microseconds (Section 6.6).
@@ -195,14 +195,13 @@ fn reencode_size_factor() -> f64 {
     NATIVE_REENCODE_SIZE_FACTOR
 }
 
-fn rate_label(args: &[String]) -> String {
+pub(crate) fn rate_label(args: &[String]) -> String {
     let mut i = 0;
     while i < args.len() {
         let label = match args[i].as_str() {
             "-crf" => args.get(i + 1).map(|v| format!("CRF {v}")),
             "-cq" => args.get(i + 1).map(|v| format!("CQ {v}")),
             "-global_quality" => args.get(i + 1).map(|v| format!("ICQ {v}")),
-            "-qvbr_quality_level" => args.get(i + 1).map(|v| format!("QVBR {v}")),
             "-qp_i" => args.get(i + 1).map(|v| format!("CQP {v}")),
             _ => None,
         };
@@ -374,7 +373,7 @@ fn plan_export_inner(
     let cap = capabilities.lookup(&video_codec);
     let trust_kf = cap.is_some_and(|c| c.trust_keyframe_flag);
     let can_copy_codec = cap.is_some_and(|c| c.copy_trim);
-    let can_smart_codec = cap.is_some_and(|c| c.smart_render);
+    let smart_codec = cap.is_some_and(|c| c.smart_render);
 
     let eps = compute_eps_us(index, in_idx, out_idx);
     let pts_i = index.timestamp(in_idx).map(|t| t.to_micros()).unwrap_or(0);
@@ -386,15 +385,7 @@ fn plan_export_inner(
         .timestamp(out_idx)
         .map(|t| t.to_micros())
         .unwrap_or(pts_i);
-    let verify_point = |idx: usize, pts: i64| {
-        let kf = index
-            .last_keyframe_at_or_before(idx)
-            .and_then(|k| index.timestamp(k))
-            .map(|t| t.to_micros())
-            .unwrap_or(pts);
-        let seek = (kf - eps).max(0);
-        (seek, ((pts - eps).max(0) - seek).max(0))
-    };
+    let verify_point = |idx, pts: i64| (keyframe_seek(index, idx), (pts - eps).max(0));
     let verify_seek_us = [verify_point(in_idx, pts_i), verify_point(out_idx, pts_out)];
 
     // Animated GIF
@@ -421,7 +412,7 @@ fn plan_export_inner(
                 start_us: pts_i,
                 end_us: pts_n,
                 seek_us,
-                keyframe_seek_us: keyframe_seek(index, in_idx, eps),
+                keyframe_seek_us: keyframe_seek(index, in_idx),
                 duration_us: dur_us,
             }],
             streams: vec![StreamPlan {
@@ -444,11 +435,14 @@ fn plan_export_inner(
             edit_list: None,
             spans: Vec::new(),
             hardware_decode: options.hardware_decode,
+            in_process: false,
         };
     }
 
     let container = pick_output_container(&selection.source_path, probe, None);
     let keep_audio = container != "webm";
+    let mp4_family = matches!(container.as_str(), "mp4" | "m4v" | "mov")
+        && probe.is_some_and(|p| p.format_name.split(',').any(|f| f == "mov" || f == "mp4"));
 
     // Hardware encoders don't receive the HDR10 metadata; HDR sources use the software encoder.
     let source_hdr = probe.and_then(|p| p.video.as_ref()).is_some_and(|v| {
@@ -496,7 +490,7 @@ fn plan_export_inner(
             start_us: pts_i,
             end_us: pts_n,
             seek_us,
-            keyframe_seek_us: keyframe_seek(index, in_idx, eps),
+            keyframe_seek_us: keyframe_seek(index, in_idx),
             duration_us: dur_us,
         }];
         let est_bytes = estimate_export_bytes(
@@ -532,6 +526,7 @@ fn plan_export_inner(
             edit_list: None,
             spans: Vec::new(),
             hardware_decode: options.hardware_decode,
+            in_process: false,
         }
     };
 
@@ -545,7 +540,8 @@ fn plan_export_inner(
         return build_full("EXACT CUT");
     }
 
-    // Copy when both ends are packet-aligned, otherwise smart-render H.264, otherwise full encode.
+    // Copy when both ends are packet-aligned, otherwise encode only the frames at the ends if the
+    // codec allows it, otherwise all of them.
     let copy_eligible = index.reliable
         && can_copy_codec
         && index.is_copy_eligible_start(in_idx, trust_kf)
@@ -577,7 +573,7 @@ fn plan_export_inner(
             start_us: pts_i,
             end_us: pts_n,
             seek_us,
-            keyframe_seek_us: keyframe_seek(index, in_idx, eps),
+            keyframe_seek_us: keyframe_seek(index, in_idx),
             duration_us: dur_us,
         }];
         let est_bytes = estimate_export_bytes(
@@ -606,12 +602,11 @@ fn plan_export_inner(
             edit_list: None,
             spans: Vec::new(),
             hardware_decode: options.hardware_decode,
+            in_process: mp4_family,
         };
     }
 
     // Edit-list exact cut: copy whole GOPs around the selection and hide the extra frames.
-    let mp4_family = matches!(container.as_str(), "mp4" | "m4v" | "mov")
-        && probe.is_some_and(|p| p.format_name.split(',').any(|f| f == "mov" || f == "mp4"));
     if options.edit_list
         && mp4_family
         && index.reliable
@@ -654,7 +649,7 @@ fn plan_export_inner(
                 start_us,
                 end_us,
                 seek_us,
-                keyframe_seek_us: keyframe_seek(index, k0, eps),
+                keyframe_seek_us: keyframe_seek(index, k0),
                 duration_us: (end_us - eps - seek_us).max(1),
             }];
             let est_bytes = estimate_export_bytes(
@@ -683,17 +678,25 @@ fn plan_export_inner(
                 edit_list: Some((in_idx - k0, out_idx + 1 - in_idx)),
                 spans: Vec::new(),
                 hardware_decode: options.hardware_decode,
+                in_process: true,
             };
         }
     }
 
+    // Without reordering, a copy can stop after any frame, so there is no end to encode.
+    let ordered = index.reliable && !index.has_reordering;
+    let h264 = cap.is_some_and(|c| c.name == "h264");
+    // FFmpeg joins encoded and copied packets of H.264 as well, but not of other codecs.
+    let in_process = mp4_family && (ordered || h264 && index.reliable);
+
     // Re-encode the open GOP ends and copy the middle. A single odd timestamp
     // must not force the whole selection through a full re-encode; pure copy
     // still requires a reliable index because it slices original packets.
-    if can_smart_codec && let Some(k1) = index.first_keyframe_at_or_after(in_idx) {
+    let can_smart = smart_codec && (h264 || in_process);
+    if can_smart && let Some(k1) = index.first_keyframe_at_or_after(in_idx) {
         let out_excl = out_idx + 1;
-        let k2_opt = if out_excl >= index.len() {
-            Some(index.len())
+        let k2_opt = if ordered || out_excl >= index.len() {
+            Some(out_excl.min(index.len()))
         } else {
             index
                 .last_keyframe_at_or_before(out_excl)
@@ -719,7 +722,7 @@ fn plan_export_inner(
                     start_us: pts_i,
                     end_us: head_end_us,
                     seek_us: s,
-                    keyframe_seek_us: keyframe_seek(index, in_idx, eps),
+                    keyframe_seek_us: keyframe_seek(index, in_idx),
                     duration_us: (e - s).max(1),
                 });
             }
@@ -744,7 +747,7 @@ fn plan_export_inner(
                     start_us: mid_start_us,
                     end_us: mid_end_us,
                     seek_us: mid_s,
-                    keyframe_seek_us: keyframe_seek(index, k1, eps),
+                    keyframe_seek_us: keyframe_seek(index, k1),
                     duration_us: (mid_e - mid_s).max(1),
                 });
             }
@@ -762,12 +765,12 @@ fn plan_export_inner(
                     start_us: tail_start_us,
                     end_us: pts_n,
                     seek_us: s,
-                    keyframe_seek_us: keyframe_seek(index, k2, eps),
+                    keyframe_seek_us: keyframe_seek(index, k2),
                     duration_us: (e - s).max(1),
                 });
             }
 
-            let (enc, enc_args) = pick_encoder(encoders, &video_codec, available_hw, true);
+            let (enc, enc_args) = pick_encoder(encoders, &video_codec, full_hw, true);
             let mut streams = vec![StreamPlan {
                 map_spec: "0:v:0".into(),
                 kind: "video".into(),
@@ -804,30 +807,48 @@ fn plan_export_inner(
                 segments,
                 streams,
                 container,
-                video_encoder: Some(enc),
-                encoder_args: enc_args,
                 gif: options.gif.clone(),
                 expected_frame_count: out_excl - in_idx,
                 expected_duration_us: (pts_n - pts_i).max(0),
                 estimated_size_bytes: est_bytes,
-                ui_label: format!("SMART RENDER / CRF {NATIVE_X264_CRF} EDGES / COPY MIDDLE"),
+                ui_label: format!(
+                    "SMART RENDER / {} EDGES / COPY MIDDLE",
+                    rate_label(&enc_args)
+                ),
+                video_encoder: Some(enc),
+                encoder_args: enc_args,
                 probe: probe.cloned(),
                 verify_seek_us,
                 edit_list: None,
                 spans: Vec::new(),
                 hardware_decode: options.hardware_decode,
+                in_process,
             };
         }
     }
 
-    let reason = if !can_smart_codec {
-        codec_label(&video_codec)
-    } else if index.first_keyframe_at_or_after(0).is_none() {
-        "NO KEYFRAMES"
-    } else {
-        "INSIDE ONE GOP"
-    };
-    build_full(reason)
+    if !can_smart {
+        return build_full(codec_label(&video_codec));
+    }
+    if index.first_keyframe_at_or_after(0).is_none() {
+        return build_full("NO KEYFRAMES");
+    }
+    let mut plan = build_full("INSIDE ONE GOP");
+    if in_process {
+        // Nothing to copy, but all of it is as short as the edge of a longer cut. Without packets
+        // next to it that it has to fit, any H.264 encoder will do.
+        let (enc, enc_args) = pick_encoder(encoders, &video_codec, full_hw, !h264);
+        plan.ui_label = format!(
+            "CONSTANT QUALITY / {} / INSIDE ONE GOP",
+            rate_label(&enc_args)
+        );
+        plan.streams[0].action = StreamAction::Reencode {
+            encoder: enc.clone(),
+        };
+        (plan.video_encoder, plan.encoder_args) = (Some(enc), enc_args);
+        plan.in_process = true;
+    }
+    plan
 }
 
 fn codec_label(codec: &str) -> &'static str {
@@ -955,15 +976,48 @@ mod tests {
         end_inclusive: usize,
         mode: RequestedExportMode,
     ) -> ExportPlan {
+        plan_of(&probe(), "clip.mp4", index, (start, end_inclusive), mode)
+    }
+
+    fn plan_of(
+        probe: &MediaProbeInfo,
+        file: &str,
+        index: &FrameIndex,
+        (start, end_inclusive): (usize, usize),
+        mode: RequestedExportMode,
+    ) -> ExportPlan {
         plan_export(
-            &selection(index, start, end_inclusive),
+            &TrimSelection {
+                source_path: PathBuf::from(file),
+                ..selection(index, start, end_inclusive)
+            },
             index,
-            Some(&probe()),
+            Some(probe),
             &options(mode),
             &CodecCapabilityTable::default(),
             &EncoderProfileTable::default(),
             &[],
         )
+    }
+
+    /// A native export of a file with another codec, whose GOPs are ten frames.
+    fn plan_codec(codec: &str, file: &str, reorder: bool, frames: (usize, usize)) -> ExportPlan {
+        let mut probe = probe();
+        probe.video.as_mut().unwrap().codec_name = codec.into();
+        if file.ends_with("mkv") {
+            probe.format_name = "matroska,webm".into();
+        }
+        let index = index_from(&sizes_30(), |i| i % 10 == 0, reorder, true);
+        plan_of(&probe, file, &index, frames, RequestedExportMode::Native)
+    }
+
+    /// Whether every segment is encoded, and its frames.
+    fn layout(plan: &ExportPlan) -> Vec<(bool, usize, usize)> {
+        let part = |s: &ExportSegment| {
+            let encoded = s.kind == SegmentKind::Reencode;
+            (encoded, s.start_frame, s.end_frame_exclusive)
+        };
+        plan.segments.iter().map(part).collect()
     }
 
     #[test]
@@ -1030,5 +1084,66 @@ mod tests {
         index.reliable = false;
         let plan = plan(&index, 5, 24, RequestedExportMode::Native);
         assert_eq!(plan.mode, ExportMode::Smart);
+        assert!(!plan.in_process);
+    }
+
+    #[test]
+    fn only_b_frames_need_an_encoded_end() {
+        let (head, tail) = ((true, 5, 10), (true, 20, 25));
+        let reordered = plan_codec("h264", "clip.mp4", true, (5, 24));
+        assert_eq!(layout(&reordered), [head, (false, 10, 20), tail]);
+        let ordered = plan_codec("h264", "clip.mp4", false, (5, 24));
+        assert_eq!(layout(&ordered), [head, (false, 10, 25)]);
+        for plan in [reordered, ordered] {
+            assert_eq!(plan.mode, ExportMode::Smart);
+            assert!(plan.in_process);
+        }
+        // In other containers FFmpeg joins the parts.
+        let mkv = plan_codec("h264", "clip.mkv", true, (5, 24));
+        assert_eq!((mkv.mode, mkv.in_process), (ExportMode::Smart, false));
+    }
+
+    #[test]
+    fn av1_is_smart_rendered_only_without_ffmpeg() {
+        let mp4 = plan_codec("av1", "clip.mp4", false, (5, 24));
+        assert_eq!((mp4.mode, mp4.in_process), (ExportMode::Smart, true));
+        assert_eq!(layout(&mp4), [(true, 5, 10), (false, 10, 25)]);
+        assert_eq!(mp4.video_encoder.as_deref(), Some("libsvtav1"));
+        for other in [
+            plan_codec("av1", "clip.mkv", false, (5, 24)),
+            // Hidden frames that later ones need.
+            plan_codec("av1", "clip.mp4", true, (5, 24)),
+            plan_codec("hevc", "clip.mp4", false, (5, 24)),
+        ] {
+            assert_eq!((other.mode, other.in_process), (ExportMode::Full, false));
+        }
+    }
+
+    #[test]
+    fn a_cut_inside_one_gop_is_encoded_like_an_edge() {
+        for codec in ["av1", "h264"] {
+            let plan = plan_codec(codec, "clip.mp4", false, (2, 8));
+            assert_eq!((plan.mode, plan.in_process), (ExportMode::Full, true));
+            assert_eq!(layout(&plan), [(true, 2, 9)]);
+            assert!(plan.ui_label.contains("INSIDE ONE GOP"));
+        }
+    }
+
+    /// A seek to before the keyframe makes a demuxer start at the one before that.
+    #[test]
+    fn seeks_lie_just_inside_the_keyframe_that_is_needed() {
+        let index = index_from(&sizes_30(), |i| i % 10 == 0, true, true);
+        let at = |frame: usize| index.timestamp(frame).unwrap().to_micros();
+        let inside = |seek: i64, frame: usize| (at(frame) + 1..at(frame + 1)).contains(&seek);
+        let plan = plan(&index, 5, 24, RequestedExportMode::Native);
+        for (segment, keyframe) in plan.segments.iter().zip([0, 10, 20]) {
+            assert!(inside(segment.keyframe_seek_us, keyframe), "{segment:?}");
+        }
+        for ((seek, target), (keyframe, frame)) in
+            plan.verify_seek_us.iter().zip([(0, 5), (20, 24)])
+        {
+            assert!(inside(*seek, keyframe), "{seek} for frame {keyframe}");
+            assert!(inside(*target, frame - 1), "{target} for frame {frame}");
+        }
     }
 }

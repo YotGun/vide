@@ -433,6 +433,40 @@ fn ts_source_copy_and_smart_land_on_the_selected_frames() {
     env.export(&src, &probe, &index, 42, 57, "full.mp4", ExportMode::Full);
 }
 
+/// AMD's encoders put every decode time a few frames early and reorder nothing, so a copy can stop
+/// after any frame. The subtitles send these files through FFmpeg.
+#[test]
+fn early_decode_times_are_no_reordering() {
+    let env = Env::new("early");
+    let srt = env.dir.join("s.srt");
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:05,000\nhello\n").unwrap();
+    let base = env.h264_fixture("base.mp4", &["-bf", "0", "-bsf:v", "setts=dts=DTS-2"]);
+    for (name, subtitles) in [("early.mp4", "mov_text"), ("early.mkv", "srt")] {
+        let src = env.dir.join(name);
+        env.ffmpeg(&[
+            "-i",
+            base.to_str().unwrap(),
+            "-i",
+            srt.to_str().unwrap(),
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-c",
+            "copy",
+            "-c:s",
+            subtitles,
+            src.to_str().unwrap(),
+        ]);
+        let (probe, index) = env.analyse(&src);
+        assert!(!index.has_reordering, "{name}");
+        for (first, last, mode) in [(30, 77, ExportMode::Copy), (17, 98, ExportMode::Smart)] {
+            let out = format!("{first}.{name}");
+            env.export(&src, &probe, &index, first, last, &out, mode);
+        }
+    }
+}
+
 /// Intra-only codecs copy at any frame (audit #25), checked frame-exact by the verifier;
 /// inter codecs from the table copy from a keyframe.
 #[test]

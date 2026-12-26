@@ -22,7 +22,7 @@ pub struct FrameIndex {
     pub start_time: Option<i64>,
     /// Sorted by `pts` (presentation order).
     pub entries: Vec<FrameEntry>,
-    /// False when `dts == pts` for every packet (no B-frames).
+    /// False when frames are decoded in the order they are shown (no B-frames).
     pub has_reordering: bool,
     /// False when timestamps are missing or packet/frame mapping is doubtful.
     pub reliable: bool,

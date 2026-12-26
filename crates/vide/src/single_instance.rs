@@ -61,7 +61,7 @@ pub enum Startup {
 /// The primary's endpoint, bound but not yet served.
 pub struct Listener {
     #[cfg(unix)]
-    socket: Option<std::os::unix::net::UnixListener>,
+    socket: Option<(std::os::unix::net::UnixListener, PathBuf)>,
     /// Held for the life of the process; closing it releases the lock.
     #[cfg(unix)]
     _lock: Option<std::fs::File>,
@@ -82,7 +82,7 @@ impl Listener {
     }
 
     /// Serve file-open requests from later launches on a background thread.
-    pub fn start<F>(self, on_open: F)
+    pub fn start<F>(self, on_open: F) -> Listening
     where
         F: Fn(Vec<PathBuf>) + Send + 'static,
     {
@@ -91,7 +91,9 @@ impl Listener {
             use std::io::Read;
             // Keep the lock alive for the whole process.
             std::mem::forget(self._lock);
-            let Some(listener) = self.socket else { return };
+            let Some((listener, path)) = self.socket else {
+                return Listening { socket: None };
+            };
             let _ = std::thread::Builder::new()
                 .name("vide-single-instance".into())
                 .spawn(move || {
@@ -105,12 +107,36 @@ impl Listener {
                         }
                     }
                 });
+            Listening { socket: Some(path) }
         }
         #[cfg(windows)]
-        {
-            if let Some(pipe) = self.pipe {
-                windows_impl::serve(pipe, on_open);
-            }
+        Listening {
+            server: self
+                .pipe
+                .and_then(|pipe| windows_impl::serve(pipe, on_open)),
+        }
+    }
+}
+
+/// The primary's endpoint while it is served.
+pub struct Listening {
+    #[cfg(unix)]
+    socket: Option<PathBuf>,
+    #[cfg(windows)]
+    server: Option<windows_impl::Server>,
+}
+
+impl Listening {
+    /// Take no more files, as this process is about to exit. Launches from now on wait for that
+    /// and the first of them is the next primary instance.
+    pub fn stop(&mut self) {
+        #[cfg(unix)]
+        if let Some(path) = self.socket.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        #[cfg(windows)]
+        if let Some(server) = self.server.take() {
+            server.stop();
         }
     }
 }
@@ -185,7 +211,7 @@ mod unix_impl {
         }
     }
 
-    fn send(socket: &std::path::Path, payload: &[u8]) -> bool {
+    pub(super) fn send(socket: &std::path::Path, payload: &[u8]) -> bool {
         match UnixStream::connect(socket) {
             Ok(mut stream) => {
                 let ok = stream.write_all(payload).is_ok();
@@ -231,9 +257,9 @@ mod unix_impl {
         // We hold the lock, so any socket file is left over from a process that died.
         let _ = std::fs::remove_file(&socket);
         let listener = match UnixListener::bind(&socket) {
-            Ok(l) => Some(l),
+            Ok(l) => Some((l, socket)),
             Err(e) => {
-                tracing::warn!("single-instance socket {}: {e}", socket.display());
+                tracing::warn!("single-instance socket: {e}");
                 None
             }
         };
@@ -247,6 +273,10 @@ mod unix_impl {
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GetLastError,
         HANDLE, INVALID_HANDLE_VALUE,
@@ -254,6 +284,7 @@ mod windows_impl {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, ReadFile,
     };
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -321,33 +352,23 @@ mod windows_impl {
         }
     }
 
-    fn forward(pipe_name: &str, payload: &[u8]) -> bool {
+    pub(super) fn send(pipe_name: &str, payload: &[u8]) -> bool {
         use std::fs::OpenOptions;
         use std::io::Write;
-        let wide_name = wide(pipe_name);
-        let deadline = Instant::now() + FORWARD_PATIENCE;
-        loop {
-            match OpenOptions::new().write(true).open(pipe_name) {
-                Ok(mut pipe) => {
-                    let ok = pipe.write_all(payload).is_ok();
-                    let _ = pipe.flush();
-                    if ok {
-                        return true;
-                    }
-                }
-                Err(e) => {
-                    // ERROR_PIPE_BUSY (231): every instance is serving another launch.
-                    if e.raw_os_error() == Some(231) {
-                        // SAFETY: valid NUL-terminated name.
-                        unsafe { WaitNamedPipeW(wide_name.as_ptr(), 200) };
-                    }
-                }
+        match OpenOptions::new().write(true).open(pipe_name) {
+            Ok(mut pipe) => {
+                let ok = pipe.write_all(payload).is_ok();
+                let _ = pipe.flush();
+                ok
             }
-            if Instant::now() >= deadline {
-                return false;
+            Err(e) => {
+                // ERROR_PIPE_BUSY (231): every instance is serving another launch.
+                if e.raw_os_error() == Some(231) {
+                    // SAFETY: valid NUL-terminated name.
+                    unsafe { WaitNamedPipeW(wide(pipe_name).as_ptr(), 200) };
+                }
+                false
             }
-            // Not created yet (the primary is still starting) or busy: try again shortly.
-            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -359,22 +380,32 @@ mod windows_impl {
     pub(super) fn startup_scoped(scope: &str, paths: &[PathBuf]) -> Startup {
         let mutex_name = wide(&format!("Local\\vide-single-instance-{scope}"));
         let pipe_name = format!(r"\\.\pipe\vide-single-instance-{scope}");
-        // SAFETY: valid NUL-terminated name. The handle is kept for the life of the process
-        // on purpose: the mutex existing is what marks the primary instance.
-        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
-        let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        if mutex.is_null() {
-            tracing::warn!("single-instance mutex unavailable; running on its own");
-            return Startup::Primary(Listener::standalone());
-        }
-        if already {
+        let payload = encode_paths(paths);
+        let deadline = Instant::now() + FORWARD_PATIENCE;
+        loop {
+            // SAFETY: valid NUL-terminated name. The handle is kept for the life of the process
+            // on purpose: the mutex existing is what marks the primary instance.
+            let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+            let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if mutex.is_null() {
+                tracing::warn!("single-instance mutex unavailable; running on its own");
+                return Startup::Primary(Listener::standalone());
+            }
+            if !already {
+                break;
+            }
             // SAFETY: our own handle to the existing mutex; the primary keeps it alive.
             unsafe { CloseHandle(mutex) };
-            if forward(&pipe_name, encode_paths(paths).as_bytes()) {
+            // Another process is the primary: hand it the files. If it is still starting (or
+            // shutting down) keep trying; once it exits the mutex becomes ours.
+            if send(&pipe_name, payload.as_bytes()) {
                 return Startup::Forwarded;
             }
-            tracing::warn!("running vide instance did not answer; opening a separate window");
-            return Startup::Primary(Listener::standalone());
+            if Instant::now() >= deadline {
+                tracing::warn!("running vide instance did not answer; opening a separate window");
+                return Startup::Primary(Listener::standalone());
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
         let name = wide(&pipe_name);
         let first = create_instance(&name, true);
@@ -390,11 +421,32 @@ mod windows_impl {
         })
     }
 
-    pub fn serve<F>(pipe: Pipe, on_open: F)
+    /// The thread that serves the pipe.
+    pub struct Server {
+        closing: Arc<AtomicBool>,
+        thread: JoinHandle<()>,
+    }
+
+    impl Server {
+        pub fn stop(self) {
+            self.closing.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while !self.thread.is_finished() && Instant::now() < deadline {
+                // It waits in one of the calls below, or is about to.
+                // SAFETY: the handle of a thread that `self.thread` keeps open.
+                unsafe { CancelSynchronousIo(self.thread.as_raw_handle() as HANDLE) };
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    pub fn serve<F>(pipe: Pipe, on_open: F) -> Option<Server>
     where
         F: Fn(Vec<PathBuf>) + Send + 'static,
     {
-        let _ = std::thread::Builder::new()
+        let closing = Arc::new(AtomicBool::new(false));
+        let closed = closing.clone();
+        let thread = std::thread::Builder::new()
             .name("vide-single-instance".into())
             .spawn(move || {
                 let mut handle = pipe.handle as HANDLE;
@@ -436,6 +488,9 @@ mod windows_impl {
                     // SAFETY: our instance; a fresh one replaces it (the first instance flag
                     // is only needed once, to claim the name).
                     unsafe { CloseHandle(handle) };
+                    if closed.load(Ordering::Acquire) {
+                        return;
+                    }
                     loop {
                         handle = create_instance(&pipe.name, false);
                         if handle != INVALID_HANDLE_VALUE {
@@ -444,7 +499,9 @@ mod windows_impl {
                         std::thread::sleep(Duration::from_millis(250));
                     }
                 }
-            });
+            })
+            .ok()?;
+        Some(Server { closing, thread })
     }
 }
 
@@ -492,6 +549,7 @@ mod tests {
         // Every thread returned; the forwarded ones connected to the bound (not yet served)
         // socket's backlog. Serve it now.
         let mut primaries = 0;
+        let mut listening = None;
         for (i, r) in results {
             if let Startup::Primary(listener) = r {
                 primaries += 1;
@@ -500,9 +558,9 @@ mod tests {
                     "launch {i} became primary without a socket"
                 );
                 let tx = tx.clone();
-                listener.start(move |paths| {
+                listening = Some(listener.start(move |paths| {
                     let _ = tx.send(paths);
-                });
+                }));
             }
         }
         assert_eq!(primaries, 1);
@@ -511,6 +569,9 @@ mod tests {
             .collect();
         got.sort();
         assert_eq!(got.len(), 5);
+        // A primary about to exit takes no more files.
+        listening.unwrap().stop();
+        assert!(!unix_impl::send(&dir.join("vide.sock"), b"/late.mp4\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -521,7 +582,7 @@ mod tests {
     fn simultaneous_launches_elect_one_primary_windows() {
         let scope = format!("test-{}", std::process::id());
         let (tx, rx) = std::sync::mpsc::channel();
-        let primaries: usize = (0..6)
+        let mut primaries: Vec<Listening> = (0..6)
             .map(|i| {
                 let scope = scope.clone();
                 let tx = tx.clone();
@@ -534,24 +595,28 @@ mod tests {
                                 "launch {i}: primary without a pipe"
                             );
                             // Serve right away: forwarders are waiting on the pipe.
-                            listener.start(move |paths| {
+                            Some(listener.start(move |paths| {
                                 let _ = tx.send(paths);
-                            });
-                            1
+                            }))
                         }
-                        Startup::Forwarded => 0,
+                        Startup::Forwarded => None,
                     }
                 })
             })
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|h| h.join().unwrap())
-            .sum();
-        assert_eq!(primaries, 1);
+            .filter_map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(primaries.len(), 1);
         let mut got: Vec<PathBuf> = (0..5)
             .flat_map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
             .collect();
         got.sort();
         assert_eq!(got.len(), 5);
+        // A primary about to exit takes no more files.
+        primaries[0].stop();
+        let pipe = format!(r"\\.\pipe\vide-single-instance-{scope}");
+        assert!(!windows_impl::send(&pipe, b"C:\\late.mp4\n"));
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
     }
 }

@@ -1,11 +1,13 @@
 mod cuts;
 mod diagnostics;
 mod exports;
+mod next_file;
 pub use cuts::Segment;
 #[cfg(test)]
 pub use exports::ResultRow;
 mod player;
 mod previews;
+mod stills;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use ffmpeg_worker::{
     ExportProgress, ExportResult, ToolPaths, default_clip_output_path, detect_hardware_encoders,
@@ -15,9 +17,9 @@ use media_core::{
     CodecCapabilityTable, EncoderProfileTable, ExportOptions, ExportPlan, FileFingerprint,
     FrameIndex, FrameRef, GifSettings, MediaProbeInfo, PlaybackBackend, PlaybackCommand,
     PlaybackEvent, PlaybackSnapshot, PlaybackState, RequestedExportMode, SeekMode, StepDirection,
-    TrimSelection, VideoFitMode,
+    TrackKind, TrimSelection, VideoFitMode,
 };
-use media_index::{build_frame_index, probe_media};
+use media_index::{build_frame_index, mp4::index_from_header, probe_media};
 use media_library::{AppSettings, MediaLibrary, RecentItem, SavedPlaybackPosition};
 use navigation::FolderContext;
 use playback_mpv::MpvBackend;
@@ -26,9 +28,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+pub use stills::{Run, Still};
 
 /// How long the controls stay after the last reason to show them.
 pub const HUD_HOLD: Duration = Duration::from_millis(2100);
+/// How long the last picture of one video stays for the first one of the next. Most are there by
+/// then, and darkening it for a moment is only a flicker.
+const SWITCH_PATIENCE: Duration = Duration::from_millis(300);
+/// How long a picture stays covered while its window takes another size. Windows does that at
+/// once.
+const RESIZE_TAKES: Duration = Duration::from_millis(if cfg!(windows) { 0 } else { 45 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePopover {
@@ -214,6 +223,8 @@ pub struct AppState {
     pub cuts: cuts::CutEditor,
     pub player: player::Player,
     pub previews: previews::Previews,
+    stills: stills::Stills,
+    next_file: next_file::NextFile,
     pub queue: exports::Queue,
     pub quick_draft: media_library::QuickExport,
     pub custom: media_core::CustomSettings,
@@ -469,6 +480,8 @@ impl AppState {
             cuts: Default::default(),
             player: Default::default(),
             previews: Default::default(),
+            stills: Default::default(),
+            next_file: Default::default(),
             queue: Default::default(),
             quick_draft: settings.quick.clone(),
             custom: Default::default(),
@@ -689,9 +702,12 @@ impl AppState {
 
         self.note_recent(&path);
         self.reset_player(&path);
+        self.reset_stills();
+        self.leave_next_file();
         self.export_running = false;
         self.cuts = Default::default();
         self.previews.reset();
+        self.stop_preparing();
         let from_landing = self.snapshot.path.is_none() || self.loading_from_landing;
 
         self.index_cancel.store(true, Ordering::Relaxed);
@@ -738,7 +754,8 @@ impl AppState {
             self.load_fade_alpha = 0.0;
         } else {
             // Smooth video-to-video transition (Next/Prev, external double-click, drag-drop, Ctrl+O):
-            // fade cleanly into #121316 while mpv decodes the new file in parallel, then reveal!
+            // the picture stays until mpv has the first one of the new file. If that takes long,
+            // fade cleanly into #121316, then reveal!
             self.switching_video = true;
             self.switch_target_path = Some(path.clone());
             self.switch_started_at = Some(Instant::now());
@@ -747,17 +764,7 @@ impl AppState {
         self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
         self.poke_hud();
 
-        // Files start at 0 unless "Resume playback" is on. Positions are saved every 5 s and on
-        // switch/quit either way; a file watched to its last 3 s is saved as 0.
-        let resume_secs = if !self.settings.resume_playback {
-            None
-        } else {
-            self.library
-                .as_ref()
-                .and_then(|l| l.load_position(&path).ok().flatten())
-                .map(|p| p.position_secs)
-                .filter(|s| s.is_finite() && *s > 1.0)
-        };
+        let resume_secs = self.resume_secs(&path);
         if let Some(secs) = resume_secs {
             self.snapshot.position_secs = secs;
         }
@@ -783,64 +790,66 @@ impl AppState {
         self.start_background_indexing(path);
     }
 
+    /// Files start at 0 unless "Resume playback" is on. Positions are saved every 5 s and on
+    /// switch/quit either way; a file watched to its last 3 s is saved as 0.
+    fn resume_secs(&self, path: &Path) -> Option<f64> {
+        let library = self
+            .library
+            .as_ref()
+            .filter(|_| self.settings.resume_playback)?;
+        let saved = library.load_position(path).ok().flatten()?.position_secs;
+        (saved.is_finite() && saved > 1.0).then_some(saved)
+    }
+
     /// True once a file is loaded and ready to display (i.e. not waiting on the main menu for first frame).
     pub fn is_video_view_active(&self) -> bool {
         self.snapshot.path.is_some() && !self.loading_from_landing
     }
 
     pub fn is_audio_only(&self) -> bool {
+        let has = |kind| self.snapshot.tracks.iter().any(|t| t.kind == kind);
         self.snapshot.path.is_some()
             && self.current_probe.as_ref().map_or_else(
-                || self.snapshot.video_width == 0 && !self.snapshot.audio_codec.is_empty(),
+                || has(TrackKind::Audio) && !has(TrackKind::Video),
                 |probe| probe.video.is_none() && !probe.audio_streams.is_empty(),
             )
     }
 
-    /// Called by `main.rs` once libmpv has rendered an actual video frame into `VideoFbo`.
-    /// Fits the window cleanly behind a brief flat `#121316` canvas, then performs a clean simple fade!
-    pub fn notify_video_frame_rendered(&mut self) {
+    /// Called by `main.rs` once there is a picture of the file that was opened, before it is
+    /// drawn, or the file turns out to be a sound file. `fit` gives the window the shape of the
+    /// picture and tells whether that changed the window's size.
+    pub fn show_first_picture(&mut self, fit: impl FnOnce((u32, u32)) -> bool) {
         let dims = (self.snapshot.video_width, self.snapshot.video_height);
-        if self.loading_from_landing {
-            if dims.0 > 0 && dims.1 > 0 {
-                self.loading_from_landing = false;
-                self.direct_launch_loading = false;
-                self.loading_path = None;
-                self.loading_started_at = None;
-                self.last_fitted_dims = dims;
-                self.pending_aspect_fit = Some(dims);
-                // Hold solid #121316 veil for 45 ms while Win32 finishes aspect resize, then fade cleanly!
-                self.load_fade_hold_until = Some(Instant::now() + Duration::from_millis(45));
-                self.load_fade_t = 1.0;
-                self.load_fade_alpha = 1.0;
-                self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
-                self.poke_hud();
-            }
+        let only_sound = self.is_audio_only();
+        let from_menu = self.loading_from_landing && !self.direct_launch_loading;
+        let expected = self.loading_from_landing
+            || self.switching_video && self.snapshot.path == self.switch_target_path;
+        if !expected || !only_sound && (dims.0 == 0 || dims.1 == 0) {
             return;
         }
+        self.loading_from_landing = false;
+        self.direct_launch_loading = false;
+        self.loading_path = None;
+        self.loading_started_at = None;
+        self.switching_video = false;
+        self.switch_target_path = None;
+        self.switch_started_at = None;
 
-        if self.switching_video
-            && self.snapshot.path.as_ref() == self.switch_target_path.as_ref()
-            && dims.0 > 0
-            && dims.1 > 0
-        {
-            let prev_dims = self.last_fitted_dims;
-            let same_dims = prev_dims == dims;
-            self.switching_video = false;
-            self.switch_target_path = None;
-            self.switch_started_at = None;
+        // Where the picture replaces the menu, one of another shape, or the veil that covers a
+        // slow file, it fades in cleanly from #121316. Otherwise it is simply there.
+        let resized = !only_sound && fit(dims);
+        if !only_sound {
             self.last_fitted_dims = dims;
-            self.pending_aspect_fit = Some(dims);
-            // Brief subtle dip (0 ms hold when dimensions match, 16 ms when window resizes)
-            self.load_fade_t = self.load_fade_t.max(0.68);
-            self.load_fade_alpha = ease_out_quad(self.load_fade_t);
-            self.load_fade_hold_until = if same_dims {
-                None
-            } else {
-                Some(Instant::now() + Duration::from_millis(16))
-            };
-            self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
-            self.poke_hud();
         }
+        if from_menu {
+            self.load_fade_t = 1.0;
+        } else if resized || self.load_fade_t > 0.0 {
+            self.load_fade_t = self.load_fade_t.max(0.68);
+        }
+        self.load_fade_alpha = ease_out_quad(self.load_fade_t);
+        self.load_fade_hold_until = resized.then(|| Instant::now() + RESIZE_TAKES);
+        self.arrow_reveal_until = Instant::now() + Duration::from_millis(2200);
+        self.poke_hud();
     }
 
     /// Enter inline title editing mode for the currently playing video (edits file stem cleanly).
@@ -931,6 +940,7 @@ impl AppState {
             let was_paused = self.snapshot.state != PlaybackState::Playing;
             let _ = b.send(PlaybackCommand::Stop);
             self.previews.reset();
+            self.stop_preparing();
             self.rename_hold = Some((old_path.clone(), self.snapshot.title.clone()));
             let tx = self.bg_tx.clone();
             let wake = self.wakeup.clone();
@@ -982,6 +992,7 @@ impl AppState {
             b.note_renamed(old_path, &new_path, &new_filename);
         }
         self.previews.reset();
+        self.stop_preparing();
         self.snapshot.path = Some(new_path.clone());
         self.snapshot.title = new_filename.clone();
         self.title_upper = new_filename.to_uppercase();
@@ -1027,11 +1038,12 @@ impl AppState {
         let wake = self.wakeup.clone();
         let persist = self.persist.clone();
         std::thread::spawn(move || {
-            // The cache read (a blob of megabytes for long files) runs here, on its own
-            // connection, never on the UI thread.
-            let cached_idx = MediaLibrary::open_default()
-                .ok()
-                .and_then(|l| l.load_frame_index(&path, fp).ok().flatten());
+            // The header of an MP4 file is read faster than a stored index (a blob of megabytes
+            // for long files). That happens on its own connection, never on the UI thread.
+            let known_idx = index_from_header(&path).or_else(|| {
+                let library = MediaLibrary::open_default().ok()?;
+                library.load_frame_index(&path, fp).ok().flatten()
+            });
             if cancel.load(Ordering::Acquire) {
                 return;
             }
@@ -1048,7 +1060,7 @@ impl AppState {
                 });
                 wake();
             }
-            let (index, error) = if let Some(idx) = cached_idx {
+            let (index, error) = if let Some(idx) = known_idx {
                 (Some(idx), None)
             } else if audio_only {
                 (None, None)
@@ -1080,6 +1092,7 @@ impl AppState {
         {
             self.folder.select(&prev);
             self.open_single_file(prev, true, false);
+            self.go_backwards(true);
         }
     }
 
@@ -1091,6 +1104,7 @@ impl AppState {
         {
             self.folder.select(&next);
             self.open_single_file(next, true, false);
+            self.go_backwards(false);
         }
     }
 
@@ -1162,9 +1176,29 @@ impl AppState {
         self.set_volume_percent(self.volume_percent() + delta);
     }
 
-    pub fn send_cmd(&mut self, cmd: PlaybackCommand) {
+    pub fn send_cmd(&mut self, mut cmd: PlaybackCommand) {
         let mut persist_audio = false;
         match &cmd {
+            PlaybackCommand::Seek { target_secs, mode } => {
+                let (secs, mode) = (*target_secs, *mode);
+                self.leave_still();
+                cmd = self.player_seek(secs, mode);
+            }
+            PlaybackCommand::StepFrame(_) => {
+                self.leave_still();
+                self.note_step();
+            }
+            PlaybackCommand::Play => self.play_from_still(),
+            PlaybackCommand::TogglePause if self.snapshot.state != PlaybackState::Playing => {
+                self.play_from_still()
+            }
+            PlaybackCommand::Pause | PlaybackCommand::TogglePause => self.leave_still(),
+            PlaybackCommand::Stop => self.reset_stills(),
+            PlaybackCommand::SelectSubtitleTrack(_)
+            | PlaybackCommand::AddExternalSubtitle(_)
+            | PlaybackCommand::SetRotation(_)
+            | PlaybackCommand::SetVideoFitMode(_)
+            | PlaybackCommand::SetHardwareDecode(_) => self.drop_stills(),
             PlaybackCommand::SetMute(m) => {
                 self.snapshot.muted = *m;
                 self.settings.muted = *m;
@@ -1175,10 +1209,18 @@ impl AppState {
                 self.settings.volume = *v;
             }
             PlaybackCommand::SetRate(rate) => self.snapshot.rate = *rate,
-            PlaybackCommand::SeekRelative { delta_secs, .. } => {
+            PlaybackCommand::SeekRelative { delta_secs, mode } => {
                 self.player.seek_origin = Some(self.display_position_secs());
                 let dur = self.snapshot.duration_secs.max(0.0);
                 let target = (self.display_position_secs() + *delta_secs).clamp(0.0, dur);
+                if self.stepped_to().is_some() {
+                    // The player may still be where the steps began.
+                    cmd = PlaybackCommand::Seek {
+                        target_secs: target,
+                        mode: *mode,
+                    };
+                }
+                self.leave_still();
                 self.seek_display_lock = Some((target, Instant::now()));
                 self.playhead_anchor = None;
                 self.scrub_preview_secs = target;
@@ -1304,7 +1346,10 @@ impl AppState {
         } else if let Some((target, _)) = self.seek_display_lock {
             target
         } else {
-            self.snapshot.position_secs
+            self.stepped_to()
+                .zip(self.current_index.as_ref())
+                .and_then(|(f, idx)| pb_secs(idx, f, self.playback_origin_us))
+                .unwrap_or(self.snapshot.position_secs)
         }
     }
 
@@ -1349,47 +1394,32 @@ impl AppState {
             self.last_scrub_target = cur;
             self.last_scrub_instant = Instant::now();
             self.scrub_refine_at = None;
+            self.begin_drag();
         }
     }
 
-    /// Velocity-aware adaptive dual-speed scrub:
-    /// - Active dragging -> fast `SeekMode::Keyframe` (~9 ms, 100+ FPS!) + 90 ms stillness exact refine
-    /// - Slow precision crawl near a keyframe (<= 60 frames) -> `SeekMode::Accurate` for exact inspection
+    /// Follow the pointer of a drag, see `drag_to`. The exact frame comes when it rests.
     pub fn scrub_to_adaptive(&mut self, target_secs: f64) {
-        let dur = self.snapshot.duration_secs.max(0.0);
-        let clamped = target_secs.clamp(0.0, dur);
+        let clamped = target_secs.clamp(0.0, self.snapshot.duration_secs.max(0.0));
+        let moved = (clamped - self.last_scrub_target).abs();
+        if moved == 0.0 {
+            return;
+        }
         let now = Instant::now();
         let dt = (now - self.last_scrub_instant)
             .as_secs_f64()
             .clamp(0.004, 0.25);
-        let delta = (clamped - self.last_scrub_target).abs();
-        let vel_secs = delta / dt;
-        self.scrub_preview_secs = clamped;
-        self.seek_display_lock = Some((clamped, now));
-
-        // Only run Accurate mid-drag when crawling very slowly AND close to a keyframe (avoid GOP stalls!)
-        let origin = self.playback_origin_us;
-        let near_keyframe = self.current_index.as_ref().is_some_and(|idx| {
-            let Some(f) = frame_at(idx, clamped, origin) else {
-                return false;
-            };
-            let prev_kf = idx.last_keyframe_at_or_before(f).unwrap_or(0);
-            f.saturating_sub(prev_kf) <= 60
-        });
-        let slow_crawl = vel_secs <= 0.65 && delta < 0.08 && near_keyframe;
-
-        let mode = if slow_crawl {
-            self.scrub_refine_at = None;
-            SeekMode::Accurate
-        } else {
-            self.scrub_refine_at = Some(now + Duration::from_millis(90));
-            SeekMode::Keyframe
-        };
         self.last_scrub_target = clamped;
         self.last_scrub_instant = now;
-        self.seek_to(clamped, mode);
-        if let Some(b) = &self.backend {
-            b.flush_pending_seek();
+        self.scrub_preview_secs = clamped;
+        self.scrub_refine_at = Some(now + Duration::from_millis(90));
+        if let Some(mode) = self.drag_to(clamped, moved / dt) {
+            self.seek_to(clamped, mode);
+            if let Some(b) = &self.backend {
+                b.flush_pending_seek();
+            }
+        } else {
+            self.expect_position(clamped);
         }
     }
 
@@ -1406,13 +1436,17 @@ impl AppState {
         if let Some(t) = final_target_secs {
             let clamped = t.clamp(0.0, self.snapshot.duration_secs.max(0.0));
             self.scrub_preview_secs = clamped;
-            self.seek_display_lock = Some((clamped, Instant::now()));
-            self.seek_to(clamped, SeekMode::Accurate);
+            if self.player_will_show(clamped) {
+                self.expect_position(clamped);
+            } else {
+                self.seek_exact(clamped);
+            }
             self.playhead_anchor = Some(clamped);
             if let Some(b) = &self.backend {
                 b.flush_pending_seek();
             }
         }
+        self.end_drag();
         if self.plan_dirty_while_dragging {
             self.plan_dirty_while_dragging = false;
             self.recompute_export_plan();
@@ -1432,8 +1466,7 @@ impl AppState {
         self.last_scrub_target = clamped;
         self.last_scrub_instant = now;
         self.scrub_refine_at = None;
-        self.seek_display_lock = Some((clamped, now));
-        self.seek_to(clamped, SeekMode::Accurate);
+        self.seek_exact(clamped);
         self.playhead_anchor = Some(clamped);
         if let Some(b) = &self.backend {
             b.flush_pending_seek();
@@ -1442,14 +1475,34 @@ impl AppState {
 
     pub fn seek_to(&mut self, target_secs: f64, mode: SeekMode) {
         let clamped = target_secs.clamp(0.0, self.snapshot.duration_secs.max(0.0));
-        self.seek_display_lock = Some((clamped, Instant::now()));
-        self.playhead_anchor = None;
         self.send_cmd(PlaybackCommand::Seek {
             target_secs: clamped,
             mode,
         });
+        self.expect_position(clamped);
+    }
+
+    /// Seek to the frame shown at `secs`. mpv itself would take the first one that starts
+    /// after that.
+    fn seek_exact(&mut self, secs: f64) {
+        let origin = self.playback_origin_us;
+        let index = self.current_index.as_ref().filter(|idx| idx.reliable);
+        let to = index.and_then(|idx| {
+            let frame = frame_at(idx, secs, origin)?;
+            Some((frame, stills::frame_seek_secs(idx, frame, origin)?))
+        });
+        if !to.is_some_and(|(frame, _)| self.await_still(frame)) {
+            self.seek_to(to.map_or(secs, |(_, start)| start), SeekMode::Accurate);
+        }
+        self.expect_position(secs);
+    }
+
+    /// Show the playhead at `secs` until the player gets there.
+    fn expect_position(&mut self, secs: f64) {
+        self.seek_display_lock = Some((secs, Instant::now()));
+        self.playhead_anchor = None;
         if let Some(idx) = &self.current_index
-            && let Some(f) = frame_at(idx, clamped, self.playback_origin_us)
+            && let Some(f) = frame_at(idx, secs, self.playback_origin_us)
         {
             self.current_frame_idx = f;
         }
@@ -1458,12 +1511,13 @@ impl AppState {
     pub fn seek_to_frame(&mut self, frame_idx: usize, mode: SeekMode) {
         if let Some(idx) = &self.current_index
             && let Some(secs) = pb_secs(idx, frame_idx, self.playback_origin_us)
+            && let Some(exact) = stills::frame_seek_secs(idx, frame_idx, self.playback_origin_us)
         {
             self.current_frame_idx = frame_idx;
             if mode == SeekMode::Keyframe {
                 self.scrub_to_adaptive(secs);
             } else {
-                self.seek_to(secs, mode);
+                self.seek_to(exact, mode);
             }
         }
     }
@@ -1472,14 +1526,18 @@ impl AppState {
         if self.is_audio_only() {
             return;
         }
-        if self.snapshot.state == PlaybackState::Playing {
+        if self.plays() {
             self.send_cmd(PlaybackCommand::Pause);
         }
         if let Some(idx) = &self.current_index
             && idx.reliable
             && !idx.is_empty()
         {
-            let cur = frame_at(idx, self.snapshot.position_secs, self.playback_origin_us)
+            // Steps add up even while the player is still on its way to the one before.
+            let at = self.display_position_secs();
+            let cur = self
+                .stepped_to()
+                .or_else(|| frame_at(idx, at, self.playback_origin_us))
                 .unwrap_or(self.current_frame_idx);
             let next = match dir {
                 StepDirection::Forward => (cur + 1).min(idx.len() - 1),
@@ -1492,8 +1550,13 @@ impl AppState {
                 .backend
                 .as_ref()
                 .is_some_and(|b| !b.is_seek_in_flight())
-                && self.seek_display_lock.is_none();
-            if dir == StepDirection::Forward && next == cur + 1 && settled {
+                && self.seek_display_lock.is_none()
+                && self.stepped_to().is_none();
+            let decodes_one = dir == StepDirection::Forward && next == cur + 1 && settled;
+            if next != cur && self.step_to_still(next, decodes_one) {
+                return;
+            }
+            if decodes_one {
                 self.current_frame_idx = next;
                 self.send_cmd(PlaybackCommand::StepFrame(StepDirection::Forward));
                 return;
@@ -1835,11 +1898,13 @@ impl AppState {
         }
         if self.dragging_trim_handle && !self.save_sheet_open {
             self.cached_plan = None;
+            self.stop_preparing();
             return;
         }
         let picked = self.export_selections();
         let Some(index) = self.current_index.as_ref() else {
             self.cached_plan = None;
+            self.stop_preparing();
             return;
         };
         let opts = self.current_export_options();
@@ -1855,6 +1920,7 @@ impl AppState {
                 false,
             )
         });
+        self.plan_preparing(picked, opts);
     }
 
     fn ensure_valid_trim_bounds(&mut self) {
@@ -1869,13 +1935,16 @@ impl AppState {
     }
 
     pub fn poll(&mut self) {
-        // Fire deferred exact-frame scrub refine if user steadied pointer
+        // The pointer of a drag rests: show its exact frame, unless that is on its way.
         if let Some(at) = self.scrub_refine_at
             && Instant::now() >= at
+            && (!self.catches_pointer() || at.elapsed() > Duration::from_millis(500))
         {
             self.scrub_refine_at = None;
             let target = self.scrub_preview_secs;
-            self.seek_to(target, SeekMode::Accurate);
+            if !self.player_will_show(target) {
+                self.seek_exact(target);
+            }
         }
 
         // Immediately flush any coalesced scrub seek as soon as previous frame finished decoding
@@ -1907,7 +1976,10 @@ impl AppState {
             let pos = b.position_secs_fast();
             if pos.to_bits() != self.last_indexed_pos_bits {
                 self.last_indexed_pos_bits = pos.to_bits();
-                if let Some(f) = frame_at(idx, pos, self.playback_origin_us) {
+                if self.stepped_to().is_none()
+                    && !self.dragging()
+                    && let Some(f) = frame_at(idx, pos, self.playback_origin_us)
+                {
                     self.current_frame_idx = f;
                 }
             }
@@ -1963,6 +2035,8 @@ impl AppState {
                 self.seek_display_lock = None;
             }
         }
+
+        self.poll_stills();
 
         if self.is_audio_only() {
             // Audio has no frame bounds or aspect ratio, even after switching from video.
@@ -2239,6 +2313,7 @@ impl AppState {
         }
 
         self.prepare_previews();
+        self.prepare_parts();
         if let Some(rx) = &self.export_progress_rx {
             let mut latest = None;
             while let Ok(p) = rx.try_recv() {
@@ -2477,7 +2552,11 @@ impl AppState {
         );
 
         // Clean simple fade-in from #121316 after video aspect fit settles (ZERO vertical jump!)
-        if self.switching_video {
+        if self.switching_video
+            && self
+                .switch_started_at
+                .is_some_and(|at| at.elapsed() >= SWITCH_PATIENCE)
+        {
             // Ultra-snappy 45 ms dip while mpv decodes the new video in parallel
             self.load_fade_t = move_linear(self.load_fade_t, 1.0, dt_secs / 0.045);
         } else {
@@ -2578,7 +2657,8 @@ impl AppState {
             || self.scrubbing_seek
             || self.dragging_trim_handle
             || self.scrub_refine_at.is_some()
-            || self.seek_display_lock.is_some();
+            || self.seek_display_lock.is_some()
+            || self.stills_moving();
 
         if animating {
             return RepaintHint::HighRefresh;
@@ -2625,6 +2705,15 @@ impl AppState {
             .map(|at| at.saturating_duration_since(now));
         if self.arrow_reveal_until > now && !self.ui_manually_hidden {
             let d = self.arrow_reveal_until.saturating_duration_since(now);
+            soonest = Some(soonest.map_or(d, |s| s.min(d)));
+        }
+        let due = [
+            self.preparing_due(),
+            self.stills_due(),
+            self.next_file_due(),
+        ];
+        for at in due.into_iter().flatten() {
+            let d = at.saturating_duration_since(now);
             soonest = Some(soonest.map_or(d, |s| s.min(d)));
         }
         if let Some(t) = &self.toast {
@@ -2770,6 +2859,7 @@ impl AppState {
     /// Stop playback and show the main menu.
     fn return_to_main_menu(&mut self) {
         self.previews.reset();
+        self.stop_preparing();
         self.index_cancel.store(true, Ordering::Relaxed);
         self.trim_mode = false;
         self.trim_time_edits = [None, None];
@@ -2900,13 +2990,13 @@ impl AppState {
                     .snapshot
                     .tracks
                     .iter()
-                    .find(|t| t.kind == media_core::TrackKind::Audio && t.selected)
+                    .find(|t| t.kind == TrackKind::Audio && t.selected)
                     .map(|t| t.id),
                 subtitle_track: self
                     .snapshot
                     .tracks
                     .iter()
-                    .find(|t| t.kind == media_core::TrackKind::Subtitle && t.selected)
+                    .find(|t| t.kind == TrackKind::Subtitle && t.selected)
                     .map(|t| t.id),
                 rate: self.player.held_rate.unwrap_or(self.snapshot.rate),
             },
@@ -2933,7 +3023,7 @@ impl AppState {
             .snapshot
             .tracks
             .iter()
-            .filter(|t| t.kind == media_core::TrackKind::Subtitle)
+            .filter(|t| t.kind == TrackKind::Subtitle)
             .collect();
         if sub_tracks.is_empty() {
             return None;
@@ -3199,5 +3289,83 @@ mod playback_origin_tests {
         }
         // Without the origin, an mpv position of 1.0233 s (frame 30) would resolve to frame 0.
         assert_eq!(frame_at(&idx, 1.023_223, 0), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod first_picture_tests {
+    use super::*;
+    use media_core::TrackInfo;
+
+    /// The player has just opened a file with these tracks, after another one.
+    fn opened(tracks: &[TrackKind]) -> AppState {
+        let mut s = AppState::for_ui_test();
+        s.snapshot.path = Some("next.mp4".into());
+        s.switching_video = true;
+        s.switch_target_path = s.snapshot.path.clone();
+        s.last_fitted_dims = (1280, 720);
+        s.snapshot
+            .tracks
+            .extend(tracks.iter().map(|&kind| TrackInfo {
+                ff_index: None,
+                demux_id: None,
+                external: false,
+                id: 1,
+                kind,
+                title: None,
+                lang: None,
+                codec: None,
+                selected: true,
+                is_default: true,
+                is_forced: false,
+            }));
+        s
+    }
+
+    #[test]
+    fn a_picture_is_covered_only_if_something_jumps() {
+        let video = |resized| {
+            let mut s = opened(&[TrackKind::Audio, TrackKind::Video]);
+            (s.snapshot.video_width, s.snapshot.video_height) = (1920, 1080);
+            s.show_first_picture(|dims| {
+                assert_eq!(dims, (1920, 1080));
+                resized
+            });
+            assert!(!s.switching_video);
+            assert_eq!(s.last_fitted_dims, (1920, 1080));
+            s
+        };
+        assert_eq!(video(false).load_fade_alpha, 0.0);
+        assert!(video(true).load_fade_alpha > 0.8);
+
+        let from_menu = |launched| {
+            let mut s = opened(&[TrackKind::Video]);
+            (s.snapshot.video_width, s.snapshot.video_height) = (1920, 1080);
+            s.switching_video = false;
+            s.loading_from_landing = true;
+            s.direct_launch_loading = launched;
+            s.show_first_picture(|_| false);
+            assert!(s.is_video_view_active());
+            s.load_fade_alpha
+        };
+        assert_eq!(from_menu(false), 1.0);
+        assert_eq!(from_menu(true), 0.0);
+    }
+
+    #[test]
+    fn a_picture_waits_for_its_size_and_sound_for_nothing() {
+        let mut s = opened(&[TrackKind::Audio, TrackKind::Video]);
+        s.show_first_picture(|_| panic!("fitted to a picture of unknown size"));
+        assert!(s.switching_video && !s.is_audio_only());
+
+        let mut s = opened(&[TrackKind::Audio]);
+        s.show_first_picture(|_| panic!("fitted to a sound file"));
+        assert!(!s.switching_video && s.is_audio_only());
+        assert_eq!(s.load_fade_alpha, 0.0);
+
+        // Nothing is known about the file yet.
+        let mut s = opened(&[]);
+        s.show_first_picture(|_| panic!("fitted to nothing"));
+        assert!(s.switching_video && !s.is_audio_only());
     }
 }

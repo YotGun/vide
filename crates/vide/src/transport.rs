@@ -1,5 +1,6 @@
 //! Publish changes to the platform media session. The OS runs its own clock.
 use super::*;
+use raw_window_handle::HasWindowHandle;
 use souvlaki::{
     MediaControlEvent as Event, MediaControls, MediaMetadata, MediaPlayback, MediaPosition,
     PlatformConfig, SeekDirection,

@@ -449,6 +449,17 @@ impl MediaLibrary {
         Ok(res)
     }
 
+    /// Indexes of MP4 files used to be stored as well. Those are read faster from the files, and
+    /// were most of the database.
+    pub fn drop_old_frame_indexes(&self) -> Result<(), LibraryError> {
+        let version = "PRAGMA user_version";
+        if self.conn.query_row(version, [], |r| r.get::<_, i64>(0))? == 0 {
+            self.conn
+                .execute_batch("DELETE FROM frame_indexes; VACUUM; PRAGMA user_version = 1;")?;
+        }
+        Ok(())
+    }
+
     pub fn cache_frame_index(
         &self,
         path: &Path,
@@ -766,6 +777,13 @@ mod tests {
             .unwrap();
         let legacy = lib.load_frame_index(path, fp).unwrap().unwrap();
         assert_eq!(legacy.entries, idx.entries);
+
+        // Indexes of older versions go once. Newer ones stay.
+        lib.drop_old_frame_indexes().unwrap();
+        assert!(lib.load_frame_index(path, fp).unwrap().is_none());
+        lib.cache_frame_index(path, fp, &idx).unwrap();
+        lib.drop_old_frame_indexes().unwrap();
+        assert!(lib.load_frame_index(path, fp).unwrap().is_some());
     }
 
     #[test]

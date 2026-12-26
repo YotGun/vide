@@ -28,13 +28,15 @@ trust_keyframe_flag = true
 smart_render = false
 encode = true
 
+# MP4 and MOV only: every keyframe carries its own sequence header, so encoded and copied packets
+# can follow each other in one track.
 [[codecs]]
 name = "av1"
 decode = true
 hardware_decode = true
 copy_trim = true
 trust_keyframe_flag = true
-smart_render = false
+smart_render = true
 encode = true
 
 [[codecs]]

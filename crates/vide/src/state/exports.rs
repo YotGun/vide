@@ -1,4 +1,5 @@
 use super::*;
+use ffmpeg_worker::PartCache;
 use media_library::QuickExport;
 use std::collections::VecDeque;
 
@@ -36,6 +37,28 @@ pub struct Queue {
     pub error: Option<String>,
     pub copied: Option<(PathBuf, Instant)>,
     worker: Option<std::thread::JoinHandle<()>>,
+    ahead: Ahead,
+}
+
+/// The parts of the planned export that have to be encoded are made while the user is still
+/// looking, so that saving it takes no longer than copying the rest.
+#[derive(Default)]
+struct Ahead {
+    cache: Arc<PartCache>,
+    /// What the parts depend on, with the encoder.
+    made_for: Option<(Vec<TrimSelection>, ExportOptions, Option<String>)>,
+    /// When the marks will have been at rest for long enough.
+    due: Option<Instant>,
+    cancel: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Ahead {
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.made_for = None;
+        self.due = None;
+    }
 }
 
 impl Job {
@@ -349,6 +372,7 @@ impl AppState {
         self.queue.active = Some(job.clone());
         let tools = self.tools.clone();
         let (caps, encs) = (self.capabilities.clone(), self.encoders.clone());
+        let cache = self.queue.ahead.cache.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.export_cancel = cancel.clone();
         let (ptx, prx) = bounded(64);
@@ -389,6 +413,7 @@ impl AppState {
                     &caps,
                     &encs,
                     &job.hardware,
+                    &cache,
                     Some(&ptx),
                     &cancel,
                 )
@@ -465,9 +490,91 @@ impl AppState {
 
     pub fn stop_exports(&mut self) {
         self.cancel_export();
-        if let Some(worker) = self.queue.worker.take() {
+        self.stop_preparing();
+        let workers = [self.queue.worker.take(), self.queue.ahead.worker.take()];
+        for worker in workers.into_iter().flatten() {
             let _ = worker.join();
         }
+        // Its files have to go now: the process may end without dropping anything.
+        self.queue.ahead.cache = Default::default();
+    }
+
+    /// The planned export has changed, or its file is about to be closed.
+    pub(super) fn stop_preparing(&mut self) {
+        self.queue.ahead.stop();
+    }
+
+    /// Called whenever the plan has been made again.
+    pub(super) fn plan_preparing(&mut self, picked: Vec<TrimSelection>, options: ExportOptions) {
+        const REST: Duration = Duration::from_millis(400);
+        let plan = self.cached_plan.as_ref();
+        let ahead = &mut self.queue.ahead;
+        let Some(plan) = plan.filter(|p| ffmpeg_worker::can_prepare(p)) else {
+            return ahead.stop();
+        };
+        // Where the clip goes makes no difference.
+        let options = ExportOptions {
+            output_path: PathBuf::new(),
+            ..options
+        };
+        let new = Some((picked, options, plan.video_encoder.clone()));
+        if ahead.made_for != new {
+            ahead.stop();
+            ahead.made_for = new;
+            ahead.due = Some(Instant::now() + REST);
+        }
+    }
+
+    /// When the parts of the planned export should be encoded. The processor does a second of
+    /// video on the side. A graphics card does any amount, but a video that plays stutters when
+    /// another program begins to use the card. Whatever that rules out starts when the clip is
+    /// about to be saved.
+    pub(super) fn preparing_due(&self) -> Option<Instant> {
+        /// Pixels in a second of 1080p at 60 fps.
+        const FEW: usize = 60 * 1920 * 1080;
+        let plan = self.cached_plan.as_ref()?;
+        let aside = match plan.video_encoder.as_deref() {
+            None => true,
+            Some(encoder) if ffmpeg_worker::encoders::is_hardware_encoder(encoder) => !self.plays(),
+            Some(_) => {
+                let video = plan.probe.as_ref().and_then(|p| p.video.as_ref());
+                let frame = video.map_or(FEW, |v| v.width as usize * v.height as usize);
+                ffmpeg_worker::frames_to_encode(plan) * frame <= FEW
+            }
+        };
+        let ready = self.queue.active.is_none() && (aside || self.save_sheet_open);
+        self.queue.ahead.due.filter(|_| ready && self.trim_mode)
+    }
+
+    pub(super) fn prepare_parts(&mut self) {
+        if self.preparing_due().is_none_or(|due| Instant::now() < due) {
+            return;
+        }
+        self.queue.ahead.due = None;
+        let (Some(ffmpeg), Some(ffprobe)) = (self.tools.ffmpeg.clone(), self.tools.ffprobe.clone())
+        else {
+            return;
+        };
+        let (Some(plan), Some(index), Some(input)) = (
+            self.cached_plan.clone(),
+            self.current_index.clone(),
+            self.snapshot.path.clone(),
+        ) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ahead = &mut self.queue.ahead;
+        ahead.cancel = cancel.clone();
+        let cache = ahead.cache.clone();
+        ahead.worker = Some(std::thread::spawn(move || {
+            let made = ffmpeg_worker::prepare_export(
+                &ffmpeg, &ffprobe, &input, &plan, &index, &cache, &cancel,
+            );
+            // The export will find out for itself.
+            if let Err(e) = made {
+                tracing::debug!("nothing prepared for the export: {e}");
+            }
+        }));
     }
 }
 
@@ -695,33 +802,82 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    fn four_seconds_of_h264(s: &AppState, path: &Path) {
+        let made = std::process::Command::new(s.tools.ffmpeg.as_ref().unwrap())
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=320x180:r=30:d=4", "-g", "30"])
+            .args(["-preset", "ultrafast", "-c:v", "libx264"])
+            .arg(path)
+            .status();
+        assert!(made.unwrap().success());
+    }
+
+    #[test]
+    fn exact_cuts_are_encoded_once_the_marks_rest() {
+        let (mut s, dir) = fixture();
+        s.settings.quick.custom = false;
+        s.settings.quality_first_encoding = true;
+        let src = dir.join("Ahead.mp4");
+        four_seconds_of_h264(&s, &src);
+        set_file(&mut s, &src);
+        s.trim_mode = true;
+        s.set_marks((5, 100));
+        let due = s.preparing_due().unwrap();
+        // Pictures this large would keep the processor busy for a while.
+        let plan = s.cached_plan.as_mut().unwrap();
+        let video = plan.probe.as_mut().unwrap().video.as_mut().unwrap();
+        (video.width, video.height) = (7680, 4320);
+        assert_eq!(s.preparing_due(), None, "waits for the save sheet");
+        // To a graphics card that makes no difference, but whether the video plays does.
+        s.cached_plan.as_mut().unwrap().video_encoder = Some("h264_nvenc".into());
+        assert_eq!(s.preparing_due(), Some(due));
+        s.snapshot.state = PlaybackState::Playing;
+        assert_eq!(s.preparing_due(), None, "waits for a pause");
+        s.save_sheet_open = true;
+        assert_eq!(s.preparing_due(), Some(due));
+        s.save_sheet_open = false;
+        s.snapshot.state = PlaybackState::ReadyPaused;
+        s.recompute_export_plan();
+        assert_eq!(s.preparing_due(), Some(due), "nothing has changed");
+        s.set_marks((7, 100));
+        assert!(s.preparing_due().unwrap() > due);
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s
+            .queue
+            .ahead
+            .worker
+            .as_ref()
+            .is_none_or(|w| !w.is_finished())
+        {
+            assert!(Instant::now() < deadline);
+            s.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.quick_export();
+        while s.queue.count() > 0 {
+            assert!(Instant::now() < deadline);
+            s.poll();
+            if let Some(p) = &s.export_progress {
+                assert!(!p.stage.starts_with("Encoding"), "{}", p.stage);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let done = &s.queue.results[0];
+        assert!(done.retry.is_none(), "{}", done.status);
+        let cache = Arc::downgrade(&s.queue.ahead.cache);
+        s.stop_exports();
+        assert!(cache.upgrade().is_none(), "parts left behind");
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn cancelling_native_quick_export_clears_progress_and_records_cancelled() {
         let (mut s, dir) = fixture();
         s.settings.quick.custom = false;
         let src = dir.join("NativeCancel.mp4");
-        let ff = s.tools.ffmpeg.clone().unwrap();
-        assert!(
-            std::process::Command::new(&ff)
-                .args([
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc2=s=320x180:r=30:d=4",
-                    "-g",
-                    "30",
-                    "-preset",
-                    "ultrafast",
-                    "-c:v",
-                    "libx264",
-                ])
-                .arg(&src)
-                .status()
-                .unwrap()
-                .success()
-        );
+        four_seconds_of_h264(&s, &src);
         set_file(&mut s, &src);
         s.set_marks((0, 40));
         s.fill_next_gap();

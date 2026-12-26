@@ -1,10 +1,14 @@
+/// The window with its OpenGL context.
+#[cfg_attr(windows, path = "wgl.rs")]
+#[cfg_attr(not(windows), path = "glutin.rs")]
+pub mod gl;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
 use media_library::SavedWindowPlacement;
 use std::path::Path;
 #[cfg(windows)]
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, AtomicIsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use winit::dpi::PhysicalSize;
 use winit::window::{CursorIcon, ResizeDirection, Window};
@@ -16,6 +20,9 @@ pub const NATIVE_DECORATIONS: bool = cfg!(not(windows));
 static LOCKED_ASPECT_BITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+/// Set once OpenGL has drawn on the window.
+#[cfg(windows)]
+static DRAWN: AtomicBool = AtomicBool::new(false);
 
 /// Linux: the latest resize vide itself requested (when, and the inner size if known).
 /// X11/Wayland apply size, maximize, and fullscreen requests asynchronously, so they come back
@@ -294,50 +301,55 @@ pub fn set_window_size_centered(window: &Window, target: PhysicalSize<u32>) {
 
 /// Resize the windowed app when a video opens according to the user's `default_video_size`
 /// preset (`50%`, `100%`, `200%`, `AutoFit` or `Last`), and update the aspect-ratio drag lock.
+/// Tells whether the window gets another size.
 pub fn apply_open_video_size(
     window: &Window,
     video_w: u32,
     video_h: u32,
     lock: bool,
     default_size: media_library::DefaultVideoSize,
-) {
+) -> bool {
     if default_size == media_library::DefaultVideoSize::Last {
         return fit_window_to_video_aspect(window, video_w, video_h, lock);
     }
     if video_w == 0 || video_h == 0 {
         set_locked_aspect_ratio(None);
-        return;
+        return false;
     }
     set_locked_aspect_ratio(lock.then_some(video_w as f64 / video_h as f64));
 
     if is_fullscreen(window) || window.is_maximized() {
-        return;
+        return false;
     }
     let zoom = WindowZoom::from_default_size(default_size);
     if let Some(target) = video_zoom_size(window, video_w, video_h, zoom) {
         let cur = window.inner_size();
         if cur.width.abs_diff(target.width) > 1 || cur.height.abs_diff(target.height) > 1 {
             set_window_size_centered(window, target);
+            return true;
         }
     }
+    false
 }
 
 /// Resize the windowed app to match the exact video aspect ratio (zero black bars),
 /// keeping it comfortably within the current monitor bounds. With the lock setting off the
-/// window is left exactly as the user sized it.
-pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32, lock: bool) {
+/// window is left exactly as the user sized it. Tells whether the window gets another size.
+pub fn fit_window_to_video_aspect(window: &Window, video_w: u32, video_h: u32, lock: bool) -> bool {
     if video_w == 0 || video_h == 0 || !lock {
         set_locked_aspect_ratio(None);
-        return;
+        return false;
     }
     set_locked_aspect_ratio(Some(video_w as f64 / video_h as f64));
 
     if is_fullscreen(window) || window.is_maximized() {
-        return;
+        return false;
     }
-    if let Some(target) = video_fit_size(window, video_w, video_h) {
+    let target = video_fit_size(window, video_w, video_h);
+    if let Some(target) = target {
         set_window_size_centered(window, target);
     }
+    target.is_some()
 }
 
 /// If the HUD minimum and video aspect cannot both fit, allow letterboxing
@@ -758,15 +770,28 @@ unsafe extern "system" fn aspect_ratio_wndproc(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC};
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, MNC_CLOSE, WM_MENUCHAR, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
-        WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+        CallWindowProcW, GetClientRect, MNC_CLOSE, WM_ERASEBKGND, WM_MENUCHAR, WM_SIZING,
+        WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
+        WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
     };
 
     // Borderless window has no menu bar; suppress Windows' default exclamation beep on Alt+key.
     if msg == WM_MENUCHAR {
         return (MNC_CLOSE << 16) as windows_sys::Win32::Foundation::LRESULT;
+    }
+
+    if msg == WM_ERASEBKGND && !DRAWN.load(Ordering::Relaxed) {
+        unsafe {
+            let dark = CreateSolidBrush(0x0016_1312); // #121316
+            let mut area = std::mem::zeroed();
+            GetClientRect(hwnd, &mut area);
+            FillRect(wparam as HDC, &area, dark);
+            DeleteObject(dark);
+        }
+        return 1;
     }
 
     if msg == WM_SIZING && lparam != 0 {
@@ -1248,7 +1273,12 @@ pub fn restore_window_placement(window: &Window, saved: Option<SavedWindowPlacem
     }
 }
 
-/// Reveal the window after pre-rendering dark startup frames, optionally maximized in one step.
+/// Whether the window is dark from the start instead of white until something is drawn on it. It
+/// can then appear before OpenGL is ready.
+pub const WINDOW_PAINTS_ITSELF: bool = cfg!(windows);
+
+/// Reveal the window, optionally maximized in one step. It has to be dark by then, see
+/// `WINDOW_PAINTS_ITSELF`.
 pub fn reveal_window(window: &Window, maximized: bool) {
     #[cfg(windows)]
     {
@@ -1279,6 +1309,14 @@ pub fn reveal_window(window: &Window, maximized: bool) {
             window.set_maximized(true);
         }
     }
+}
+
+/// End this process without waiting for its threads or running any library's clean-up code.
+#[cfg(windows)]
+pub fn end_process() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: the handle always stands for this process.
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
 /// Reveal an exported file in the native OS file manager (`explorer.exe /select,<path>` on Windows).

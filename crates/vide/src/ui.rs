@@ -389,22 +389,19 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
     }
 
     // Main menu stays displayed until the first real video frame is loaded;
-    // once ready, aspect fit settles behind a flat #121316 veil and simply fades cleanly into the video!
+    // once ready, the video simply fades in cleanly from a flat #121316 veil!
     if !video_active {
         if !state.direct_launch_loading {
             draw_empty_landing(ctx, state, screen);
         }
         out.pointer_over_controls = true;
     } else if state.load_fade_alpha > 0.005 {
-        egui::Area::new(Id::new("video_load_fade_veil"))
-            .fade_in(false)
-            .fixed_pos(screen.min)
-            .interactable(false)
-            .order(Order::Background)
-            .show(ctx, |ui| {
-                ui.painter()
-                    .rect_filled(screen, 0.0, with_alpha(BG_CANVAS, state.load_fade_alpha));
-            });
+        // An `Area` would be invisible in its first frame.
+        ctx.layer_painter(LayerId::background()).rect_filled(
+            screen,
+            0.0,
+            with_alpha(BG_CANVAS, state.load_fade_alpha),
+        );
     }
 
     // Transparent top-right minimize/maximize/close strip (flush to sharp 90° window edge)
@@ -585,6 +582,7 @@ pub fn draw_ui(ctx: &egui::Context, state: &mut AppState) -> UiOutput {
     if !state.previews.requested {
         state.previews.cancel_hover()
     }
+    state.end_hover();
     if state.active_popover == ActivePopover::None
         && state.rendered_popover != ActivePopover::None
         && ctx.input(|i| i.key_pressed(egui::Key::Escape))
@@ -3627,29 +3625,35 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
     }
 
     let trim_press_id = Id::new("trim_track_press_x");
+    // Only kept footage plays: a click in a segment picks it, one in removed footage snaps to
+    // the nearest edge.
+    let target_at = |state: &AppState, px: f32| {
+        let f = ((px - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
+        let raw_idx = ((view_start + f * span).round() as usize).min(total_frames.max(1) - 1);
+        let nearest = state.cuts.nearest(raw_idx);
+        match nearest.filter(|_| state.trim_handles_placed()) {
+            Some((id, frame)) => (Some(id), frame),
+            None => (None, raw_idx),
+        }
+    };
+    let secs_of = |state: &AppState, frame| {
+        let index = state.current_index.as_ref()?;
+        crate::state::pb_secs(index, frame, state.playback_origin_us)
+    };
     let seek_trim_at = |state: &mut AppState, px: f32, is_drag: bool| {
         let f = ((px - track_rect.min.x) / track_rect.width()).clamp(0.0, 1.0);
         if total_frames > 0 {
-            // Only kept footage plays: a click in a segment picks it, one in removed footage
-            // snaps to the nearest edge.
-            let raw_idx = ((view_start + f * span).round() as usize).min(total_frames - 1);
-            let mut idx = raw_idx;
-            if state.trim_handles_placed()
-                && let Some((id, frame)) = state.cuts.nearest(raw_idx)
+            let (segment, idx) = target_at(state, px);
+            if let Some(id) = segment
+                && !is_drag
+                && id != state.cuts.active
             {
-                idx = frame;
-                if !is_drag && id != state.cuts.active {
-                    state.activate(id);
-                    state.recompute_export_plan();
-                }
+                state.activate(id);
+                state.recompute_export_plan();
             }
             if is_drag {
                 state.seek_to_frame(idx, SeekMode::Keyframe);
-            } else if let Some(secs) = state
-                .current_index
-                .as_ref()
-                .and_then(|i| crate::state::pb_secs(i, idx, state.playback_origin_us))
-            {
+            } else if let Some(secs) = secs_of(state, idx) {
                 state.current_frame_idx = idx;
                 state.click_seek_timeline(secs);
             }
@@ -4061,6 +4065,12 @@ fn draw_artcraft_trim_timeline(ui: &mut egui::Ui, state: &mut AppState, rect: Re
         && !state.dragging_trim_handle
         && add_resp.as_ref().is_none_or(|r| !r.hovered())
     {
+        if let Some(p) = track_resp.hover_pos()
+            && let (_, frame) = target_at(state, p.x)
+            && let Some(secs) = secs_of(state, frame)
+        {
+            state.hover_timeline(secs);
+        }
         artcraft_hover_tip(
             state,
             &ctx,

@@ -24,7 +24,7 @@ fn map_index_err(err: IndexError, prefix: Option<&str>) -> ExportError {
     }
 }
 
-fn map_cmd_err(err: ExportError) -> ExportError {
+pub(crate) fn map_cmd_err(err: ExportError) -> ExportError {
     match err {
         ExportError::Cancelled => ExportError::Cancelled,
         ExportError::VerificationFailed(msg) => ExportError::VerificationFailed(msg),
@@ -107,8 +107,8 @@ pub(crate) fn verify_export_basic_cancellable(
 }
 
 /// Small RGB thumbnail size used to compare exported frames with source frames.
-const CMP_W: u32 = 320;
-const CMP_H: u32 = 180;
+pub(crate) const CMP_W: u32 = 320;
+pub(crate) const CMP_H: u32 = 180;
 
 /// Frame-level check that the export starts and ends on the selected frames.
 ///
@@ -165,7 +165,8 @@ pub(crate) fn source_frames(
     if head_frames(plan).is_some()
         && let Some(copy) = first_copy(&plan.segments)
     {
-        points.push((copy.keyframe_seek_us, 0));
+        // A copy seeks to just after its first frame; decoding it starts as long before.
+        points.push((copy.keyframe_seek_us, 2 * copy.start_us - copy.seek_us));
     }
     if gif {
         // The last picture of a GIF is rarely the last frame.
@@ -175,8 +176,8 @@ pub(crate) fn source_frames(
     crate::join::run_pool(
         &points,
         crate::join::io_workers(),
-        |i, &(keyframe, offset)| {
-            let frame = decode_source_frame(ffmpeg_path, source, plan, keyframe, offset, cancel)?;
+        |i, &(keyframe, target)| {
+            let frame = decode_source_frame(ffmpeg_path, source, plan, keyframe, target, cancel)?;
             frames.lock().unwrap()[i] = frame;
             Ok(())
         },
@@ -185,7 +186,7 @@ pub(crate) fn source_frames(
 }
 
 enum Check {
-    /// Duration, frame count, stored size and rotation from the header.
+    /// See [`verify_header`].
     Header,
     /// Frames left after the edit list.
     Shown,
@@ -268,22 +269,11 @@ pub(crate) fn verify_output(
         crate::join::io_workers(),
         |_, check| match *check {
             Check::Header => {
-                let strict = joined || copied && plan.edit_list.is_none();
-                let (n, out_v) = verify_export_basic_cancellable(
-                    ffprobe_path,
-                    output,
-                    plan.expected_frame_count,
-                    plan.expected_duration_us,
-                    strict,
-                    cancel,
-                )?;
+                let n = verify_header(ffprobe_path, output, plan, cancel)?;
                 if plan.edit_list.is_none() {
                     *count.lock().unwrap() = n;
                 }
-                match src_v {
-                    Some(src_v) if copied => same_geometry(src_v, &out_v),
-                    _ => Ok(()),
-                }
+                Ok(())
             }
             Check::Shown => verify_shown_frame_count_cancellable(
                 ffprobe_path,
@@ -362,6 +352,32 @@ pub(crate) fn verify_output(
     Ok(count.into_inner().unwrap())
 }
 
+/// Duration, frame count, stored size and rotation from the header. Returns the frame count.
+pub(crate) fn verify_header(
+    ffprobe_path: &Path,
+    output: &Path,
+    plan: &ExportPlan,
+    cancel: &AtomicBool,
+) -> Result<usize, ExportError> {
+    let copied = matches!(plan.mode, ExportMode::Copy | ExportMode::Smart);
+    // A decoder on the GPU that runs out of memory skips frames without an error.
+    let strict =
+        !plan.spans.is_empty() || copied && plan.edit_list.is_none() || decodes_on_gpu(plan);
+    let (frames, out_v) = verify_export_basic_cancellable(
+        ffprobe_path,
+        output,
+        plan.expected_frame_count,
+        plan.expected_duration_us,
+        strict,
+        cancel,
+    )?;
+    match plan.probe.as_ref().and_then(|p| p.video.as_ref()) {
+        Some(src_v) if copied => same_geometry(src_v, &out_v)?,
+        _ => {}
+    }
+    Ok(frames)
+}
+
 /// A frame that was scaled, compressed hard or reduced to 256 colours still resembles its source.
 /// A picture the GPU decoded wrongly doesn't.
 fn looks_like(label: &str, source: &[u8], output: &[u8]) -> Result<(), ExportError> {
@@ -438,7 +454,7 @@ fn joined_start(
 
 /// Seek a joined output to `us` on the file's clock. A plain `-ss` counts from the earliest
 /// stream instead, which for MKV and WebM in FFmpeg 5 and 6 is the audio lead-in.
-fn joined_seek(cmd: &mut Command, us: i64) {
+pub(crate) fn joined_seek(cmd: &mut Command, us: i64) {
     cmd.args(["-seek_timestamp", "1", "-ss"])
         .arg(crate::executor::format_us_seconds(us));
 }
@@ -531,11 +547,14 @@ pub(crate) fn decode_without_errors(
 }
 
 /// Fail on any decoder error in the log of a finished FFmpeg run.
-fn clean_decode(out: &std::process::Output) -> Result<(), ExportError> {
+pub(crate) fn clean_decode(out: &std::process::Output) -> Result<(), ExportError> {
     let stderr = String::from_utf8_lossy(&out.stderr);
     // Decoder messages carry the codec's log prefix ("[h264 @ 0x...]").
     let decoder_error = stderr.lines().find(|l| {
-        l.starts_with("[h264 @") || l.starts_with("[hevc @") || l.contains("rror while decoding")
+        ["[h264 @", "[hevc @", "[av1 @", "[libdav1d @"]
+            .iter()
+            .any(|codec| l.starts_with(codec))
+            || l.contains("rror while decoding")
     });
     if !out.status.success() || decoder_error.is_some() {
         return Err(ExportError::VerificationFailed(format!(
@@ -617,6 +636,7 @@ fn rgb_thumb_args() -> [String; 10] {
     ]
 }
 
+/// Decode one small picture of the input that `cmd` ends with.
 fn run_thumb(mut cmd: Command, what: &str, cancel: &AtomicBool) -> Result<Vec<u8>, ExportError> {
     cmd.args(rgb_thumb_args())
         .stdin(Stdio::null())
@@ -633,23 +653,27 @@ fn run_thumb(mut cmd: Command, what: &str, cancel: &AtomicBool) -> Result<Vec<u8
     Ok(out.stdout[out.stdout.len() - want..].to_vec())
 }
 
-/// Source frame: seek to its GOP keyframe (source PTS in µs), then decode `offset_us` further.
-fn decode_source_frame(
+/// The source frame at `target_us`, decoded from its keyframe. Exports that are put together in
+/// this process compare pictures as they are stored, all others the way they are shown.
+pub(crate) fn decode_source_frame(
     ffmpeg_path: &Path,
     source: &Path,
     plan: &ExportPlan,
     keyframe_us: i64,
-    offset_us: i64,
+    target_us: i64,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, ExportError> {
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(["-hide_banner", "-nostdin", "-v", "error"]);
-    cmd.args(["-threads", threads_for(offset_us)]);
+    cmd.args(["-threads", threads_for(target_us - keyframe_us)]);
+    if plan.in_process {
+        cmd.arg("-noautorotate");
+    }
     cmd.args(crate::executor::video_seek_args(
         plan,
         source,
         keyframe_us,
-        keyframe_us + offset_us,
+        target_us,
     ));
     run_thumb(cmd, "source frame", cancel)
 }
@@ -819,6 +843,7 @@ fn decoded_size_intervals_samples_long_clips_at_segment_boundaries() {
         edit_list: None,
         spans: Vec::new(),
         hardware_decode: false,
+        in_process: false,
     };
     assert_eq!(decoded_size_intervals(&plan), None);
     plan.expected_frame_count = 600;
@@ -856,6 +881,7 @@ fn verification_helpers_abort_immediately_when_cancelled() {
         edit_list: None,
         spans: Vec::new(),
         hardware_decode: false,
+        in_process: false,
     };
     assert!(matches!(
         verify_export_basic_cancellable(dummy, dummy, 10, 1_000_000, true, &cancel),
@@ -990,7 +1016,7 @@ fn decode_frame_rgb_at_index(
 }
 
 /// 1.0 - normalized MAD in [0.0, 1.0] (1.0 == bit-exact RGB match).
-fn normalized_similarity(a: &[u8], b: &[u8]) -> f64 {
+pub(crate) fn normalized_similarity(a: &[u8], b: &[u8]) -> f64 {
     let len = a.len().min(b.len());
     if len == 0 {
         return 0.0;

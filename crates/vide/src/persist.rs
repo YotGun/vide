@@ -57,6 +57,9 @@ impl Persist {
                         None
                     }
                 };
+                if let Some(Err(e)) = lib.as_ref().map(MediaLibrary::drop_old_frame_indexes) {
+                    tracing::warn!("library clean-up failed: {e}");
+                }
                 for job in rx {
                     let Some(lib) = &lib else {
                         if let Job::Flush(ack) = job {

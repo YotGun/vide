@@ -53,8 +53,7 @@ fn matches_ffprobe(file: &Path) -> bool {
             b.duration
         );
     }
-    // ffprobe also calls it reordering when a decoder merely may reorder.
-    assert!(!fast.has_reordering || slow.has_reordering, "{name}");
+    assert_eq!(fast.has_reordering, slow.has_reordering, "{name}");
     true
 }
 

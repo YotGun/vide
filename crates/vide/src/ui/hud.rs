@@ -693,6 +693,7 @@ pub(super) fn thumbnail(
 ) {
     let ctx = ui.ctx();
     let texture = s.preview(ctx, secs);
+    s.hover_timeline(secs);
     let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("thumbnail")));
     let title = s
         .snapshot

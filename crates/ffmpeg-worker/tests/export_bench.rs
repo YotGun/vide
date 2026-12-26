@@ -4,7 +4,10 @@
 //!
 //! `VIDE_BENCH_TOOLS` picks the folder with ffmpeg and ffprobe. Measure with the shared build that
 //! ships: the static build most people download takes over half a second just to start.
-use ffmpeg_worker::{detect_hardware_encoders, discover_tools, execute_export};
+use ffmpeg_worker::{
+    PartCache, detect_hardware_encoders, discover_tools, execute_export_spans, plan_export_spans,
+    prepare_export,
+};
 use media_core::{
     CodecCapabilityTable, CustomSettings, EncoderProfileTable, ExportOptions, FileFingerprint,
     FrameRef, GifSettings, Preset, RequestedExportMode, TrimSelection,
@@ -60,68 +63,68 @@ fn benchmark_exports() {
     let fps = index.entries.len() as f64 * 1e6 / index.total_duration_us() as f64;
     let after = |secs: f64| (secs * fps) as usize;
     let key = index.last_keyframe_at_or_before(after(20.0)).unwrap();
-    // (name, first frame, seconds, mode, edit list)
-    for (name, first, secs, mode, edit_list) in [
-        ("copy 30s", key, 30.0, RequestedExportMode::Native, false),
-        (
-            "instant 30s",
-            key + 7,
-            30.0,
-            RequestedExportMode::Native,
-            true,
-        ),
-        (
-            "exact 10s",
-            key + 7,
-            10.0,
-            RequestedExportMode::Native,
-            false,
-        ),
-        (
-            "exact 30s",
-            key + 7,
-            30.0,
-            RequestedExportMode::Native,
-            false,
-        ),
+    let native = RequestedExportMode::Native;
+    // One frame past a keyframe's successors costs the most to cut there exactly.
+    let exact = key + 7;
+    let three = [0, 1, 2].map(|i| (exact + after(20.0) * i, 10.0));
+    // (name, first frame and seconds of every part, mode, edit list, encoded ahead of time)
+    for (name, parts, mode, edit_list, prepared) in [
+        ("copy 30s", &[(key, 30.0)][..], native, false, false),
+        ("instant 30s", &[(exact, 30.0)], native, true, false),
+        ("exact 10s", &[(exact, 10.0)], native, false, false),
+        ("exact 30s", &[(exact, 30.0)], native, false, false),
+        ("exact 30s prepared", &[(exact, 30.0)], native, false, true),
+        ("exact 3x10s", &three, native, false, false),
+        ("exact 3x10s prepared", &three, native, false, true),
         (
             "custom medium 30s",
-            key + 7,
-            30.0,
+            &[(exact, 30.0)],
             custom(Preset::Medium, 0, 0),
+            false,
             false,
         ),
         (
             "custom 720p30 30s",
-            key + 7,
-            30.0,
+            &[(exact, 30.0)],
             custom(Preset::Medium, 720, 30),
+            false,
             false,
         ),
         (
             "10 MB target 30s",
-            key + 7,
-            30.0,
+            &[(exact, 30.0)],
             custom(Preset::Target, 720, 30),
             false,
+            false,
         ),
-        ("gif 10s", key + 7, 10.0, RequestedExportMode::Gif, false),
+        (
+            "gif 10s",
+            &[(exact, 10.0)],
+            RequestedExportMode::Gif,
+            false,
+            false,
+        ),
     ] {
         if !name.contains(&only) {
             continue;
         }
-        let last = first + after(secs) - 1;
         let frame = |i: usize| FrameRef {
             index: i,
             ts: index.timestamp(i).unwrap(),
         };
-        let selection = TrimSelection {
-            source_path: src.clone(),
-            fingerprint: FileFingerprint::from_path(&src).unwrap(),
-            in_frame: frame(first),
-            out_frame: frame(last),
-            out_exclusive: index.exclusive_end(last).unwrap(),
-        };
+        let spans: Vec<TrimSelection> = parts
+            .iter()
+            .map(|&(first, secs)| {
+                let last = first + after(secs) - 1;
+                TrimSelection {
+                    source_path: src.clone(),
+                    fingerprint: FileFingerprint::from_path(&src).unwrap(),
+                    in_frame: frame(first),
+                    out_frame: frame(last),
+                    out_exclusive: index.exclusive_end(last).unwrap(),
+                }
+            })
+            .collect();
         let mut times = vec![];
         let mut size = 0;
         let mut kind = String::new();
@@ -141,17 +144,33 @@ fn benchmark_exports() {
                 edit_list,
                 hardware_decode: true,
             };
+            let cache = PartCache::default();
+            if prepared {
+                let plan = plan_export_spans(
+                    &spans,
+                    &index,
+                    Some(&probe),
+                    &options,
+                    &caps,
+                    &encoders,
+                    &hw,
+                    false,
+                );
+                let ready = prepare_export(&ffmpeg, &ffprobe, &src, &plan, &index, &cache, &cancel);
+                assert!(ready.is_ok(), "{ready:?}");
+            }
             let t = Instant::now();
-            let result = execute_export(
+            let result = execute_export_spans(
                 &ffmpeg,
                 &ffprobe,
-                &selection,
+                &spans,
                 &index,
                 Some(&probe),
                 &options,
                 &caps,
                 &encoders,
                 &hw,
+                &cache,
                 None,
                 &cancel,
             );

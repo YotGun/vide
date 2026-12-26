@@ -15,6 +15,7 @@ pub const MPV_FORMAT_DOUBLE: c_int = 5;
 
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_GET_PROPERTY_REPLY: c_int = 3;
 pub const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
@@ -37,6 +38,7 @@ pub const MPV_RENDER_PARAM_X11_DISPLAY: c_int = 8;
 pub const MPV_RENDER_PARAM_WL_DISPLAY: c_int = 9;
 pub const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
 pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+pub const MPV_RENDER_PARAM_SKIP_RENDERING: c_int = 13;
 
 pub const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
 pub const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
@@ -61,6 +63,11 @@ pub struct mpv_event_property {
     pub name: *const c_char,
     pub format: c_int,
     pub data: *mut c_void,
+}
+
+#[repr(C)]
+pub struct mpv_event_start_file {
+    pub playlist_entry_id: i64,
 }
 
 #[repr(C)]
@@ -132,6 +139,18 @@ pub struct MpvApi {
     ) -> c_int,
     pub get_property_string:
         unsafe extern "C" fn(ctx: *mut mpv_handle, name: *const c_char) -> *mut c_char,
+    pub get_property: unsafe extern "C" fn(
+        ctx: *mut mpv_handle,
+        name: *const c_char,
+        format: c_int,
+        data: *mut c_void,
+    ) -> c_int,
+    pub get_property_async: unsafe extern "C" fn(
+        ctx: *mut mpv_handle,
+        reply_userdata: u64,
+        name: *const c_char,
+        format: c_int,
+    ) -> c_int,
     pub observe_property: unsafe extern "C" fn(
         ctx: *mut mpv_handle,
         reply_userdata: u64,
@@ -194,6 +213,8 @@ impl MpvApi {
                 set_property: sym!(b"mpv_set_property\0"),
                 set_property_string: sym!(b"mpv_set_property_string\0"),
                 get_property_string: sym!(b"mpv_get_property_string\0"),
+                get_property: sym!(b"mpv_get_property\0"),
+                get_property_async: sym!(b"mpv_get_property_async\0"),
                 observe_property: sym!(b"mpv_observe_property\0"),
                 wait_event: sym!(b"mpv_wait_event\0"),
                 wakeup: sym!(b"mpv_wakeup\0"),

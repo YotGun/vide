@@ -8,24 +8,21 @@ mod persist;
 mod platform;
 mod single_instance;
 mod state;
+mod stills;
 mod transport;
 mod ui;
 mod updater;
 
 use egui::ViewportId;
 use glow::HasContext;
-use glutin::config::{ConfigTemplateBuilder, GlConfig};
-use glutin::context::{ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext};
-use glutin::display::{GetGlDisplay, GlDisplay};
-use glutin::surface::{GlSurface, Surface, SwapInterval, WindowSurface};
-use glutin_winit::{DisplayBuilder, GlWindow};
 use media_core::{PlaybackCommand, PlaybackState, SeekMode, StepDirection};
-use raw_window_handle::HasWindowHandle;
+use platform::gl;
 use state::{ActivePopover, AppState, RepaintHint};
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -38,6 +35,8 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, Windo
 enum UserEvent {
     Media(souvlaki::MediaControlEvent),
     MpvFrameReady,
+    /// The second player has news about the pictures it decodes ahead.
+    StillReady,
     BgWake,
     ExternalOpen(Vec<PathBuf>),
     /// The OS asked the app to quit (macOS Cmd+Q / Dock "Quit"); run the normal shutdown.
@@ -48,16 +47,16 @@ enum UserEvent {
 /// Offscreen OpenGL FBO cache for libmpv video frames.
 /// Decouples UI repaints (mouse hover, HUD fades, dialogs) from `mpv_render_context_render`
 /// so UI runs at locked 60–144 FPS with ZERO decoder lock contention!
-struct VideoFbo {
+pub(crate) struct VideoFbo {
     fbo: glow::Framebuffer,
     tex: glow::Texture,
-    width: i32,
-    height: i32,
-    valid: bool,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) valid: bool,
 }
 
 impl VideoFbo {
-    fn new(gl: &glow::Context) -> Self {
+    pub(crate) fn new(gl: &glow::Context) -> Self {
         unsafe {
             let fbo = gl.create_framebuffer().expect("create video FBO");
             let tex = gl.create_texture().expect("create video texture");
@@ -93,7 +92,7 @@ impl VideoFbo {
         }
     }
 
-    fn ensure_size(&mut self, gl: &glow::Context, w: i32, h: i32) -> bool {
+    pub(crate) fn ensure_size(&mut self, gl: &glow::Context, w: i32, h: i32) -> bool {
         if w <= 0 || h <= 0 || (self.width == w && self.height == h) {
             return false;
         }
@@ -127,8 +126,29 @@ impl VideoFbo {
         true
     }
 
-    fn raw_id(&self) -> i32 {
+    pub(crate) fn raw_id(&self) -> i32 {
         self.fbo.0.get() as i32
+    }
+
+    /// Copy the whole picture into a smaller one.
+    pub(crate) fn shrink_to(&self, gl: &glow::Context, to: &VideoFbo) {
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(to.fbo));
+            gl.blit_framebuffer(
+                0,
+                0,
+                self.width,
+                self.height,
+                0,
+                0,
+                to.width,
+                to.height,
+                glow::COLOR_BUFFER_BIT,
+                glow::LINEAR,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
     }
 
     fn blit_to_default(&self, gl: &glow::Context, w: i32, h: i32) {
@@ -173,7 +193,7 @@ impl VideoFbo {
         }
     }
 
-    fn destroy(&self, gl: &glow::Context) {
+    pub(crate) fn destroy(&self, gl: &glow::Context) {
         unsafe {
             gl.delete_framebuffer(self.fbo);
             gl.delete_texture(self.tex);
@@ -183,10 +203,14 @@ impl VideoFbo {
 
 struct GlRuntime {
     window: Arc<Window>,
-    gl_surface: Surface<WindowSurface>,
-    gl_context: PossiblyCurrentContext,
+    context: gl::Context,
     gl: Arc<glow::Context>,
     video_fbo: VideoFbo,
+    /// Counting from the first file opened, the one it shows.
+    file: u64,
+    /// Which of mpv's cores drew it, and the picture the other one has ready.
+    core: usize,
+    next_fbo: VideoFbo,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_painter: egui_glow::Painter,
@@ -218,8 +242,17 @@ struct VideApp {
     space_key: Option<KeyCode>,
     proxy: EventLoopProxy<UserEvent>,
     initial_paths: Vec<PathBuf>,
+    /// The size of the video given at launch, read while the window system starts.
+    first_size: Option<JoinHandle<Option<(u32, u32)>>>,
     state: AppState,
+    /// Takes the files of later launches.
+    listening: single_instance::Listening,
+    /// Until there is a window.
+    driver: Option<gl::Driver>,
     gl_rt: Option<GlRuntime>,
+    stills: stills::StillStore,
+    /// How long the display kept the last frame waiting. Time to decode pictures ahead.
+    display_wait: Duration,
     modifiers: ModifiersState,
     last_frame_time: Instant,
     /// Whether the previous frame scheduled the next one at animation cadence. When it did not,
@@ -277,7 +310,13 @@ struct VideApp {
 }
 
 impl VideApp {
-    fn new(proxy: EventLoopProxy<UserEvent>, initial_paths: Vec<PathBuf>) -> Self {
+    fn new(
+        proxy: EventLoopProxy<UserEvent>,
+        listening: single_instance::Listening,
+        driver: gl::Driver,
+        initial_paths: Vec<PathBuf>,
+        first_size: Option<JoinHandle<Option<(u32, u32)>>>,
+    ) -> Self {
         let wake_proxy = proxy.clone();
         let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = wake_proxy.send_event(UserEvent::BgWake);
@@ -285,6 +324,7 @@ impl VideApp {
         Self {
             proxy,
             initial_paths,
+            first_size,
             state: AppState::new(wakeup),
             transport: Default::default(),
             normal_window: None,
@@ -292,7 +332,11 @@ impl VideApp {
             pip_dwm_disabled: false,
             topmost: false,
             space_key: None,
+            listening,
+            driver: Some(driver),
             gl_rt: None,
+            stills: Default::default(),
+            display_wait: Duration::ZERO,
             modifiers: ModifiersState::empty(),
             last_frame_time: Instant::now(),
             frames_continuous: false,
@@ -327,6 +371,9 @@ impl VideApp {
     }
 
     fn init_window_and_gl(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
         let win_attrs = WindowAttributes::default()
             .with_title("vide")
             .with_decorations(platform::NATIVE_DECORATIONS)
@@ -346,28 +393,8 @@ impl VideApp {
                 .with_borderless_game(true)
         };
 
-        let template = ConfigTemplateBuilder::new()
-            .with_alpha_size(8)
-            .with_depth_size(0)
-            .with_stencil_size(0);
-
-        let display_builder = DisplayBuilder::new().with_window_attributes(Some(win_attrs));
-        let (window, gl_config) = display_builder
-            .build(event_loop, template, |configs| {
-                configs
-                    .reduce(|accum, config| {
-                        if config.num_samples() < accum.num_samples() {
-                            config
-                        } else {
-                            accum
-                        }
-                    })
-                    .unwrap_or_else(|| crashlog::fatal("vide needs an OpenGL 3.2 (or newer) graphics driver, and none was found."))
-            })
-            .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver, and none was found.\n\nCould not create the window: {e}")));
-
-        let window =
-            Arc::new(window.unwrap_or_else(|| crashlog::fatal("Could not create the window.")));
+        let (window, setup) = driver.create_window(event_loop, win_attrs);
+        let window = Arc::new(window);
         platform::configure_borderless_window(&window);
         #[cfg(target_os = "macos")]
         platform::macos::install_resize_constraint(&window);
@@ -383,52 +410,45 @@ impl VideApp {
         let restore_maximized = platform::restore_window_placement(&window, saved_placement);
         self.last_window_placement = saved_placement;
         self.last_persisted_placement = saved_placement;
+        // A slow disk may still be reading. The window then takes its shape with the first picture.
+        if let Some(first) = self.first_size.take().filter(JoinHandle::is_finished)
+            && let Ok(Some((vw, vh))) = first.join()
+            && !restore_maximized
+        {
+            self.last_min_inner_size = (480, 270);
+            window.set_min_inner_size(Some(LogicalSize::new(480.0, 270.0)));
+            platform::apply_open_video_size(
+                &window,
+                vw,
+                vh,
+                self.state.settings.lock_aspect_ratio,
+                self.state.settings.default_video_size,
+            );
+        }
+        if platform::WINDOW_PAINTS_ITSELF {
+            self.reveal(&window, restore_maximized);
+        }
 
-        let raw_window_handle = window.window_handle().ok().map(|h| h.as_raw());
-        let gl_display = gl_config.display();
+        let egui_ctx = egui::Context::default();
+        ui::apply_artcraft_theme(&egui_ctx);
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            ViewportId::ROOT,
+            &*window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
 
-        let context_attrs = ContextAttributesBuilder::new().build(raw_window_handle);
-        let not_current_ctx = unsafe {
-            gl_display
-                .create_context(&gl_config, &context_attrs)
-                .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver.\n\nCould not create an OpenGL context: {e}")))
-        };
-
-        let surface_attrs = window
-            .build_surface_attributes(Default::default())
-            .unwrap_or_else(|e| {
-                crashlog::fatal(format!("Could not set up the window surface: {e}"))
-            });
-        let gl_surface = unsafe {
-            gl_display
-                .create_window_surface(&gl_config, &surface_attrs)
-                .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver.\n\nCould not create an OpenGL surface: {e}")))
-        };
-
-        let gl_context = not_current_ctx
-            .make_current(&gl_surface)
-            .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver.\n\nCould not activate the OpenGL context: {e}")));
-
-        let _ = gl_surface
-            .set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
-
-        let gl = Arc::new(unsafe {
-            glow::Context::from_loader_function_cstr(|s| gl_display.get_proc_address(s))
-        });
+        let context = setup.create_context(&window);
+        let gl = Arc::new(unsafe { glow::Context::from_loader_function_cstr(context.loader()) });
 
         let video_fbo = VideoFbo::new(&gl);
 
         if let Some(backend) = &self.state.backend {
             let proxy_wake = self.proxy.clone();
-            let display_for_mpv = gl_display.clone();
             let res = backend.init_gl_render(
-                move |name| {
-                    if let Ok(cstr) = CString::new(name) {
-                        display_for_mpv.get_proc_address(&cstr)
-                    } else {
-                        std::ptr::null()
-                    }
-                },
+                gl_resolver(&context),
                 move || {
                     let _ = proxy_wake.send_event(UserEvent::MpvFrameReady);
                 },
@@ -439,31 +459,7 @@ impl VideApp {
             }
         }
 
-        let egui_ctx = egui::Context::default();
-        ui::apply_artcraft_theme(&egui_ctx);
-
-        let egui_state = egui_winit::State::new(
-            egui_ctx.clone(),
-            ViewportId::ROOT,
-            &*window,
-            Some(window.scale_factor() as f32),
-            None,
-            None,
-        );
-        let egui_painter = egui_glow::Painter::new(gl.clone(), "", None, false)
-            .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver.\n\nCould not set up drawing: {e}")));
-
-        self.gl_rt = Some(GlRuntime {
-            window,
-            gl_surface,
-            gl_context,
-            gl,
-            video_fbo,
-            egui_ctx,
-            egui_state,
-            egui_painter,
-        });
-
+        // mpv opens the file while the rest is set up.
         #[cfg(target_os = "macos")]
         self.initial_paths
             .extend(platform::macos::take_launch_opens());
@@ -473,28 +469,40 @@ impl VideApp {
             self.state.open_paths(paths);
         }
 
-        // Pre-render & swap 2 dark #121316 frames BEFORE revealing the window so Win32 never flashes white!
+        let egui_painter = egui_glow::Painter::new(gl.clone(), "", None, false)
+            .unwrap_or_else(|e| crashlog::fatal(format!("vide needs an OpenGL 3.2 (or newer) graphics driver.\n\nCould not set up drawing: {e}")));
+        context.compile_ahead();
+
+        self.gl_rt = Some(GlRuntime {
+            window: window.clone(),
+            context,
+            file: 0,
+            core: 0,
+            next_fbo: VideoFbo::new(&gl),
+            gl,
+            video_fbo,
+            egui_ctx,
+            egui_state,
+            egui_painter,
+        });
+
         self.render_frame();
-        self.render_frame();
-        if let Some(rt) = &self.gl_rt {
-            platform::reveal_window(&rt.window, restore_maximized);
-            rt.window.focus_window();
-            rt.window.request_redraw();
+        if !self.window_revealed {
+            // Pre-render & swap a second dark frame so that the window never flashes white.
+            self.render_frame();
+            self.reveal(&window, restore_maximized);
+            if restore_maximized {
+                self.render_frame();
+            }
         }
+        window.request_redraw();
+    }
+
+    fn reveal(&mut self, window: &Window, maximized: bool) {
+        platform::reveal_window(window, maximized);
+        window.focus_window();
         self.window_revealed = true;
         self.maximized_dirty = true;
-        if restore_maximized {
-            if let Some(rt) = self.gl_rt.as_mut() {
-                let sz = rt.window.inner_size();
-                if let (Some(w), Some(h)) = (NonZeroU32::new(sz.width), NonZeroU32::new(sz.height))
-                    && (sz.width, sz.height) != self.surface_size
-                {
-                    rt.gl_surface.resize(&rt.gl_context, w, h);
-                    self.surface_size = (sz.width, sz.height);
-                }
-            }
-            self.render_frame();
-        }
     }
 
     fn render_frame(&mut self) {
@@ -763,7 +771,10 @@ impl VideApp {
                 }
             } else {
                 platform::set_locked_aspect_ratio(None);
-                self.resize_anim = None;
+                // A sound file ends picture-in-picture, and the window still has to grow back.
+                if self.pip_exit_saved.is_none() {
+                    self.resize_anim = None;
+                }
             }
         }
 
@@ -822,7 +833,11 @@ impl VideApp {
         // its scalers on an output-size change, a one-off ~40 ms); the clock starts after it.
         if let Some(anim) = &mut self.resize_anim {
             if !anim.started() {
-                if !self.state.is_video_view_active()
+                let backend = self.state.backend.as_ref();
+                let picture = backend.is_some_and(|b| b.has_picture())
+                    && self.state.is_video_view_active()
+                    && !self.state.is_audio_only();
+                if !picture
                     || (rt.video_fbo.valid
                         && (rt.video_fbo.width, rt.video_fbo.height) == anim.target_px())
                 {
@@ -854,38 +869,49 @@ impl VideApp {
             }
         }
 
-        if let Some((vw, vh)) = self.state.pending_aspect_fit.take()
-            && !compact
-        {
-            self.resize_anim = None;
-            if !self.user_resized_window {
-                platform::apply_open_video_size(
-                    &rt.window,
-                    vw,
-                    vh,
-                    self.state.settings.lock_aspect_ratio,
-                    self.state.settings.default_video_size,
-                );
-            } else {
-                platform::fit_window_to_video_aspect(
-                    &rt.window,
-                    vw,
-                    vh,
-                    self.state.settings.lock_aspect_ratio,
-                );
-            }
-        }
-
+        // While minimized, a new picture would be taken without being drawn.
         let phys = rt.window.inner_size();
         if phys.width == 0 || phys.height == 0 {
             return;
         }
+        // The first picture of a file and the window of its shape show up together.
+        let (lock, open_size) = (
+            self.state.settings.lock_aspect_ratio,
+            self.state.settings.default_video_size,
+        );
+        let mut fit = |(vw, vh)| {
+            if compact {
+                return false;
+            }
+            self.resize_anim = None;
+            if self.user_resized_window {
+                platform::fit_window_to_video_aspect(&rt.window, vw, vh, lock)
+            } else {
+                platform::apply_open_video_size(&rt.window, vw, vh, lock, open_size)
+            }
+        };
+        let mut mpv_updated = false;
+        if self.state.snapshot.path.is_some()
+            && let Some(backend) = &self.state.backend
+        {
+            mpv_updated = backend.check_update();
+            if (self.state.loading_from_landing || self.state.switching_video)
+                && (backend.has_picture() || self.state.is_audio_only())
+            {
+                self.state.show_first_picture(&mut fit);
+            }
+        }
+        if let Some(dims) = self.state.pending_aspect_fit.take() {
+            fit(dims);
+        }
+
+        let phys = rt.window.inner_size();
         // Keep OpenGL swapchain surface strictly synced to actual physical pixels (guards maximize/FS transitions!)
         if self.surface_size != (phys.width, phys.height)
             && let (Some(nw), Some(nh)) =
                 (NonZeroU32::new(phys.width), NonZeroU32::new(phys.height))
         {
-            rt.gl_surface.resize(&rt.gl_context, nw, nh);
+            rt.context.resize(nw, nh);
             self.surface_size = (phys.width, phys.height);
         }
         let w = phys.width as i32;
@@ -919,7 +945,7 @@ impl VideApp {
         // 1. Render libmpv into our cached offscreen VideoFbo ONLY when mpv has a fresh frame
         //    (or after resize). While `loading_from_landing` is true, mpv still decodes into FBO
         //    so the landing menu stays crisp until the VERY FIRST real video frame is ready!
-        let mut rendered_new_video = false;
+        let mut drew_video = false;
         if self.state.snapshot.path.is_some()
             && let Some(backend) = &self.state.backend
         {
@@ -936,41 +962,46 @@ impl VideApp {
                     }
                 })
                 .unwrap_or((w, h));
-            let resized = rt.video_fbo.ensure_size(&rt.gl, rw, rh);
-            let mpv_updated = backend.check_update();
-            if mpv_updated || resized || !rt.video_fbo.valid {
-                unsafe {
-                    rt.gl.disable(glow::SCISSOR_TEST);
-                    rt.gl.disable(glow::BLEND);
+            let file = backend.files_opened();
+            if rt.core != backend.playing_core() {
+                rt.core = backend.playing_core();
+                if rt.next_fbo.valid && backend.has_picture() {
+                    std::mem::swap(&mut rt.video_fbo, &mut rt.next_fbo);
+                    rt.file = file;
                 }
-                backend.render_to_fbo(rt.video_fbo.raw_id(), rw, rh);
-                rt.video_fbo.valid = true;
-                rendered_new_video = mpv_updated;
+                rt.next_fbo.valid = false;
             }
-            if rendered_new_video && (self.state.loading_from_landing || self.state.switching_video)
-            {
-                self.state.notify_video_frame_rendered();
-                if let Some((vw, vh)) = self.state.pending_aspect_fit.take() {
-                    self.resize_anim = None;
-                    if !self.user_resized_window {
-                        platform::apply_open_video_size(
-                            &rt.window,
-                            vw,
-                            vh,
-                            self.state.settings.lock_aspect_ratio,
-                            self.state.settings.default_video_size,
-                        );
-                    } else {
-                        platform::fit_window_to_video_aspect(
-                            &rt.window,
-                            vw,
-                            vh,
-                            self.state.settings.lock_aspect_ratio,
-                        );
-                    }
+            // The size of the first picture may become known only once that is taken.
+            let opening = self.state.loading_from_landing || self.state.switching_video;
+            let ready = backend.has_picture() && !opening;
+            if self.state.is_audio_only() {
+                rt.video_fbo.valid = false;
+                if mpv_updated {
+                    backend.skip_picture();
                 }
+            } else if ready || (!rt.video_fbo.valid && self.state.loading_from_landing) {
+                let resized = rt.video_fbo.ensure_size(&rt.gl, rw, rh);
+                if mpv_updated || resized || rt.file != file || !rt.video_fbo.valid {
+                    unsafe {
+                        rt.gl.disable(glow::SCISSOR_TEST);
+                        rt.gl.disable(glow::BLEND);
+                    }
+                    backend.render_to_fbo(rt.video_fbo.raw_id(), rw, rh);
+                    rt.video_fbo.valid = true;
+                    drew_video = true;
+                }
+                if ready {
+                    rt.file = file;
+                }
+            } else if mpv_updated {
+                // Until then the picture of the last file stays. This may even be of an older
+                // one, but if it is the first one it can still be drawn later.
+                backend.skip_picture();
             }
         }
+
+        // The player may just have caught up with the picture standing in for its own.
+        self.state.poll_stills();
 
         if self.state.is_video_view_active() && !self.state.is_audio_only() && rt.video_fbo.valid {
             unsafe {
@@ -978,7 +1009,10 @@ impl VideApp {
                 rt.gl.disable(glow::BLEND);
                 rt.gl.viewport(0, 0, w, h);
             }
-            rt.video_fbo.blit_to_default(&rt.gl, w, h);
+            self.stills
+                .shown(&self.state)
+                .unwrap_or(&rt.video_fbo)
+                .blit_to_default(&rt.gl, w, h);
         } else {
             if self.state.snapshot.path.is_none() {
                 rt.video_fbo.valid = false;
@@ -1016,7 +1050,7 @@ impl VideApp {
         let desired_min = if compact || self.pip_exit_saved.is_some() || self.resize_anim.is_some()
         {
             (240u32, 135u32)
-        } else if !self.state.is_video_view_active() {
+        } else if !self.state.is_video_view_active() && !self.state.direct_launch_loading {
             (
                 540u32,
                 ui::landing_min_height(self.state.recent_files.len()),
@@ -1087,12 +1121,24 @@ impl VideApp {
                 rt.gl.finish();
             }
         }
-        let _ = rt.gl_surface.swap_buffers(&rt.gl_context);
+        let drawn = Instant::now();
+        rt.context.swap();
+        let shown = Instant::now();
         #[cfg(target_os = "macos")]
         drop(_ca_tx);
-        if rendered_new_video && let Some(backend) = &self.state.backend {
+        if drew_video && let Some(backend) = &self.state.backend {
             backend.report_swap();
         }
+        self.open_ahead();
+        if self.resize_anim.is_none() {
+            // Decode instead of waiting for the display with the next frame.
+            let spare = (self.display_wait * 3 / 4).min(Duration::from_millis(10));
+            self.tick_stills(shown + spare);
+            self.display_wait = shown - drawn + shown.elapsed().min(spare);
+        }
+        let Some(rt) = self.gl_rt.as_mut() else {
+            return;
+        };
 
         let should_hide_cursor = self.state.is_fullscreen
             && self.state.hud_alpha < 0.02
@@ -1131,6 +1177,66 @@ impl VideApp {
         }
         // If fullscreen toggle was requested during this frame's UI pass, kick off redraw immediately
         if self.state.req_toggle_fullscreen {
+            rt.window.request_redraw();
+        }
+    }
+
+    /// Have the file next to the open one ready.
+    fn open_ahead(&mut self) {
+        let Some(rt) = &mut self.gl_rt else {
+            return;
+        };
+        let another = self.state.open_ahead(|backend| {
+            let proxy = self.proxy.clone();
+            backend.add_core_with_gl_render(
+                gl_resolver(&rt.context),
+                move || {
+                    let _ = proxy.send_event(UserEvent::MpvFrameReady);
+                },
+                native_display(&rt.window),
+            )
+        });
+        if another {
+            rt.next_fbo.valid = false;
+        }
+        if let Some(backend) = &self.state.backend
+            && backend.check_prepared()
+        {
+            let (w, h) = (rt.video_fbo.width, rt.video_fbo.height);
+            rt.next_fbo.ensure_size(&rt.gl, w, h);
+            backend.render_prepared(rt.next_fbo.raw_id(), w, h);
+            rt.next_fbo.valid = true;
+        }
+    }
+
+    /// Decode the pictures around the playhead ahead of time. Returns by `until`.
+    fn tick_stills(&mut self, until: Instant) {
+        let Some(rt) = &self.gl_rt else {
+            return;
+        };
+        if !rt.video_fbo.valid {
+            return;
+        }
+        let size = (rt.video_fbo.width, rt.video_fbo.height);
+        let library = self.state.tools.libmpv.clone();
+        let proxy = &self.proxy;
+        let player = || {
+            let proxy = proxy.clone();
+            playback_mpv::FrameSource::new(
+                &library.ok_or("libmpv is missing")?,
+                playback_mpv::Canvas::OpenGl {
+                    resolver: Box::new(gl_resolver(&rt.context)),
+                    display: native_display(&rt.window),
+                },
+                move || {
+                    let _ = proxy.send_event(UserEvent::StillReady);
+                },
+            )
+        };
+        if self
+            .stills
+            .tick(&rt.gl, &mut self.state, size, until, player)
+        {
             rt.window.request_redraw();
         }
     }
@@ -1192,18 +1298,30 @@ impl VideApp {
     }
 
     fn shutdown(&mut self) {
+        self.flush_window_placement(true);
+        // Gone at once, for the eye and the ear. The rest may take a while.
+        if let Some(rt) = &self.gl_rt {
+            rt.window.set_visible(false);
+        }
+        self.state.send_cmd(PlaybackCommand::Pause);
+        self.listening.stop();
         self.transport = Default::default();
         self.state.stop_exports();
         self.state.previews.reset();
-        self.flush_window_placement(true);
         self.state.save_current_state_before_switch();
         // The resume position and settings must reach the disk before the process exits.
         self.state.persist.flush(Duration::from_secs(3));
+        // Taking apart mpv, its decoders and the graphics driver piece by piece takes 300 ms, and
+        // a vide started meanwhile has to wait. Windows frees all of it with the process.
+        #[cfg(windows)]
+        platform::end_process();
         if let Some(backend) = &self.state.backend {
             backend.destroy_gl_render();
         }
         if let Some(mut rt) = self.gl_rt.take() {
+            self.stills.destroy(&rt.gl);
             rt.video_fbo.destroy(&rt.gl);
+            rt.next_fbo.destroy(&rt.gl);
             rt.egui_painter.destroy();
         }
         #[cfg(target_os = "macos")]
@@ -1243,6 +1361,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
                     rt.window.request_redraw();
                 }
             }
+            UserEvent::StillReady => self.tick_stills(Instant::now()),
             UserEvent::QuitRequested => {
                 self.state.req_close = true;
                 if let Some(rt) = &self.gl_rt {
@@ -1366,7 +1485,7 @@ impl ApplicationHandler<UserEvent> for VideApp {
                         NonZeroU32::new(new_size.height),
                     )
                 {
-                    rt.gl_surface.resize(&rt.gl_context, w, h);
+                    rt.context.resize(w, h);
                     self.surface_size = (new_size.width, new_size.height);
                     if !self.in_render_frame {
                         rt.window.request_redraw();
@@ -1601,6 +1720,9 @@ impl ApplicationHandler<UserEvent> for VideApp {
         // A minimized window may never receive a redraw. Base its deadlines
         // on the current clock so a stale animation can't keep waking the loop.
         if self.window_hidden() && self.window_revealed && self.dropped_batch.is_empty() {
+            if let Some(backend) = &self.state.backend {
+                backend.unprepare();
+            }
             self.state.poll();
             self.transport.sync(&self.state, &rt.window, &self.proxy);
             let now = Instant::now();
@@ -1633,6 +1755,11 @@ impl ApplicationHandler<UserEvent> for VideApp {
             wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
         }
 
+        if let Some(at) = self.stills.deadline() {
+            let d = at.saturating_duration_since(Instant::now());
+            wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
+        }
+
         if self.egui_repaint_after < Duration::from_secs(3600) {
             let d = self.egui_repaint_after.max(Duration::from_millis(8));
             wait_dur = Some(wait_dur.map_or(d, |cur| cur.min(d)));
@@ -1657,6 +1784,12 @@ impl ApplicationHandler<UserEvent> for VideApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.shutdown();
     }
+}
+
+/// Finds OpenGL's functions for mpv.
+fn gl_resolver(context: &gl::Context) -> impl Fn(&str) -> *const c_void + Send + Sync + use<> {
+    let address = context.loader();
+    move |name| CString::new(name).map_or(std::ptr::null(), |name| address(&name))
 }
 
 /// The X11 / Wayland display the GL context runs on, for mpv's VA-API interop.
@@ -1690,10 +1823,20 @@ fn main() {
         .unwrap_or_else(|e| {
             crashlog::fatal(format!("Could not connect to the window system: {e}"))
         });
+    let driver = gl::Driver::load();
+    let first_size = match &initial_paths[..] {
+        [file] => {
+            let file = file.clone();
+            Some(std::thread::spawn(move || {
+                media_index::mp4::display_size(&file)
+            }))
+        }
+        _ => None,
+    };
     let proxy = event_loop.create_proxy();
 
     let ipc_proxy = proxy.clone();
-    listener.start(move |paths| {
+    let listening = listener.start(move |paths| {
         let _ = ipc_proxy.send_event(UserEvent::ExternalOpen(paths));
     });
 
@@ -1711,6 +1854,6 @@ fn main() {
         );
     }
 
-    let mut app = VideApp::new(proxy, initial_paths);
+    let mut app = VideApp::new(proxy, listening, driver, initial_paths, first_size);
     let _ = event_loop.run_app(&mut app);
 }

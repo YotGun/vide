@@ -1,5 +1,7 @@
 use crate::encoders::{degrade_encoder, is_hardware_encoder};
-use crate::join::plan_export_spans;
+use crate::join::{plan_export_spans, plan_has_audio};
+use crate::native::{self, Job};
+use crate::parts::PartCache;
 use crate::verify::{source_frames, verify_output};
 use crossbeam_channel::Sender;
 use media_core::{
@@ -97,13 +99,57 @@ pub fn execute_export(
         capabilities,
         encoders,
         available_hw,
+        &PartCache::default(),
         progress_tx,
         cancel,
     )
 }
 
+/// Whether an export with this plan needs parts that [`prepare_export`] can make ahead of time.
+pub fn can_prepare(plan: &ExportPlan) -> bool {
+    let sound = !plan.spans.is_empty() && plan_has_audio(plan);
+    plan.in_process && (sound || frames_to_encode(plan) > 0)
+}
+
+/// How many frames an export with this plan encodes again, at most.
+pub fn frames_to_encode(plan: &ExportPlan) -> usize {
+    let encoded = plan.segments.iter().filter(|s| native::encoded(s));
+    encoded.map(|s| native::frames_of(s).len()).sum()
+}
+
+/// Encode ahead of time what an export of `input` with this plan will look for in the same cache:
+/// the frames before the first keyframe of an exact cut and the sound of joined parts.
+pub fn prepare_export(
+    ffmpeg_path: &Path,
+    ffprobe_path: &Path,
+    input: &Path,
+    plan: &ExportPlan,
+    index: &FrameIndex,
+    cache: &PartCache,
+    cancel: &AtomicBool,
+) -> Result<(), ExportError> {
+    if !can_prepare(plan)
+        || plan.mode == ExportMode::Smart
+            && smart_open_gop_boundary(ffprobe_path, input, index, plan, cancel)?.is_some()
+    {
+        return Ok(());
+    }
+    with_software_retry(plan, cancel, |plan| {
+        let job = Job {
+            ffmpeg: ffmpeg_path,
+            ffprobe: ffprobe_path,
+            input,
+            plan,
+            index,
+            cancel,
+        };
+        native::prepare(job, cache)
+    })
+}
+
 /// Export one or more parts of a file as one clip, in source order. Parts that touch or overlap
-/// count as one, so splitting a selection never changes what it exports.
+/// count as one, so splitting a selection never changes what it exports. What [`prepare_export`]
+/// has put into `cache` doesn't have to be encoded again.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_export_spans(
     ffmpeg_path: &Path,
@@ -115,6 +161,7 @@ pub fn execute_export_spans(
     capabilities: &CodecCapabilityTable,
     encoders: &EncoderProfileTable,
     available_hw: &[String],
+    cache: &PartCache,
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<ExportResult, ExportError> {
@@ -160,6 +207,7 @@ pub fn execute_export_spans(
             capabilities,
             encoders,
             available_hw,
+            cache,
             progress_tx,
             cancel,
         );
@@ -186,7 +234,9 @@ pub fn execute_export_spans(
             source,
             &options.output_path,
             &plan_spans(true),
+            index,
             encoders,
+            cache,
             progress_tx,
             cancel,
         )?;
@@ -220,7 +270,9 @@ pub fn execute_export_spans(
             source,
             &options.output_path,
             &initial_plan,
+            index,
             encoders,
+            cache,
             progress_tx,
             cancel,
         )
@@ -231,6 +283,8 @@ pub fn execute_export_spans(
             source,
             &options.output_path,
             &initial_plan,
+            index,
+            cache,
             progress_tx,
             cancel,
         )
@@ -444,8 +498,8 @@ fn h264_nal_types(b: &[u8]) -> Option<Vec<u8>> {
     (!types.is_empty()).then_some(types)
 }
 
-/// Run a full re-encode, stepping AMF QVBR → CQP and any hardware encoder → software
-/// when FFmpeg rejects the selected encoder. Frame selection stays on the same plan.
+/// Run a full re-encode, with the software encoder if the hardware one fails. Frame selection
+/// stays on the same plan.
 #[allow(clippy::too_many_arguments)]
 fn run_full_resilient(
     ffmpeg_path: &Path,
@@ -453,82 +507,157 @@ fn run_full_resilient(
     input: &Path,
     dest: &Path,
     plan: &ExportPlan,
+    index: &FrameIndex,
     encoders: &EncoderProfileTable,
+    cache: &PartCache,
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<ExportResult, ExportError> {
-    let mut current = plan.clone();
-    let original = current.video_encoder.clone();
-    for _ in 0..4 {
-        if cancel.load(Ordering::Acquire) {
-            return Err(ExportError::Cancelled);
-        }
-        match run_plan_once(
+    let run = |plan: &ExportPlan| {
+        run_plan_once(
             ffmpeg_path,
             ffprobe_path,
             input,
             dest,
-            &current,
+            plan,
+            index,
+            cache,
             progress_tx,
             cancel,
-        ) {
-            Ok(mut res) => {
-                if current.video_encoder != original
-                    && let (Some(from), Some(to)) =
-                        (original.as_deref(), current.video_encoder.as_deref())
-                {
-                    let note = format!("Encoder {from} failed; used {to}");
-                    res.fallback_note = Some(match res.fallback_note.take() {
-                        Some(prev) => format!("{prev}. {note}"),
-                        None => note,
-                    });
-                }
-                return Ok(res);
-            }
-            Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
-            Err(_) if cancel.load(Ordering::Acquire) => return Err(ExportError::Cancelled),
-            Err(err) => {
-                let failed = current.video_encoder.clone().unwrap_or_default();
-                match degrade_encoder(encoders, &failed, &current.encoder_args) {
-                    Some((enc, args)) => {
-                        tracing::warn!("encoder {failed} failed ({err}); retrying with {enc}");
-                        current.video_encoder = Some(enc);
-                        current.encoder_args = args;
-                    }
-                    None => return Err(err),
-                }
-            }
-        }
-    }
-    Err(ExportError::FfmpegFailed {
-        code: None,
-        stderr: "encoder fallback exhausted".into(),
-    })
+        )
+    };
+    let err = match run(plan) {
+        Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
+        Err(_) if cancel.load(Ordering::Acquire) => return Err(ExportError::Cancelled),
+        Err(e) => e,
+        done => return done,
+    };
+    let failed = plan.video_encoder.as_deref().unwrap_or_default();
+    let Some((encoder, encoder_args)) = degrade_encoder(encoders, failed) else {
+        return Err(err);
+    };
+    tracing::warn!("encoder {failed} failed ({err}); retrying with {encoder}");
+    let mut done = run(&ExportPlan {
+        video_encoder: Some(encoder.clone()),
+        encoder_args,
+        ..plan.clone()
+    })?;
+    let note = format!("Encoder {failed} failed; used {encoder}");
+    done.fallback_note = Some(match done.fallback_note.take() {
+        Some(prev) => format!("{prev}. {note}"),
+        None => note,
+    });
+    Ok(done)
 }
 
-/// Whether the GPU decodes the source of this export. A hardware encoder shares its engine with
-/// the decoder and is the slower of the two, so there the processor decodes.
-pub(crate) fn decodes_on_gpu(plan: &ExportPlan) -> bool {
-    plan.hardware_decode
-        && HWACCEL.is_some()
-        && match plan.mode {
-            ExportMode::Copy | ExportMode::Smart => false,
-            ExportMode::Gif => true,
-            ExportMode::Full => !is_hardware_encoder(plan.video_encoder.as_deref().unwrap_or("")),
+/// Where the source of an export is decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decoder {
+    Processor,
+    /// On the GPU. FFmpeg waits for every picture and copies it back.
+    Gpu,
+    /// On the GPU, where the pictures stay until its encoder or [`download`] takes them. That is
+    /// three times as fast, because the next picture is decoded meanwhile.
+    GpuFrames,
+}
+
+pub(crate) fn decoder(plan: &ExportPlan) -> Decoder {
+    if !plan.hardware_decode || HWACCEL.is_none() {
+        return Decoder::Processor;
+    }
+    let video = plan.probe.as_ref().and_then(|p| p.video.as_ref());
+    // FFmpeg turns pictures itself unless told otherwise, and only in memory.
+    let upright = plan.in_process || video.is_some_and(|v| v.rotation == 0);
+    let frames = cfg!(windows) && upright && gpu_format(plan).is_some();
+    let encoder = plan.video_encoder.as_deref().unwrap_or("");
+    match plan.mode {
+        ExportMode::Copy => Decoder::Processor,
+        // A hardware encoder shares its engine with the decoder. Unless it takes the pictures
+        // right there, decoding on the processor is faster.
+        ExportMode::Smart | ExportMode::Full if is_hardware_encoder(encoder) => {
+            if frames && takes_gpu_frames(encoder) {
+                Decoder::GpuFrames
+            } else {
+                Decoder::Processor
+            }
         }
+        ExportMode::Smart => Decoder::Processor,
+        ExportMode::Full | ExportMode::Gif if frames => Decoder::GpuFrames,
+        ExportMode::Full | ExportMode::Gif => Decoder::Gpu,
+    }
+}
+
+pub(crate) fn decodes_on_gpu(plan: &ExportPlan) -> bool {
+    decoder(plan) != Decoder::Processor
+}
+
+/// Encoders that read Direct3D 11 pictures.
+fn takes_gpu_frames(encoder: &str) -> bool {
+    encoder.ends_with("_amf") || encoder.ends_with("_nvenc")
+}
+
+/// Whether the encoder takes the decoded pictures right on the GPU.
+pub(crate) fn stays_on_gpu(plan: &ExportPlan) -> bool {
+    decoder(plan) == Decoder::GpuFrames
+        && takes_gpu_frames(plan.video_encoder.as_deref().unwrap_or(""))
+}
+
+/// The plan's encoder and its settings, for pictures decoded with [`hwdec_args`].
+fn push_encoder(args: &mut Vec<OsString>, plan: &ExportPlan) {
+    let encoder = plan.video_encoder.as_deref().unwrap_or("libx264");
+    let on_gpu = stays_on_gpu(plan);
+    let download = download(plan);
+    if !on_gpu && !download.is_empty() {
+        args.extend(["-vf".into(), download.trim_end_matches(',').into()]);
+    }
+    args.extend(["-c:v".into(), encoder.into()]);
+    args.extend(plan.encoder_args.iter().map(OsString::from));
+    if let Some(v) = plan.probe.as_ref().and_then(|p| p.video.as_ref()) {
+        let strict_profile = plan.mode == ExportMode::Smart;
+        push_color_and_pixfmt_args(args, v, on_gpu, strict_profile);
+        push_hdr_args(args, encoder, v);
+    }
+}
+
+/// How a GPU stores the decoded pictures.
+fn gpu_format(plan: &ExportPlan) -> Option<&'static str> {
+    let video = plan.probe.as_ref()?.video.as_ref()?;
+    match video.pix_fmt.as_deref()? {
+        "yuv420p" => Some("nv12"),
+        "yuv420p10le" => Some("p010le"),
+        _ => None,
+    }
+}
+
+/// The filters that fetch pictures decoded with [`hwdec_args`], for filters and encoders on the
+/// processor. Empty if they are there already.
+pub(crate) fn download(plan: &ExportPlan) -> String {
+    match gpu_format(plan) {
+        Some(format) if decoder(plan) == Decoder::GpuFrames => {
+            format!("hwdownload,format={format},")
+        }
+        _ => String::new(),
+    }
 }
 
 /// Input options that decode on the GPU. FFmpeg decodes on the processor by itself when the GPU
 /// can't take the format; [`with_software_retry`] covers everything else.
 pub(crate) fn hwdec_args(plan: &ExportPlan) -> Vec<OsString> {
-    if !decodes_on_gpu(plan) {
-        return Vec::new();
-    }
-    HWACCEL
-        .iter()
-        .flat_map(|name| ["-hwaccel", name])
-        .map(OsString::from)
-        .collect()
+    let options: &[&str] = match (decoder(plan), HWACCEL) {
+        (Decoder::Processor, _) | (_, None) => &[],
+        (Decoder::Gpu, Some(name)) => &["-hwaccel", name],
+        // An encoder holds on to some pictures. Without room for them the decoder skips frames,
+        // and FFmpeg calls that a success.
+        (Decoder::GpuFrames, Some(name)) => &[
+            "-hwaccel",
+            name,
+            "-hwaccel_output_format",
+            "d3d11",
+            "-extra_hw_frames",
+            "16",
+        ],
+    };
+    options.iter().map(OsString::from).collect()
 }
 
 /// FFmpeg's `-hwaccel` value that decodes with any vendor's driver, for exports and saved frames.
@@ -561,12 +690,15 @@ pub(crate) fn with_software_retry<T>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_plan_once(
     ffmpeg_path: &Path,
     ffprobe_path: &Path,
     input: &Path,
     dest: &Path,
     plan: &ExportPlan,
+    index: &FrameIndex,
+    cache: &PartCache,
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<ExportResult, ExportError> {
@@ -577,18 +709,23 @@ pub(crate) fn run_plan_once(
             input,
             dest,
             plan,
+            index,
+            cache,
             progress_tx,
             cancel,
         )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_plan(
     ffmpeg_path: &Path,
     ffprobe_path: &Path,
     input: &Path,
     dest: &Path,
     plan: &ExportPlan,
+    index: &FrameIndex,
+    cache: &PartCache,
     progress_tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<ExportResult, ExportError> {
@@ -597,6 +734,48 @@ fn run_plan(
     }
     let work = staging_dir(dest)?;
     let tmp_out = work.path().join(format!("clip.{}", plan.container));
+
+    let publish = |frames: usize, note: Option<String>| {
+        publish_export(&tmp_out, dest, cancel)?;
+        report(progress_tx, 1.0, "", "Done");
+        Ok(ExportResult {
+            output_path: dest.to_path_buf(),
+            actual_mode: plan.mode,
+            frame_count: frames,
+            fallback_note: note,
+        })
+    };
+    if plan.in_process {
+        let job = Job {
+            ffmpeg: ffmpeg_path,
+            ffprobe: ffprobe_path,
+            input,
+            plan,
+            index,
+            cancel,
+        };
+        let done = native::run(job, cache, &tmp_out, progress_tx);
+        match done {
+            Ok(frames) => return publish(frames, None),
+            Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
+            // FFmpeg puts encoded and copied packets together only for H.264.
+            Err(e)
+                if plan.mode == ExportMode::Smart
+                    && !native::is_h264(plan)
+                    && plan.segments.iter().any(native::encoded) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::info!("exporting with FFmpeg instead: {e}");
+                let _ = std::fs::remove_file(&tmp_out);
+            }
+        }
+    }
+    let plan = &ExportPlan {
+        in_process: false,
+        ..plan.clone()
+    };
 
     let joined = !plan.spans.is_empty();
     let run = |extras: bool| match plan.mode {
@@ -682,13 +861,7 @@ fn run_plan(
         return Err(ExportError::Cancelled);
     }
 
-    if let Some(tx) = progress_tx {
-        let _ = tx.try_send(ExportProgress {
-            fraction: 0.98,
-            speed: String::new(),
-            stage: "Verifying...".into(),
-        });
-    }
+    report(progress_tx, 0.98, "", "Verifying...");
 
     // Verify temp output before atomic rename (every check polls `cancel` promptly)
     let actual_frames = if plan.mode == ExportMode::Gif {
@@ -715,22 +888,7 @@ fn run_plan(
         }
     };
 
-    publish_export(&tmp_out, dest, cancel)?;
-
-    if let Some(tx) = progress_tx {
-        let _ = tx.try_send(ExportProgress {
-            fraction: 1.0,
-            speed: String::new(),
-            stage: "Done".into(),
-        });
-    }
-
-    Ok(ExportResult {
-        output_path: dest.to_path_buf(),
-        actual_mode: plan.mode,
-        frame_count: actual_frames,
-        fallback_note: note,
-    })
+    publish(actual_frames, note)
 }
 
 // Publish the verified bytes without replacing a file created while encoding.
@@ -850,14 +1008,13 @@ fn run_full_export(
         "pipe:1".into(),
     ];
     args.extend(hwdec_args(plan));
+    args.extend(decode_from_keyframe(
+        plan,
+        input,
+        seg.keyframe_seek_us,
+        seg.seek_us,
+    ));
     args.extend([
-        "-ss".into(),
-        input_seek_arg(plan, seg.keyframe_seek_us.min(seg.seek_us)),
-        "-i".into(),
-        safe_input_arg(input),
-        // Decode from the GOP keyframe and drop up to the IN frame (see ExportSegment).
-        "-ss".into(),
-        format_us_seconds(seg.seek_us - seg.keyframe_seek_us.min(seg.seek_us)).into(),
         "-t".into(),
         format_us_seconds(seg.duration_us).into(),
         "-map".into(),
@@ -871,20 +1028,12 @@ fn run_full_export(
     args.push("-frames:v".into());
     args.push(frame_count.to_string().into());
 
-    args.push("-c:v".into());
-    args.push(enc.into());
-    for a in &plan.encoder_args {
-        args.push(a.into());
-    }
+    push_encoder(&mut args, plan);
     if (enc.contains("hevc") || enc.contains("265"))
         && (plan.container == "mp4" || plan.container == "m4v" || plan.container == "mov")
     {
         args.push("-tag:v".into());
         args.push("hvc1".into());
-    }
-    if let Some(v) = plan.probe.as_ref().and_then(|p| p.video.as_ref()) {
-        push_color_and_pixfmt_args(&mut args, v, false);
-        push_hdr_args(&mut args, enc, v);
     }
 
     if plan.container == "webm" {
@@ -1091,10 +1240,9 @@ pub(crate) fn render_segment(
             args.extend(video_seek_args(
                 plan,
                 input,
-                seg.keyframe_seek_us.min(seg.seek_us),
+                seg.keyframe_seek_us,
                 seg.seek_us,
             ));
-            let enc = plan.video_encoder.as_deref().unwrap_or("libx264");
             args.extend([
                 OsString::from("-an"),
                 "-sn".into(),
@@ -1104,14 +1252,8 @@ pub(crate) fn render_segment(
                 "passthrough".into(),
                 "-frames:v".into(),
                 count.to_string().into(),
-                "-c:v".into(),
-                enc.into(),
             ]);
-            args.extend(plan.encoder_args.iter().map(OsString::from));
-            if let Some(v) = vinfo {
-                push_color_and_pixfmt_args(&mut args, v, plan.mode == ExportMode::Smart);
-                push_hdr_args(&mut args, enc, v);
-            }
+            push_encoder(&mut args, plan);
         }
         SegmentKind::Copy => {
             args.extend([
@@ -1307,7 +1449,7 @@ fn extra_stream_args(plan: &ExportPlan, input: usize) -> Vec<OsString> {
 }
 
 /// HDR10 static metadata for x265, so PQ re-encodes stay HDR10 rather than untagged PQ.
-fn push_hdr_args(args: &mut Vec<OsString>, encoder: &str, v: &VideoStreamInfo) {
+pub(crate) fn push_hdr_args(args: &mut Vec<OsString>, encoder: &str, v: &VideoStreamInfo) {
     if encoder != "libx265" || v.color_transfer.as_deref() != Some("smpte2084") {
         return;
     }
@@ -1338,33 +1480,85 @@ pub(crate) fn input_seek_arg(plan: &ExportPlan, raw_us: i64) -> OsString {
     format_us_seconds((raw_us - origin).max(0)).into()
 }
 
-/// Seek for video-only decoding. When audio is unmapped, FFmpeg 6 can rebase MPEG-TS
-/// against the video stream instead of the container. Keep raw timestamps for the output
-/// seek in that case. The input seek is always relative to the container start.
+/// Where to seek for the keyframe around `keyframe_us`, and the options for it.
+///
+/// MP4 and Matroska keep an index and land on the last keyframe before the seek point, so it lies
+/// just inside the wanted one. FFmpeg would then drop that keyframe for being too early, which the
+/// option prevents. Other demuxers may land on any packet around there. For them the point
+/// lies before the keyframe, and the decoder skips ahead to it.
+pub(crate) fn keyframe_seek_point(plan: &ExportPlan, keyframe_us: i64) -> (Vec<OsString>, i64) {
+    let format = plan.probe.as_ref().map_or("", |p| p.format_name.as_str());
+    let indexed = format
+        .split(',')
+        .any(|f| matches!(f, "mov" | "mp4" | "matroska" | "webm"));
+    if indexed {
+        (
+            vec!["-noaccurate_seek".into()],
+            keyframe_us + copy_seek_shift_us(plan),
+        )
+    } else {
+        (Vec::new(), (keyframe_us - 2_000).max(0))
+    }
+}
+
+/// Input options to read `input` from a keyframe on, and the time of `target_us` on that clock.
+pub(crate) fn from_keyframe(
+    plan: &ExportPlan,
+    input: &Path,
+    keyframe_us: i64,
+    target_us: i64,
+) -> (Vec<OsString>, String) {
+    // Input time starts at the seek point, and the keyframe may lie a little before it.
+    const ORIGIN_US: i64 = 1_000_000;
+    let (mut args, seek) = keyframe_seek_point(plan, keyframe_us);
+    args.extend([
+        "-itsoffset".into(),
+        format_us_seconds(ORIGIN_US).into(),
+        "-ss".into(),
+        input_seek_arg(plan, seek),
+        "-i".into(),
+        safe_input_arg(input),
+    ]);
+    (args, format_us_seconds(ORIGIN_US + target_us - seek))
+}
+
+/// Read `input` from a keyframe on and output what comes from `target_us` on, starting at 0.
+fn decode_from_keyframe(
+    plan: &ExportPlan,
+    input: &Path,
+    keyframe_us: i64,
+    target_us: i64,
+) -> Vec<OsString> {
+    let (mut args, start) = from_keyframe(plan, input, keyframe_us, target_us);
+    args.extend(["-ss".into(), start.into()]);
+    args
+}
+
+/// [`decode_from_keyframe`] when only the picture is used. FFmpeg 6 can then rebase MPEG-TS against
+/// the video stream instead of the container, so that keeps raw timestamps for the output seek.
+/// The input seek is always relative to the container start.
 pub(crate) fn video_seek_args(
     plan: &ExportPlan,
     input: &Path,
     keyframe_us: i64,
     target_us: i64,
 ) -> Vec<OsString> {
-    let mut args = Vec::new();
-    let offset = if plan
+    let ts = plan
         .probe
         .as_ref()
-        .is_some_and(|p| p.format_name == "mpegts")
-    {
-        args.push("-copyts".into());
-        target_us
-    } else {
-        target_us - keyframe_us
-    };
+        .is_some_and(|p| p.format_name == "mpegts");
+    if !ts {
+        return decode_from_keyframe(plan, input, keyframe_us, target_us);
+    }
+    let (mut args, seek) = keyframe_seek_point(plan, keyframe_us);
     args.extend([
+        "-copyts".into(),
         "-ss".into(),
-        input_seek_arg(plan, keyframe_us),
+        input_seek_arg(plan, seek),
         "-i".into(),
         safe_input_arg(input),
         "-ss".into(),
-        format_us_seconds(offset).into(),
+        format_us_seconds(target_us).into(),
     ]);
     args
 }
@@ -1408,8 +1602,16 @@ fn push_drop_prior_args(args: &mut Vec<OsString>, container: &str) {
     args.push("0".into());
 }
 
-fn push_color_and_pixfmt_args(args: &mut Vec<OsString>, v: &VideoStreamInfo, strict_profile: bool) {
-    if let Some(pf) = &v.pix_fmt {
+pub(crate) fn push_color_and_pixfmt_args(
+    args: &mut Vec<OsString>,
+    v: &VideoStreamInfo,
+    on_gpu: bool,
+    strict_profile: bool,
+) {
+    // Pictures that stay on the GPU keep their format.
+    if let Some(pf) = &v.pix_fmt
+        && !on_gpu
+    {
         args.push("-pix_fmt".into());
         args.push(pf.into());
     }
@@ -1798,7 +2000,7 @@ mod tests {
     fn color_range_and_hdr10_reach_x265() {
         let v = hdr_video();
         let mut args = Vec::new();
-        push_color_and_pixfmt_args(&mut args, &v, false);
+        push_color_and_pixfmt_args(&mut args, &v, false, false);
         push_hdr_args(&mut args, "libx265", &v);
         let a = strings(&args);
         let at = |k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].clone());

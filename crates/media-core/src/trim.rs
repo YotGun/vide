@@ -111,11 +111,11 @@ pub const NATIVE_X265_CRF: u8 = 17;
 pub const NATIVE_VP9_CRF: u8 = 19;
 /// SVT-AV1 CRF. Preset 8 is the speed/quality balance used for full encodes.
 pub const NATIVE_SVT_CRF: u8 = 18;
-/// NVENC CQ, Intel ICQ, and AMF CQP. Lower is higher quality.
+/// NVENC CQ and Intel ICQ. Lower is higher quality.
 pub const NATIVE_HW_CQ: u8 = 16;
-/// AMF QVBR level. Higher is higher quality (1 worst, 51 best).
-pub const NATIVE_AMF_QVBR: u8 = 46;
-/// AMF AV1 CQP on the 0–255 scale.
+/// AMF CQP for H.264 and H.265: re-encoded recordings stay about as large as they were.
+pub const NATIVE_AMF_CQP: u8 = 22;
+/// AMF CQP for AV1, on its 0–255 scale.
 pub const NATIVE_AMF_AV1_CQP: u8 = 64;
 pub const NATIVE_MF_QUALITY: &str = "92";
 /// Apple VideoToolbox constant quality (`-q:v`, 1–100, higher is better; Apple Silicon only).
@@ -156,7 +156,7 @@ impl GifDither {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GifSettings {
     pub fps: u32,
     /// `None` keeps original width; `Some(w)` scales width to `min(iw, w)` preserving aspect ratio.
@@ -178,7 +178,7 @@ impl Default for GifSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub requested_mode: RequestedExportMode,
     pub gif: GifSettings,
@@ -211,9 +211,8 @@ pub struct ExportSegment {
     pub end_us: i64,
     /// Adjusted FFmpeg `-ss` value in microseconds (Section 6.6).
     pub seek_us: i64,
-    /// `eps`-adjusted PTS of the GOP keyframe at or before `start_frame`. Re-encodes seek the
-    /// input here and drop `seek_us - keyframe_seek_us` after decoding: demuxers such as MPEG-TS
-    /// do not land on a keyframe for a mid-GOP seek, and the decoder then skips to the next GOP.
+    /// A time just inside the keyframe that `start_frame` is decoded from. Re-encodes seek the
+    /// input here and drop what comes before `seek_us` after decoding.
     #[serde(default)]
     pub keyframe_seek_us: i64,
     /// Adjusted FFmpeg `-t` duration in microseconds (Section 6.6).
@@ -267,9 +266,9 @@ pub struct ExportPlan {
     pub ui_label: String,
     pub probe: Option<MediaProbeInfo>,
     /// How to decode the first and last selected source frames, to compare them with the export:
-    /// `(keyframe seek, offset)` per frame, in µs of raw stream time (`eps`-adjusted). Decoding
-    /// starts at the frame's GOP keyframe and drops `offset` of output, which stays exact on
-    /// demuxers (MPEG-TS) that do not land on a keyframe for a mid-GOP seek.
+    /// `(keyframe seek, target)` per frame, in µs of raw stream time. Decoding starts at the
+    /// frame's keyframe (see [`ExportSegment::keyframe_seek_us`]) and drops what comes before the
+    /// target, which is exact wherever the demuxer lands.
     pub verify_seek_us: [(i64, i64); 2],
     /// Edit-list copy: the copied GOPs hold `count` selected frames after `skip` leading ones
     /// (presentation order); the executor rewrites the MP4 edit list to show only those.
@@ -281,6 +280,9 @@ pub struct ExportPlan {
     /// See [`ExportOptions::hardware_decode`].
     #[serde(default)]
     pub hardware_decode: bool,
+    /// MP4 or MOV to the same kind of file: the packets are read and laid out without FFmpeg.
+    #[serde(default)]
+    pub in_process: bool,
 }
 
 impl ExportPlan {

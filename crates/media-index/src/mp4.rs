@@ -6,13 +6,14 @@
 //! timestamps. libavformat's rules, reproduced here and checked against ffprobe in the tests:
 //! - pts = dts + ctts (ctts read as signed); dts accumulates the `stts` deltas from 0.
 //! - With one edit at media time `M`, every timestamp is shifted by the smallest pts ≥ `M`, so
-//!   the first displayed frame starts at 0 (frames before it keep negative timestamps).
+//!   the first displayed frame starts at 0 (frames before it keep negative timestamps). An empty
+//!   edit before it, which holds the picture back while the sound already plays, is added.
 //! - A packet's duration is the gap to the next frame in presentation order; the last frame
 //!   in presentation order keeps its `stts` delta.
 //!
 //! Anything outside what has been verified returns `None` and the caller falls back to
-//! ffprobe: fragmented files, several edits, empty edits, edit rates other than 1, several
-//! video tracks, compact sample sizes (`stz2`), or tables that disagree on the sample count.
+//! ffprobe: fragmented files, several edits, edit rates other than 1, several video tracks,
+//! compact sample sizes (`stz2`), or tables that disagree on the sample count.
 
 use media_core::{FrameEntry, FrameIndex, Rational};
 use std::fs::File;
@@ -23,7 +24,7 @@ use std::path::Path;
 const MAX_MOOV: u64 = 256 * 1024 * 1024;
 const MAX_SAMPLES: u64 = 50_000_000;
 
-struct Boxes<'a> {
+pub(crate) struct Boxes<'a> {
     data: &'a [u8],
     pos: usize,
 }
@@ -58,33 +59,38 @@ impl<'a> Iterator for Boxes<'a> {
     }
 }
 
-fn boxes(data: &[u8]) -> Boxes<'_> {
+pub(crate) fn boxes(data: &[u8]) -> Boxes<'_> {
     Boxes { data, pos: 0 }
 }
 
-fn child<'a>(data: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
+pub(crate) fn child<'a>(data: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data).find(|(t, _)| t == typ).map(|(_, p)| p)
 }
 
-fn path<'a>(data: &'a [u8], types: &[&[u8; 4]]) -> Option<&'a [u8]> {
+pub(crate) fn path<'a>(data: &'a [u8], types: &[&[u8; 4]]) -> Option<&'a [u8]> {
     types.iter().try_fold(data, |d, t| child(d, t))
 }
 
-fn be_u32(d: &[u8], at: usize) -> Option<u32> {
+/// Whether a `trak` is a picture track.
+pub(crate) fn is_video(trak: &[u8]) -> bool {
+    path(trak, &[b"mdia", b"hdlr"]).is_some_and(|h| h.get(8..12) == Some(b"vide"))
+}
+
+pub(crate) fn be_u32(d: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn be_i32(d: &[u8], at: usize) -> Option<i32> {
+pub(crate) fn be_i32(d: &[u8], at: usize) -> Option<i32> {
     Some(i32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn be_u64(d: &[u8], at: usize) -> Option<u64> {
+pub(crate) fn be_u64(d: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(d.get(at..at + 8)?.try_into().ok()?))
 }
 
 /// Read the `moov` box by walking top-level box headers (seeking over `mdat`). `None` for a
 /// fragmented file (`moof`/`mvex`) or anything that isn't an ISO-BMFF / QuickTime file.
-fn read_moov(file: &mut File) -> Option<Vec<u8>> {
+pub(crate) fn read_moov(file: &mut File) -> Option<Vec<u8>> {
     read_moov_at(file).map(|(moov, _)| moov)
 }
 
@@ -149,16 +155,29 @@ pub fn index_from_header(input: &Path) -> Option<FrameIndex> {
     index_of(&moov).map(|(index, _)| index)
 }
 
+/// The size the video is meant to be shown at.
+pub fn display_size(input: &Path) -> Option<(u32, u32)> {
+    let moov = read_moov(&mut File::open(input).ok()?)?;
+    let (_, trak) = boxes(&moov).find(|(t, trak)| t == b"trak" && is_video(trak))?;
+    let tkhd = child(trak, b"tkhd")?;
+    let matrix = if *tkhd.first()? == 1 { 52 } else { 40 };
+    // 16.16 fixed point, after the nine numbers of the matrix.
+    let size = |at| match be_u32(tkhd, matrix + at)?.saturating_add(1 << 15) >> 16 {
+        0 => None,
+        pixels => Some(pixels),
+    };
+    let (w, h) = (size(36)?, size(40)?);
+    let on_its_side = be_i32(tkhd, matrix)? == 0 && be_i32(tkhd, matrix + 16)? == 0;
+    Some(if on_its_side { (h, w) } else { (w, h) })
+}
+
 /// The stored bytes of the video frame at `pts` (as in [`index_from_header`]'s index).
 pub fn frame_bytes(input: &Path, pts: i64) -> Option<Vec<u8>> {
     let mut file = File::open(input).ok()?;
     let moov = read_moov(&mut file)?;
     let (index, samples) = index_of(&moov)?;
     let at = index.entries.binary_search_by_key(&pts, |e| e.pts).ok()?;
-    let (_, trak) = boxes(&moov).find(|(t, trak)| {
-        t == b"trak"
-            && path(trak, &[b"mdia", b"hdlr"]).is_some_and(|h| h.get(8..12) == Some(b"vide"))
-    })?;
+    let (_, trak) = boxes(&moov).find(|(t, trak)| t == b"trak" && is_video(trak))?;
     let offset = sample_offset(path(trak, &[b"mdia", b"minf", b"stbl"])?, samples[at])?;
     let mut bytes = vec![0; index.entries[at].size as usize];
     file.seek(SeekFrom::Start(offset)).ok()?;
@@ -212,11 +231,8 @@ fn sample_offset(stbl: &[u8], sample: usize) -> Option<u64> {
 }
 
 /// The index, and the sample number (decode order, from 0) of each of its entries.
-fn index_of(moov: &[u8]) -> Option<(FrameIndex, Vec<usize>)> {
-    let mut video = boxes(moov).filter(|(t, trak)| {
-        t == b"trak"
-            && path(trak, &[b"mdia", b"hdlr"]).is_some_and(|h| h.get(8..12) == Some(b"vide"))
-    });
+pub(crate) fn index_of(moov: &[u8]) -> Option<(FrameIndex, Vec<usize>)> {
+    let mut video = boxes(moov).filter(|(t, trak)| t == b"trak" && is_video(trak));
     let (_, trak) = video.next()?;
     if video.next().is_some() {
         return None;
@@ -237,40 +253,40 @@ fn index_of(moov: &[u8]) -> Option<(FrameIndex, Vec<usize>)> {
         .and_then(|m| timescale_of(m, 12, 20))
         .filter(|&t| t > 0)?;
 
-    // Edit list: none, or one plain edit: (media start, media length if bounded).
-    let edit: Option<(i64, Option<i64>)> = match path(trak, &[b"edts", b"elst"]) {
-        None => None,
-        Some(elst) => {
-            let version = *elst.first()?;
-            let count = be_u32(elst, 4)?;
-            match count {
-                0 => None,
-                1 => {
-                    let (seg_dur, media_time, rate) = match version {
-                        0 => (
-                            i64::from(be_u32(elst, 8)?),
-                            i64::from(be_i32(elst, 12)?),
-                            be_i32(elst, 16)?,
-                        ),
-                        1 => (
-                            be_u64(elst, 8)? as i64,
-                            be_u64(elst, 16)? as i64,
-                            be_i32(elst, 24)?,
-                        ),
-                        _ => return None,
-                    };
-                    if media_time < 0 || rate != 0x0001_0000 || seg_dur < 0 {
-                        return None;
-                    }
-                    let length = (seg_dur > 0).then(|| {
-                        (seg_dur as i128 * i128::from(timescale) / i128::from(movie_ts)) as i64
-                    });
-                    Some((media_time, length))
-                }
+    // Edit list: none, or one plain edit: (media start, media length if bounded). Nothing may
+    // play for a while before it, in media ticks.
+    let mut lead = 0;
+    let mut edit: Option<(i64, Option<i64>)> = None;
+    if let Some(elst) = path(trak, &[b"edts", b"elst"]) {
+        let count = be_u32(elst, 4)? as usize;
+        for i in 0..count {
+            let (length, start, rate) = match elst.first()? {
+                0 => (
+                    i64::from(be_u32(elst, 8 + i * 12)?),
+                    i64::from(be_i32(elst, 12 + i * 12)?),
+                    be_i32(elst, 16 + i * 12)?,
+                ),
+                1 => (
+                    be_u64(elst, 8 + i * 20)? as i64,
+                    be_u64(elst, 16 + i * 20)? as i64,
+                    be_i32(elst, 24 + i * 20)?,
+                ),
                 _ => return None,
+            };
+            if rate != 0x0001_0000 || length < 0 || edit.is_some() {
+                return None;
+            }
+            let ticks = i128::from(length) * i128::from(timescale);
+            let movie_ts = i128::from(movie_ts);
+            if start == -1 && i == 0 && count == 2 {
+                lead = ((ticks * 2 + movie_ts) / (movie_ts * 2)) as i64;
+            } else if start >= 0 {
+                edit = Some((start, (length > 0).then_some((ticks / movie_ts) as i64)));
+            } else {
+                return None;
             }
         }
-    };
+    }
 
     let stbl = path(trak, &[b"mdia", b"minf", b"stbl"])?;
     if child(stbl, b"stz2").is_some() {
@@ -349,14 +365,14 @@ fn index_of(moov: &[u8]) -> Option<(FrameIndex, Vec<usize>)> {
         dts = dts.checked_add(deltas[i])?;
     }
 
-    let shift = match edit {
+    let first = match edit {
         Some((m, _)) => *pts.iter().filter(|&&p| p >= m).min()?,
         None => 0,
     };
     // Samples the edit hides (before its start, or from its end on) are decoded but never
     // shown; ffprobe flags them as discarded and the index leaves them out.
     let shown = |p: i64| match edit {
-        Some((m, length)) => p >= shift && length.is_none_or(|l| p < m + l),
+        Some((m, length)) => p >= first && length.is_none_or(|l| p < m + l),
         None => true,
     };
 
@@ -370,8 +386,7 @@ fn index_of(moov: &[u8]) -> Option<(FrameIndex, Vec<usize>)> {
     let last = *order.last()?;
     duration[last] = deltas[last];
 
-    let dts_shift = (-offsets.iter().copied().min().unwrap_or(0)).max(0);
-    let has_reordering = offsets.iter().any(|&o| o + dts_shift != 0);
+    let has_reordering = pts.windows(2).any(|w| w[1] < w[0]);
 
     let mut entries = Vec::with_capacity(samples);
     for i in 0..samples {
@@ -379,7 +394,7 @@ fn index_of(moov: &[u8]) -> Option<(FrameIndex, Vec<usize>)> {
             continue;
         }
         let entry = FrameEntry {
-            pts: pts[i] - shift,
+            pts: pts[i] - first + lead,
             duration: Some(duration[i]).filter(|&d| d > 0),
             keyframe: keyframe[i],
             size: size_of(i)?,
@@ -390,12 +405,12 @@ fn index_of(moov: &[u8]) -> Option<(FrameIndex, Vec<usize>)> {
     let (entries, numbers): (Vec<FrameEntry>, Vec<usize>) = entries.into_iter().unzip();
     let duplicate = entries.windows(2).any(|w| w[0].pts == w[1].pts);
 
-    // ffprobe's stream start_time: the first displayed frame (0 after an edit).
+    // ffprobe's stream start_time: the first displayed frame.
     if entries.is_empty() {
         return None;
     }
     let start_time = match edit {
-        Some(_) => Some(0),
+        Some(_) => Some(lead),
         None => entries.first().map(|e| e.pts),
     };
 
@@ -475,7 +490,7 @@ fn single_edit(moov: &[u8], trak: &[u8]) -> Option<(usize, u8, i64)> {
     Some((offset_in(moov, elst) + 8, version, media_time))
 }
 
-fn timescale_of(header: &[u8], v0_at: usize, v1_at: usize) -> Option<u32> {
+pub(crate) fn timescale_of(header: &[u8], v0_at: usize, v1_at: usize) -> Option<u32> {
     match header.first()? {
         0 => be_u32(header, v0_at),
         1 => be_u32(header, v1_at),

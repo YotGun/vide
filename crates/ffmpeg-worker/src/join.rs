@@ -7,11 +7,14 @@
 use crate::encoders::{is_hardware_encoder, pick_encoder};
 use crate::executor::{
     ExportError, ExportProgress, ExportResult, execute_export, execute_export_spans,
-    format_us_seconds, input_seek_arg, render_segment, report, run_cmd_cancellable, run_ffmpeg,
-    run_plan_once, staging_dir,
+    format_us_seconds, input_seek_arg, keyframe_seek_point, render_segment, report,
+    run_cmd_cancellable, run_ffmpeg, run_plan_once, staging_dir,
 };
+use crate::native::encoded;
+use crate::parts::PartCache;
 use crate::planner::{
-    audio_bytes_for, has_audio, muxed_size, plan_export, plan_export_force_full, smart_video_bytes,
+    audio_bytes_for, has_audio, muxed_size, plan_export, plan_export_force_full, rate_label,
+    smart_video_bytes,
 };
 use crossbeam_channel::Sender;
 use media_core::{
@@ -128,14 +131,15 @@ pub fn plan_export_spans(
         .map_or("h264", |v| v.codec_name.as_str());
     let mut parts: Vec<ExportPlan> = spans.iter().map(|s| plan_one(s, force_full)).collect();
     let native = options.requested_mode == RequestedExportMode::Native;
-    let encoded = parts.iter().filter(|p| p.mode == ExportMode::Full).count();
-    let smart_codec = capabilities.lookup(codec).is_some_and(|c| c.smart_render);
     let mut smart = false;
-    if native && !force_full {
-        if encoded == 0 || (smart_codec && encoded < parts.len()) {
-            // A part inside one GOP is just a part that is all edge.
-            smart = true;
-        } else if encoded < parts.len() {
+    if native && !force_full && parts.iter().any(|p| p.mode != ExportMode::Full) {
+        // FFmpeg joins copied packets with encoded ones only for H.264. A part inside one GOP is
+        // just a part that is all edge.
+        let edges = parts.iter().flat_map(|p| &p.segments).any(encoded);
+        let cap = capabilities.lookup(codec);
+        let ffmpeg = cap.is_some_and(|c| c.smart_render && c.name == "h264");
+        smart = !edges || ffmpeg || parts.iter().all(|p| p.in_process);
+        if !smart {
             parts = spans.iter().map(|s| plan_one(s, true)).collect();
         }
     }
@@ -173,6 +177,7 @@ pub fn plan_export_spans(
         parts[parts.len() - 1].verify_seek_us[1],
     ];
     plan.spans = layout;
+    plan.in_process = parts.iter().all(|p| p.in_process);
     let n = spans.len();
     if let RequestedExportMode::Custom(settings) = options.requested_mode {
         crate::custom::configure(&mut plan, settings, index);
@@ -185,16 +190,10 @@ pub fn plan_export_spans(
 
     if smart {
         let (enc, args) = pick_encoder(encoders, codec, available_hw, true);
-        let edges = plan
-            .segments
-            .iter()
-            .any(|s| s.kind == SegmentKind::Reencode);
+        let edges = plan.segments.iter().any(encoded);
         plan.mode = ExportMode::Smart;
         plan.ui_label = if edges {
-            format!(
-                "SMART RENDER / CRF {} EDGES / {n} SEGMENTS",
-                media_core::NATIVE_X264_CRF
-            )
+            format!("SMART RENDER / {} EDGES / {n} SEGMENTS", rate_label(&args))
         } else {
             format!("LOSSLESS VIDEO COPY / {n} SEGMENTS")
         };
@@ -239,8 +238,63 @@ fn audio_encoder(container: &str) -> &'static str {
     }
 }
 
-fn plan_has_audio(plan: &ExportPlan) -> bool {
+pub(crate) fn plan_has_audio(plan: &ExportPlan) -> bool {
     has_audio(plan.probe.as_ref()) && plan.streams.iter().any(|s| s.kind == "audio")
+}
+
+/// Encode all sound of the input number `input`, with the tags it has in the input `source`.
+fn audio_args(plan: &ExportPlan, input: usize, source: usize) -> Vec<OsString> {
+    let mut args = vec!["-map".into(), format!("{input}:a").into(), "-c:a".into()];
+    args.push(audio_encoder(&plan.container).into());
+    args.extend(["-b:a", NATIVE_AUDIO_BITRATE].map(OsString::from));
+    let tracks = plan.probe.as_ref().map_or(1, |p| p.audio_streams.len());
+    for t in 0..tracks {
+        args.push(format!("-map_metadata:s:a:{t}").into());
+        args.push(format!("{source}:s:a:{t}").into());
+        if let Some(a) = plan.probe.as_ref().and_then(|p| p.audio_streams.get(t)) {
+            args.push(format!("-disposition:a:{t}").into());
+            args.push(if a.is_default { "default" } else { "0" }.into());
+        }
+    }
+    args
+}
+
+/// The sound of a joined clip as an MP4 of its own.
+pub(crate) fn write_audio(
+    ffmpeg: &Path,
+    input: &Path,
+    out: &Path,
+    plan: &ExportPlan,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(f32, &str),
+) -> Result<(), ExportError> {
+    // Uncompressed on the way there.
+    let work = tempfile::Builder::new()
+        .prefix("audio-")
+        .tempdir_in(out.parent().unwrap_or(Path::new(".")))?;
+    run_pool(&plan.spans, io_workers(), |i, _| {
+        audio_parts(
+            ffmpeg,
+            input,
+            work.path(),
+            plan,
+            "0:a",
+            i,
+            cancel,
+            &|_, _| {},
+        )
+    })?;
+    let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-y", "-progress", "pipe:1"]
+        .map(OsString::from)
+        .to_vec();
+    args.extend(["-f", "concat", "-safe", "0", "-i"].map(OsString::from));
+    args.push(write_audio_list(work.path(), plan)?.into());
+    args.extend(["-i".into(), safe_input_arg(input)]);
+    args.extend(audio_args(plan, 0, 1));
+    args.extend(["-map_chapters", "-1", "-f", "mp4"].map(OsString::from));
+    args.push(out.into());
+    let total = plan.expected_duration_us.max(1);
+    run_ffmpeg(ffmpeg, &args, total, cancel, on_progress)
 }
 
 /// Decode part `i`'s audio to exactly the length of its video.
@@ -507,18 +561,7 @@ pub(crate) fn run(
             args.push(format!("rotate={}", (-rotation).rem_euclid(360)).into());
         }
         if audio {
-            args.extend(["-map", "1:a", "-c:a"].map(OsString::from));
-            args.push(audio_encoder(&plan.container).into());
-            args.extend(["-b:a", NATIVE_AUDIO_BITRATE].map(OsString::from));
-            let tracks = plan.probe.as_ref().map_or(1, |p| p.audio_streams.len());
-            for t in 0..tracks {
-                args.push(format!("-map_metadata:s:a:{t}").into());
-                args.push(format!("{source}:s:a:{t}").into());
-                if let Some(a) = plan.probe.as_ref().and_then(|p| p.audio_streams.get(t)) {
-                    args.push(format!("-disposition:a:{t}").into());
-                    args.push(if a.is_default { "default" } else { "0" }.into());
-                }
-            }
+            args.extend(audio_args(plan, 1, source));
         }
         if mov {
             args.extend(["-movflags", "+faststart"].map(OsString::from));
@@ -626,9 +669,14 @@ pub(crate) fn video_source(plan: &ExportPlan, input: &Path) -> (Vec<OsString>, S
             args.extend(["-threads", "4"].map(OsString::from));
         }
         args.extend(crate::executor::hwdec_args(plan));
+        let (options, seek) = keyframe_seek_point(plan, seg.keyframe_seek_us);
+        args.extend(options);
+        // Clips of several encoders, such as earlier smart renders, change their colour range or
+        // the like midway. The filters would start again there and lose their place.
+        args.extend(["-reinit_filter:v", "0"].map(OsString::from));
         args.extend([
             "-ss".into(),
-            input_seek_arg(plan, seg.keyframe_seek_us),
+            input_seek_arg(plan, seek),
             "-i".into(),
             safe_input_arg(input),
         ]);
@@ -641,7 +689,13 @@ pub(crate) fn video_source(plan: &ExportPlan, input: &Path) -> (Vec<OsString>, S
         if n > 1 {
             // Exact offsets instead of the concat filter's, which guesses each part's length
             // from its average frame rate.
-            graph.push_str(&format!("+{:.6}/TB[j{i}];", out_us as f64 / 1e6));
+            graph.push_str(&format!("+{:.6}/TB", out_us as f64 / 1e6));
+        }
+        // After the trim, so that nothing is fetched just to be dropped.
+        graph.push(',');
+        graph.push_str(&crate::executor::download(plan));
+        if n > 1 {
+            graph.push_str(&format!("null[j{i}];"));
         }
         out_us += seg.end_us - seg.start_us;
     }
@@ -649,9 +703,8 @@ pub(crate) fn video_source(plan: &ExportPlan, input: &Path) -> (Vec<OsString>, S
         for i in 0..n {
             graph.push_str(&format!("[j{i}]"));
         }
-        graph.push_str(&format!("interleave=nb_inputs={n}"));
+        graph.push_str(&format!("interleave=nb_inputs={n},"));
     }
-    graph.push(',');
     (args, graph)
 }
 
@@ -668,6 +721,7 @@ pub(crate) fn via_mezzanine(
     capabilities: &CodecCapabilityTable,
     encoders: &EncoderProfileTable,
     available_hw: &[String],
+    cache: &PartCache,
     tx: Option<&Sender<ExportProgress>>,
     cancel: &AtomicBool,
 ) -> Result<ExportResult, ExportError> {
@@ -701,6 +755,7 @@ pub(crate) fn via_mezzanine(
             capabilities,
             encoders,
             available_hw,
+            cache,
             tx,
             cancel,
         )?;
@@ -726,6 +781,8 @@ pub(crate) fn via_mezzanine(
             source,
             &native.output_path,
             &plan,
+            index,
+            cache,
             tx,
             cancel,
         )?;

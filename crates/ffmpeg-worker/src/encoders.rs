@@ -1,5 +1,5 @@
 use media_core::{
-    EncoderProfileTable, NATIVE_AMF_AV1_CQP, NATIVE_AMF_QVBR, NATIVE_HW_CQ, NATIVE_MF_QUALITY,
+    EncoderProfileTable, NATIVE_AMF_AV1_CQP, NATIVE_AMF_CQP, NATIVE_HW_CQ, NATIVE_MF_QUALITY,
     NATIVE_SVT_CRF, NATIVE_VP9_CRF, NATIVE_VT_H264_QUALITY, NATIVE_VT_HEVC_QUALITY,
     NATIVE_X264_CRF, NATIVE_X265_CRF,
 };
@@ -13,9 +13,9 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// Probe candidate hardware encoders with the rate-control arguments export will actually use.
 ///
-/// Returned names may carry a suffix:
-/// - `h264_amf@qvbr` / `h264_amf@cqp` — which AMD rate control survived the probe
-/// - `h264_nvenc@legacy` — the driver rejects the p1–p7 presets and needs `medium`/`fast`
+/// A returned `h264_nvenc@legacy` means that the driver rejects the p1–p7 presets and needs
+/// `medium`/`fast`. (Lists saved by older versions also carry `@qvbr` and `@cqp` on AMD encoders,
+/// which mean nothing any more.)
 pub fn detect_hardware_encoders(ffmpeg_path: &Path, table: &EncoderProfileTable) -> Vec<String> {
     let mut names: Vec<&str> = Vec::new();
     for enc in table.codecs.values().flat_map(|c| &c.hardware_priority) {
@@ -49,33 +49,6 @@ pub fn detect_hardware_encoders(ffmpeg_path: &Path, table: &EncoderProfileTable)
 }
 
 fn probe_encoder(ffmpeg_path: &Path, encoder: &str) -> Option<String> {
-    if encoder.ends_with("_amf") {
-        if probe_with(
-            ffmpeg_path,
-            encoder,
-            &[
-                "-quality",
-                "balanced",
-                "-rc",
-                "qvbr",
-                "-qvbr_quality_level",
-                "38",
-            ],
-        ) {
-            return Some(format!("{encoder}@qvbr"));
-        }
-        if probe_with(
-            ffmpeg_path,
-            encoder,
-            &[
-                "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20",
-            ],
-        ) {
-            return Some(format!("{encoder}@cqp"));
-        }
-        return None;
-    }
-
     if encoder.ends_with("_nvenc") {
         if probe_with(
             ffmpeg_path,
@@ -94,7 +67,11 @@ fn probe_encoder(ffmpeg_path: &Path, encoder: &str) -> Option<String> {
         return None;
     }
 
-    let extra: &[&str] = if encoder.ends_with("_qsv") {
+    let extra: &[&str] = if encoder.ends_with("_amf") {
+        &[
+            "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20",
+        ]
+    } else if encoder.ends_with("_qsv") {
         &["-preset", "veryfast", "-global_quality", "20"]
     } else if encoder.ends_with("_mf") {
         &["-rate_control", "quality", "-quality", "80"]
@@ -196,7 +173,7 @@ pub fn pick_encoder(
     let Some(cfg) = cfg else {
         return (
             "libx264".to_string(),
-            args_for_encoder("libx264", for_smart_render, false, false),
+            args_for_encoder("libx264", for_smart_render, false),
         );
     };
 
@@ -213,41 +190,24 @@ pub fn pick_encoder(
     };
 
     let legacy = hw_tag(available_hw, &chosen) == Some("legacy");
-    let amf_qvbr = hw_tag(available_hw, &chosen) != Some("cqp");
-    let args = args_for_encoder(&chosen, for_smart_render, amf_qvbr, legacy);
+    let args = args_for_encoder(&chosen, for_smart_render, legacy);
     (chosen, args)
 }
 
-/// Next encoder after `failed_encoder` rejected its command.
-/// AMF QVBR steps down to CQP on the same GPU. Any other hardware encoder steps down to software.
+/// The software encoder to use after a hardware encoder failed.
 pub fn degrade_encoder(
     table: &EncoderProfileTable,
     failed_encoder: &str,
-    failed_args: &[String],
 ) -> Option<(String, Vec<String>)> {
     let base = hw_encoder_id(failed_encoder);
-    let tried_qvbr = failed_args.iter().any(|a| a == "qvbr");
-    let tried_cqp = failed_args.iter().any(|a| a == "cqp");
-    if base.ends_with("_amf") && tried_qvbr && !tried_cqp {
-        let args = args_for_encoder(base, false, false, false);
-        return Some((base.to_string(), args));
+    if !is_hardware_encoder(base) {
+        return None;
     }
-    if is_hardware_encoder(base) {
-        let (enc, args) = pick_encoder(table, codec_family(base), &[], false);
-        if enc == base {
-            return None;
-        }
-        return Some((enc, args));
-    }
-    None
+    let (encoder, args) = pick_encoder(table, codec_family(base), &[], false);
+    (encoder != base).then_some((encoder, args))
 }
 
-fn args_for_encoder(
-    encoder: &str,
-    for_smart_render: bool,
-    amf_qvbr: bool,
-    nvenc_legacy: bool,
-) -> Vec<String> {
+fn args_for_encoder(encoder: &str, for_smart_render: bool, nvenc_legacy: bool) -> Vec<String> {
     if for_smart_render && encoder == "libx264" {
         return vec![
             "-preset".into(),
@@ -290,40 +250,26 @@ fn args_for_encoder(
             "-global_quality".into(),
             cq,
         ],
+        // Constant QP. AMD's quality-targeted modes look ahead: that needs a second to start, holds
+        // on to so many pictures that the decoder silently skips some, and can hang the driver.
+        // They were also worse at the same size.
         "h264_amf" | "hevc_amf" | "av1_amf" => {
-            if amf_qvbr {
-                vec![
-                    "-quality".into(),
-                    "balanced".into(),
-                    "-rc".into(),
-                    "qvbr".into(),
-                    "-qvbr_quality_level".into(),
-                    NATIVE_AMF_QVBR.to_string(),
-                ]
-            } else if encoder == "av1_amf" {
-                let q = NATIVE_AMF_AV1_CQP.to_string();
-                vec![
-                    "-quality".into(),
-                    "balanced".into(),
-                    "-rc".into(),
-                    "cqp".into(),
-                    "-qp_i".into(),
-                    q.clone(),
-                    "-qp_p".into(),
-                    q,
-                ]
+            let q = if encoder == "av1_amf" {
+                NATIVE_AMF_AV1_CQP
             } else {
-                vec![
-                    "-quality".into(),
-                    "balanced".into(),
-                    "-rc".into(),
-                    "cqp".into(),
-                    "-qp_i".into(),
-                    cq.clone(),
-                    "-qp_p".into(),
-                    cq,
-                ]
+                NATIVE_AMF_CQP
             }
+            .to_string();
+            vec![
+                "-quality".into(),
+                "balanced".into(),
+                "-rc".into(),
+                "cqp".into(),
+                "-qp_i".into(),
+                q.clone(),
+                "-qp_p".into(),
+                q,
+            ]
         }
         "h264_videotoolbox" | "hevc_videotoolbox" => vec![
             "-q:v".into(),
@@ -356,7 +302,7 @@ fn args_for_encoder(
         ],
         "libsvtav1" => vec![
             "-preset".into(),
-            "8".into(),
+            if for_smart_render { "10" } else { "8" }.into(),
             "-crf".into(),
             NATIVE_SVT_CRF.to_string(),
         ],
@@ -407,7 +353,7 @@ mod tests {
         assert_eq!(enc, "hevc_videotoolbox");
         assert_eq!(pair(&args, "-q:v"), Some("72"));
         // A VideoToolbox failure degrades to software, like every other hardware encoder.
-        let (fallback, _) = degrade_encoder(&table(), "h264_videotoolbox", &args).unwrap();
+        let (fallback, _) = degrade_encoder(&table(), "h264_videotoolbox").unwrap();
         assert_eq!(fallback, "libx264");
     }
 
@@ -419,24 +365,22 @@ mod tests {
     }
 
     #[test]
-    fn amf_prefers_qvbr_and_falls_back_to_cqp() {
-        let (enc, args) = pick_encoder(&table(), "h264", &["h264_amf@qvbr".into()], false);
-        assert_eq!(enc, "h264_amf");
-        assert_eq!(pair(&args, "-rc"), Some("qvbr"));
-        assert_eq!(pair(&args, "-qvbr_quality_level"), Some("46"));
+    fn amf_uses_constant_qp_and_falls_back_to_software() {
+        // The second name is how older versions saved it.
+        for name in ["h264_amf", "h264_amf@qvbr"] {
+            let (enc, args) = pick_encoder(&table(), "h264", &[name.into()], false);
+            assert_eq!(enc, "h264_amf");
+            assert_eq!(pair(&args, "-rc"), Some("cqp"));
+            assert_eq!(pair(&args, "-qp_i"), Some("22"));
+        }
+        let (enc, args) = pick_encoder(&table(), "av1", &["av1_amf".into()], true);
+        assert_eq!(enc, "av1_amf");
+        assert_eq!(pair(&args, "-qp_p"), Some("64"));
 
-        let (_enc, args) = pick_encoder(&table(), "h264", &["h264_amf@cqp".into()], false);
-        assert_eq!(pair(&args, "-rc"), Some("cqp"));
-        assert_eq!(pair(&args, "-qp_i"), Some("16"));
-
-        let qvbr_args = pick_encoder(&table(), "h264", &["h264_amf@qvbr".into()], false).1;
-        let stepped = degrade_encoder(&table(), "h264_amf", &qvbr_args).expect("qvbr degrades");
-        assert_eq!(stepped.0, "h264_amf");
-        assert_eq!(pair(&stepped.1, "-rc"), Some("cqp"));
-        let software =
-            degrade_encoder(&table(), "h264_amf", &stepped.1).expect("cqp degrades to software");
-        assert_eq!(software.0, "libx264");
-        assert_eq!(pair(&software.1, "-crf"), Some("15"));
+        let (software, args) = degrade_encoder(&table(), "h264_amf").expect("software");
+        assert_eq!(software, "libx264");
+        assert_eq!(pair(&args, "-crf"), Some("15"));
+        assert!(degrade_encoder(&table(), "libx264").is_none());
     }
 
     #[test]

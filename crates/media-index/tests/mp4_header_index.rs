@@ -6,7 +6,7 @@
 
 use media_index::{
     build_frame_index_ffprobe,
-    mp4::{frame_bytes, index_from_header},
+    mp4::{display_size, frame_bytes, index_from_header},
 };
 use std::path::Path;
 use std::process::Command;
@@ -131,6 +131,9 @@ fn header_index_equals_ffprobe() {
     };
     enc(&["-c:v", "libx264", "-bf", "3", "-g", "30"], "b.mp4");
     enc(&["-c:v", "libx264", "-bf", "0"], "nob.mp4");
+    // Like the AMD encoders write it: every frame is decoded two frames early, in order.
+    let early = ["-c:v", "libx264", "-bf", "0", "-bsf:v", "setts=dts=DTS-2"];
+    enc(&early, "early.mp4");
     enc(&["-c:v", "libx264", "-bf", "3", "-f", "mov"], "b.mov");
     enc(
         &[
@@ -198,6 +201,27 @@ fn header_index_equals_ffprobe() {
         &p("vfr.mp4"),
     ]);
 
+    // Sound that starts before the picture: an empty edit holds the video back.
+    let sound = ["-f", "lavfi", "-i", "sine=duration=3", "-itsoffset", "0.37"];
+    for (video, out) in [("b.mp4", "late.mp4"), ("nob.mp4", "late.mov")] {
+        let (video, out) = (p(video), p(out));
+        let map = ["-map", "1:v", "-map", "0:a", "-c:v", "copy", "-c:a", "aac"];
+        ffmpeg(&[&sound[..], &["-i", &video], &map, &[&out]].concat());
+    }
+
+    // Pixels that aren't square, and a picture that is shown on its side.
+    enc(&["-c:v", "libx264", "-aspect", "16:9"], "wide.mp4");
+    let (upright, turned) = (p("b.mp4"), p("turned.mp4"));
+    let turn = ["-display_rotation", "90", "-i", &upright, "-c", "copy"];
+    ffmpeg(&[&turn[..], &[&turned]].concat());
+    for (f, size) in [
+        ("b.mov", (320, 240)),
+        ("wide.mp4", (427, 240)),
+        ("turned.mp4", (240, 320)),
+    ] {
+        assert_eq!(display_size(&dir.join(f)), Some(size), "{f}");
+    }
+
     let mut handled = 0;
     let mut errors = Vec::new();
     for f in [
@@ -210,6 +234,8 @@ fn header_index_equals_ffprobe() {
         "cut.mp4",
         "cut.mov",
         "vfr.mp4",
+        "late.mp4",
+        "late.mov",
     ] {
         let path = dir.join(f);
         if !path.exists() {
@@ -240,5 +266,5 @@ fn header_index_equals_ffprobe() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(errors.is_empty(), "{errors:#?}");
-    assert!(handled >= 8, "only {handled} files handled");
+    assert!(handled >= 10, "only {handled} files handled");
 }
